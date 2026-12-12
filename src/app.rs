@@ -898,6 +898,9 @@ impl Desktop {
         let text = self.composer.read(cx).value().to_string();
         self.composer_expanded =
             !text.is_empty() && (self.composer_expanded || text.trim_end().contains('\n'));
+        if !text.is_empty() && self.ambient_effect() == Some(crate::theme::Effect::CloudPost) {
+            crate::ambience::typed();
+        }
         self.remember_draft_skill(&key, &text);
         self.slash_changed(&text, cx);
         let drafts = &mut self.workspace_mut().drafts;

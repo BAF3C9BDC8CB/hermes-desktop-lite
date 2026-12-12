@@ -25,7 +25,7 @@ Hermes Lite 是连接自建 Hermes 网关的第三方客户端，提供桌面端
 > Hermes Lite 是社区项目，并非 Nous Research 官方出品。
 
 - **性能**：冷启动 0.85 秒显示主窗口，内存占用约为官方桌面端的七分之一，详见[性能](#性能)
-- **主题**：内置 12 套主题，其中 8 套带实时动画；支持由 AI 设计新主题，详见[动态主题](#动态主题)
+- **主题**：内置 13 套主题，其中 9 套带实时动画。支持由 AI 设计新主题，详见[动态主题](#动态主题)
 - **桌面宠物**：内置桌面宠物「小可酱」，由独立的 Hermes 会话驱动，详见[桌面宠物养成](#桌面宠物养成)
 - **[Windows 工作屏](work-screen/README.md)** 让 Hermes 在副屏操作已打开的应用，你可以继续使用主屏。
 - **跨平台**：桌面端支持 Windows、macOS、Linux，移动端支持 Android、iOS
@@ -57,6 +57,7 @@ Windows 启动时若提示缺少 `VCRUNTIME140.dll`，请安装 [Microsoft Visua
 ## 动态主题
 
 <table>
+  <tr><td colspan="3" align="center"><img src="docs/screenshots/themes/cloud-post.jpg" alt="云端邮局 · 暮光来信"><br><sub>云端邮局 · 暮光来信</sub></td></tr>
   <tr>
     <td width="33%" align="center"><img src="docs/screenshots/themes/winter.jpg" alt="冬夜 · 飘雪主题"><br><sub>冬夜 · 飘雪</sub></td>
     <td width="33%" align="center"><img src="docs/screenshots/themes/kawaii.jpg" alt="甜梦 · 爱心与星星主题"><br><sub>甜梦 · 爱心与星星</sub></td>
@@ -79,7 +80,8 @@ Windows 启动时若提示缺少 `VCRUNTIME140.dll`，请安装 [Microsoft Visua
   </tr>
 </table>
 
-- **实时动画**：冬夜、晴雪、春樱、夏日、金秋、甜梦、小克、深海 8 套主题带实时渲染的场景动画（飘雪、落樱、落叶、气泡、星空、水母与鱼群）。春樱、金秋、夏日、甜梦的粒子会响应鼠标
+- 冬夜、晴雪、春樱、夏日、金秋、甜梦、小克、深海和云端邮局支持实时动画。春樱、金秋、夏日、甜梦的粒子会响应鼠标。
+- **云端邮局**可在「设置 → 外观」中切换暮光来信和晴空鲸歌两张壁纸。
 - **背景图**：每套主题可单独设置背景图、图片透明度和窗口透明度；修改过的主题可通过卡片右上角的 ↺ 恢复默认
 - **AI 主题设计**：在「设置 → 外观」点击「✨ 用 AI 做主题」，Hermes 会根据描述生成配色、粒子效果和背景图（需网关配置图像生成服务），并在对话中给出主题卡片，可先预览再安装
 - **主题包**：主题可导出为 `.hermes-theme` 文件分享，格式说明见[主题格式](docs/theme-format.md)

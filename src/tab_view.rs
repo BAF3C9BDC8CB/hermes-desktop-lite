@@ -716,6 +716,7 @@ impl Desktop {
                 .when(active, |tab| {
                     tab.bg(rgb(SURFACE)).border_b_2().border_color(rgb(ACCENT))
                 })
+                .when(active && crate::theme::cloud_post(), crate::cloud_post::highlight)
                 .text_color(ink(if active { INK } else { MUTED }))
                 .hover(|style| style.bg(rgb(0xf2f4f8)))
                 .aria_label(tooltip.clone())

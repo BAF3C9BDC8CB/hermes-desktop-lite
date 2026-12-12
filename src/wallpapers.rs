@@ -20,6 +20,8 @@ pub enum Builtin {
     Kawaii,
     Xiaoke,
     Abyss,
+    CloudPostDusk,
+    CloudPostDay,
     WinterMoon,
     WinterGlow,
     WinterWatercolor,
@@ -42,7 +44,7 @@ pub(crate) fn read_optional_builtin<'de, D: serde::Deserializer<'de>>(
 }
 
 impl Builtin {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 20] = [
         Self::BlueHour,
         Self::WinterMoon,
         Self::WinterGlow,
@@ -61,7 +63,13 @@ impl Builtin {
         Self::Kawaii,
         Self::Xiaoke,
         Self::Abyss,
+        Self::CloudPostDusk,
+        Self::CloudPostDay,
     ];
+
+    pub(crate) const fn postal_scene(self) -> bool {
+        matches!(self, Self::CloudPostDusk | Self::CloudPostDay)
+    }
 
     pub fn name(self) -> &'static str {
         match self {
@@ -72,6 +80,8 @@ impl Builtin {
             Self::Kawaii => tr("甜梦"),
             Self::Xiaoke => tr("小克"),
             Self::Abyss => tr("深海"),
+            Self::CloudPostDusk => tr("云端邮局 · 暮光来信"),
+            Self::CloudPostDay => tr("云端邮局 · 晴空鲸歌"),
             Self::WinterMoon => tr("冬夜 · 月光"),
             Self::WinterGlow => tr("冬夜 · 暖光"),
             Self::WinterWatercolor => tr("冬夜 · 雪白"),
@@ -95,6 +105,8 @@ impl Builtin {
             Self::Kawaii => include_bytes!("../assets/backgrounds/kawaii.jpg"),
             Self::Xiaoke => include_bytes!("../assets/backgrounds/xiaoke.jpg"),
             Self::Abyss => include_bytes!("../assets/backgrounds/abyss.jpg"),
+            Self::CloudPostDusk => include_bytes!("../assets/backgrounds/cloud-post-dusk.jpg"),
+            Self::CloudPostDay => include_bytes!("../assets/backgrounds/cloud-post-day.jpg"),
             Self::WinterMoon => include_bytes!("../assets/backgrounds/winter-moon.jpg"),
             Self::WinterGlow => include_bytes!("../assets/backgrounds/winter-glow.jpg"),
             Self::WinterWatercolor => include_bytes!("../assets/backgrounds/winter-watercolor.jpg"),

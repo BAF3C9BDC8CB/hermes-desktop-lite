@@ -239,7 +239,7 @@ impl Scene {
             Effect::Summer => Some(summer()),
             Effect::Autumn => Some(autumn()),
             Effect::Kawaii => Some(kawaii()),
-            Effect::Winter | Effect::Xiaoke | Effect::Abyss | Effect::Scene(_) => None,
+            Effect::Winter | Effect::Xiaoke | Effect::Abyss | Effect::CloudPost | Effect::Scene(_) => None,
         }
     }
 }

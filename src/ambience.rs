@@ -5,6 +5,7 @@
 //!   spring, summer, autumn and kawaii themes.
 //! - `crate::xiaoke`: 小克's thinking night sky.
 //! - `crate::abyss`: 深海's undersea world.
+//! - `crate::cloud_post`: 云端邮局's airborne letters and butterflies.
 //! - `brush`: drawing helpers the hand-built themes share.
 //!
 //! Elements mark the surfaces the weather plays on with [`anchor`]. The
@@ -112,6 +113,7 @@ enum Weather {
     Seasons(Box<crate::seasons::Sim>),
     Xiaoke(Box<crate::xiaoke::Sim>),
     Abyss(Box<crate::abyss::Sim>),
+    CloudPost(Box<crate::cloud_post::Sim>),
 }
 
 impl Weather {
@@ -120,6 +122,7 @@ impl Weather {
             Effect::Winter => Self::Winter(Box::new(crate::winter::Sim::new(size))),
             Effect::Xiaoke => Self::Xiaoke(Box::new(crate::xiaoke::Sim::new(size))),
             Effect::Abyss => Self::Abyss(Box::new(crate::abyss::Sim::new(size))),
+            Effect::CloudPost => Self::CloudPost(Box::new(crate::cloud_post::Sim::new(size))),
             effect => Self::Seasons(Box::new(crate::seasons::Sim::new(effect, size))),
         }
     }
@@ -130,6 +133,7 @@ impl Weather {
             Self::Seasons(sim) => sim.tick(size, window),
             Self::Xiaoke(sim) => sim.tick(size, window),
             Self::Abyss(sim) => sim.tick(size, window),
+            Self::CloudPost(sim) => sim.tick(size, window),
         }
     }
 
@@ -139,6 +143,7 @@ impl Weather {
             Self::Seasons(sim) => sim.paint_back(bounds, window, cx),
             Self::Xiaoke(sim) => sim.paint_back(bounds, window),
             Self::Abyss(sim) => sim.paint_back(bounds, window),
+            Self::CloudPost(sim) => sim.paint_back(bounds, window),
         }
     }
 
@@ -148,6 +153,7 @@ impl Weather {
             Self::Seasons(sim) => sim.frame(view, covered, window, cx),
             Self::Xiaoke(sim) => sim.frame(view, covered, window),
             Self::Abyss(sim) => sim.frame(view, covered, window),
+            Self::CloudPost(sim) => sim.frame(view, covered, window),
         }
     }
 
@@ -157,6 +163,7 @@ impl Weather {
             Self::Seasons(sim) => sim.set_thinking(on),
             Self::Xiaoke(sim) => sim.set_thinking(on),
             Self::Abyss(sim) => sim.set_thinking(on),
+            Self::CloudPost(sim) => sim.set_thinking(on),
         }
     }
 
@@ -166,6 +173,7 @@ impl Weather {
             Self::Seasons(sim) => sim.tool_call(),
             Self::Xiaoke(sim) => sim.tool_call(),
             Self::Abyss(sim) => sim.tool_call(),
+            Self::CloudPost(sim) => sim.tool_call(),
         }
     }
 
@@ -175,6 +183,7 @@ impl Weather {
             Self::Seasons(sim) => sim.complete(),
             Self::Xiaoke(sim) => sim.complete(),
             Self::Abyss(sim) => sim.complete(),
+            Self::CloudPost(sim) => sim.complete(),
         }
     }
 
@@ -184,6 +193,7 @@ impl Weather {
             Self::Seasons(sim) => sim.error(),
             Self::Xiaoke(sim) => sim.error(),
             Self::Abyss(sim) => sim.error(),
+            Self::CloudPost(sim) => sim.error(),
         }
     }
 
@@ -191,7 +201,7 @@ impl Weather {
         match self {
             Self::Winter(sim) => sim.into_images(),
             Self::Abyss(sim) => sim.into_images(),
-            Self::Seasons(_) | Self::Xiaoke(_) => Vec::new(),
+            Self::Seasons(_) | Self::Xiaoke(_) | Self::CloudPost(_) => Vec::new(),
         }
     }
 }
@@ -278,6 +288,44 @@ pub fn set_thinking(on: bool) {
     with_weather(|weather| weather.set_thinking(on));
 }
 
+pub(crate) fn writing_line() -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        |bounds, (), _, _| with_weather(|weather| {
+            if let Weather::CloudPost(sim) = weather {
+                sim.pen = Some((bounds, sim.t));
+            }
+        }),
+    )
+    .absolute()
+    .inset_0()
+    .size_full()
+}
+
+pub(crate) fn postmark(seal: (f32, f32)) {
+    with_weather(|weather| {
+        if let Weather::CloudPost(sim) = weather {
+            sim.seal = Some(seal);
+        }
+    });
+}
+
+pub(crate) fn typed() {
+    with_weather(|weather| {
+        if let Weather::CloudPost(sim) = weather {
+            sim.typed = true;
+        }
+    });
+}
+
+pub(crate) fn caret(x: f32, y: f32) {
+    with_weather(|weather| {
+        if let Weather::CloudPost(sim) = weather {
+            sim.caret(x, y);
+        }
+    });
+}
+
 pub fn tool_call() {
     with_weather(Weather::tool_call);
 }
@@ -317,9 +365,11 @@ pub fn anchor(surface: Surface) -> impl IntoElement {
 /// for the others.
 pub fn panel<E: Styled>(element: E, corners: [f32; 4], strong: bool) -> E {
     match effect() {
+        None if crate::theme::cloud_post() => crate::cloud_post::glass(element, corners, strong),
         Some(Effect::Winter) | None => crate::winter::ice(element, corners, strong),
         Some(Effect::Xiaoke) => crate::xiaoke::glass(element, corners, strong),
         Some(Effect::Abyss) => crate::abyss::glass(element, corners, strong),
+        Some(Effect::CloudPost) => crate::cloud_post::glass(element, corners, strong),
         Some(effect) => crate::seasons::glass(effect, element, corners, strong),
     }
 }
@@ -327,6 +377,7 @@ pub fn panel<E: Styled>(element: E, corners: [f32; 4], strong: bool) -> E {
 /// The border of a framed panel.
 pub fn edge(focused: bool) -> Hsla {
     match effect() {
+        None if crate::theme::cloud_post() => crate::cloud_post::edge(focused),
         Some(Effect::Winter) | None => {
             if focused {
                 crate::theme::rgb(crate::style::ACCENT).into()
@@ -336,6 +387,7 @@ pub fn edge(focused: bool) -> Hsla {
         }
         Some(Effect::Xiaoke) => crate::xiaoke::edge(focused),
         Some(Effect::Abyss) => crate::abyss::edge(focused),
+        Some(Effect::CloudPost) => crate::cloud_post::edge(focused),
         Some(effect) => crate::seasons::edge(effect, focused),
     }
 }

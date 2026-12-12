@@ -25,7 +25,7 @@ Hermes Lite connects to your own Hermes gateway from a desktop app built with Ru
 > Hermes Lite is a community project and is not made by Nous Research.
 
 - **Performance**: the main window appears 0.85 s after a cold start, with about a seventh of the official desktop client's memory use. See [Performance](#performance)
-- **Themes**: 12 built-in themes, 8 of them animated, plus AI-assisted theme design. See [Live themes](#live-themes)
+- **Themes**: 13 built-in themes, 9 of them animated, plus AI-assisted theme design. See [Live themes](#live-themes)
 - **Desktop pet**: a built-in pet, Xiaoke, driven by her own Hermes conversation. See [Desktop pet](#desktop-pet)
 - **[Windows work screen](work-screen/README.en.md)** lets Hermes use your open apps on a virtual display while you keep working on your main screen.
 - **Cross-platform**: desktop apps for Windows, macOS and Linux; mobile apps for Android and iOS
@@ -57,6 +57,7 @@ If Windows reports that `VCRUNTIME140.dll` is missing at startup, install the [M
 ## Live themes
 
 <table>
+  <tr><td colspan="3" align="center"><img src="docs/screenshots/themes/cloud-post.jpg" alt="Cloud Post · Twilight Letter"><br><sub>Cloud Post · Twilight Letter</sub></td></tr>
   <tr>
     <td width="33%" align="center"><img src="docs/screenshots/themes/winter.jpg" alt="Winter Night · snowfall theme"><br><sub>Winter Night · snowfall</sub></td>
     <td width="33%" align="center"><img src="docs/screenshots/themes/kawaii.jpg" alt="Sweet Dream · hearts and stars theme"><br><sub>Sweet Dream · hearts and stars</sub></td>
@@ -79,7 +80,8 @@ If Windows reports that `VCRUNTIME140.dll` is missing at startup, install the [M
   </tr>
 </table>
 
-- **Live scenes**: eight themes (Winter Night, Clear Snow, Sakura Spring, Summer Day, Golden Autumn, Sweet Dream, Little Claude, Deep Sea) render animated scenes in real time: snow, petals, leaves, bubbles, a night sky, jellyfish and fish. Particles in Sakura Spring, Golden Autumn, Summer Day and Sweet Dream respond to the pointer
+- Winter Night, Clear Snow, Sakura Spring, Summer Day, Golden Autumn, Sweet Dream, Little Claude, Deep Sea and Cloud Post support live animation. Particles in Sakura Spring, Golden Autumn, Summer Day and Sweet Dream respond to the pointer.
+- **Cloud Post** offers Twilight Letter and Sky Whale wallpapers under **Settings → Appearance**.
 - **Wallpapers**: each theme keeps its own wallpaper, image opacity and window transparency; the ↺ badge on a theme card restores its defaults
 - **AI theme design**: in Settings → Appearance, click "✨ Design with AI". Hermes turns a description into a palette, a particle effect and a wallpaper (when the gateway has an image backend), and returns a theme card in the chat to preview before installing
 - **Theme packages**: themes export as `.hermes-theme` files; see the [theme format](docs/theme-format.md)

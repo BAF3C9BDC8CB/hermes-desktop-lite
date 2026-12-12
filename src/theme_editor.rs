@@ -266,6 +266,7 @@ impl Desktop {
                 editor.draft.appearance,
                 editor.draft.colors,
                 &editor.draft.fonts,
+                editor.draft.effect,
                 cx,
             );
             self.remeasure_transcript();

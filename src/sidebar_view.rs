@@ -79,6 +79,9 @@ impl Desktop {
             } else {
                 crate::theme::sidebar(SIDEBAR_BACKGROUND)
             })
+            .when(crate::theme::cloud_post(), |list| {
+                list.relative().pl(px(9.)).child(crate::cloud_post::stationery(crate::ambience::Surface::Sidebar))
+            })
             .child(
                 div()
                     .h(px(32.))
@@ -173,7 +176,7 @@ impl Desktop {
             })
             .when(!agents_tab, |list| list.child(self.sidebar_sessions(cx)))
             .child(self.cron_sidebar(cx));
-        if !winter {
+        if !winter && !crate::theme::cloud_post() {
             return list;
         }
         // 冬夜: the list floats as a slab of ice inside the window.
@@ -402,6 +405,7 @@ impl Desktop {
             })
             .cursor_pointer()
             .when(selected, |row| row.bg(rgb(SELECTED)))
+            .when(selected && crate::theme::cloud_post(), crate::cloud_post::highlight)
             .hover(|style| style.bg(rgb(if selected { SELECTED } else { SIDEBAR_HOVER })))
             .on_click(move |event: &gpui::ClickEvent, window, app| {
                 let _ = click_desktop.update(app, |this, cx| {

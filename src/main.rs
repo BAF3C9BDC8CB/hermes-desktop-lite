@@ -62,6 +62,7 @@ mod ambience;
 mod seasons;
 mod xiaoke;
 mod abyss;
+mod cloud_post;
 
 use anyhow::Result;
 use gpui::{AppContext, KeyBinding, Size, Styled, TitlebarOptions, WindowOptions, px};

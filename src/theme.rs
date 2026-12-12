@@ -25,6 +25,8 @@ pub enum Preset {
     Kawaii,
     Xiaoke,
     Abyss,
+    #[serde(rename = "cloud-post")]
+    CloudPost,
 }
 
 /// A live effect a theme layers over the window (see `ambience.rs`).
@@ -38,6 +40,7 @@ pub enum Effect {
     Kawaii,
     Xiaoke,
     Abyss,
+    CloudPost,
     /// A theme package's own scene (see `seasons::register`).
     #[serde(skip)]
     Scene(SceneId),
@@ -99,7 +102,7 @@ pub struct Palette {
 }
 
 impl Preset {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Default,
         Self::Pink,
         Self::Paper,
@@ -112,6 +115,7 @@ impl Preset {
         Self::Kawaii,
         Self::Xiaoke,
         Self::Abyss,
+        Self::CloudPost,
     ];
 
     pub fn id(self) -> &'static str {
@@ -128,6 +132,7 @@ impl Preset {
             Self::Kawaii => "kawaii",
             Self::Xiaoke => "xiaoke",
             Self::Abyss => "abyss",
+            Self::CloudPost => "cloud-post",
         }
     }
 
@@ -157,6 +162,7 @@ impl Preset {
             Self::Kawaii => tr("甜梦"),
             Self::Xiaoke => tr("小克"),
             Self::Abyss => tr("深海"),
+            Self::CloudPost => tr("云端邮局"),
         }
     }
 
@@ -169,6 +175,7 @@ impl Preset {
             Self::Kawaii => Some(Effect::Kawaii),
             Self::Xiaoke => Some(Effect::Xiaoke),
             Self::Abyss => Some(Effect::Abyss),
+            Self::CloudPost => Some(Effect::CloudPost),
             Self::Default | Self::Pink | Self::Paper | Self::Terminal => None,
         }
     }
@@ -391,6 +398,25 @@ impl Preset {
                 composer: None,
                 code: None,
             },
+            Self::CloudPost => Palette {
+                canvas: 0xfff9f6,
+                surface: 0xfffcf9,
+                chrome: 0xfff3f4,
+                line: 0xd8c6db,
+                selection: 0xf3deef,
+                message: 0xffefd8,
+                accent: 0xa04779,
+                primary: 0x965381,
+                foreground: 0x3f315a,
+                muted: 0x705c7c,
+                link: 0x7750aa,
+                positive: 0x27766e,
+                warning: 0x905417,
+                danger: 0xbc394d,
+                sidebar: Some(0xfff7fb),
+                composer: Some(0xfffbf7),
+                code: Some(0xf3edf9),
+            },
             // Under the sea: deep teal glass, pale aqua ink, glowing cyan.
             Self::Abyss => Palette {
                 canvas: 0x0d2a3b,
@@ -424,6 +450,7 @@ pub enum Appearance {
 
 #[derive(Clone, Copy)]
 struct Active {
+    effect: Option<Effect>,
     colors: Palette,
     dark: bool,
     reference: bool,
@@ -432,6 +459,7 @@ struct Active {
 // Rendering helpers without a Desktop reference share the active window palette.
 static ACTIVE: LazyLock<RwLock<Active>> = LazyLock::new(|| {
     RwLock::new(Active {
+        effect: None,
         colors: Preset::Default.palette(),
         dark: false,
         reference: true,
@@ -471,7 +499,7 @@ pub fn code_family() -> SharedString {
     FONTS.read().unwrap().1.clone()
 }
 
-pub fn apply(appearance: Appearance, palette: Palette, fonts: &Fonts, cx: &mut App) {
+pub fn apply(appearance: Appearance, palette: Palette, fonts: &Fonts, effect: Option<Effect>, cx: &mut App) {
     let available = if fonts.is_default() {
         Vec::new()
     } else {
@@ -491,6 +519,7 @@ pub fn apply(appearance: Appearance, palette: Palette, fonts: &Fonts, cx: &mut A
     let dark = appearance == Appearance::Dark;
     let reference = !dark && palette == Preset::Default.palette();
     *ACTIVE.write().unwrap() = Active {
+        effect,
         colors: palette,
         dark,
         reference,
@@ -576,6 +605,10 @@ pub(crate) fn table() -> TableColors {
     table_colors(active.colors, active.dark)
 }
 
+pub(crate) fn cloud_post() -> bool {
+    current().effect == Some(Effect::CloudPost)
+}
+
 pub fn primary() -> Rgba {
     gpui::rgb(current().colors.primary)
 }
@@ -603,6 +636,7 @@ pub fn rgb(value: u32) -> Rgba {
         colors,
         dark,
         reference,
+        ..
     } = current();
     let source = gpui::rgb(value);
     if reference {
@@ -657,6 +691,7 @@ pub fn ink(value: u32) -> Rgba {
         colors,
         dark,
         reference,
+        ..
     } = current();
     let source = gpui::rgb(value);
     let tone = Hsla::from(source);

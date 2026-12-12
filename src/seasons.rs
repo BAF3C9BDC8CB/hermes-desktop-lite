@@ -245,7 +245,7 @@ pub(crate) fn register(owner: &str, scene: &Scene, sprites: &[(String, Vec<u8>)]
 fn recipe(effect: Effect) -> Arc<Recipe> {
     match effect {
         // The other effects have weather of their own and never ask.
-        Effect::Spring | Effect::Winter | Effect::Xiaoke | Effect::Abyss => BUILTIN[0].clone(),
+        Effect::Spring | Effect::Winter | Effect::Xiaoke | Effect::Abyss | Effect::CloudPost => BUILTIN[0].clone(),
         Effect::Summer => BUILTIN[1].clone(),
         Effect::Autumn => BUILTIN[2].clone(),
         Effect::Kawaii => BUILTIN[3].clone(),

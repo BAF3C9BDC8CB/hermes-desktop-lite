@@ -441,6 +441,31 @@ impl Desktop {
         }
     }
 
+    pub(super) fn cloud_post_margin(&self, window: &Window) -> Option<f32> {
+        let display = &self.settings.display;
+        let prefs = display.background();
+        (display.theme == Preset::CloudPost.id()
+            && prefs.builtin_image.is_some_and(wallpapers::Builtin::postal_scene)
+            && prefs.image_opacity() > 0)
+            .then(|| crate::cloud_post::margin(self.room_area_width(window), window.viewport_size().height.into()))
+    }
+
+    pub(super) fn chat_background(&self, window: &Window) -> Div {
+        let prefs = self.settings.display.background();
+        if let Some(margin) = self.cloud_post_margin(window)
+            && let Some(image) = self.background_view.image.as_ref()
+        {
+            return crate::cloud_post::sky(
+                image.clone(),
+                margin,
+                f32::from(prefs.image_opacity()) / 100.,
+                1. - f32::from(prefs.window_transparency()) / 100.,
+                prefs.builtin_image == Some(wallpapers::Builtin::CloudPostDusk),
+            );
+        }
+        self.workspace_background()
+    }
+
     pub(super) fn workspace_background(&self) -> Div {
         let prefs = self.settings.display.background();
         let window_opacity = 1. - f32::from(prefs.window_transparency()) / 100.;
@@ -469,7 +494,10 @@ impl Desktop {
     /// A live theme's backdrop: the photo under a veil in the theme's colors
     /// (for 冬夜 a dusk running from blue-violet to rose). The image opacity
     /// setting decides how much of the photo shows through.
-    pub(super) fn ambient_backdrop(&self, effect: Effect) -> Div {
+    pub(super) fn ambient_backdrop(&self, effect: Effect, window: &Window) -> Div {
+        if effect == Effect::CloudPost {
+            return self.chat_background(window);
+        }
         let prefs = self.settings.display.background();
         let window_opacity = 1. - f32::from(prefs.window_transparency()) / 100.;
         let image = self.background_view.image.as_ref();
@@ -984,7 +1012,7 @@ pub(super) fn apply_theme(
             .theme_backgrounds
             .entry(manifest.id.clone())
             .or_insert_with(|| manifest.preferences());
-        theme::apply(manifest.appearance, manifest.colors, &manifest.fonts, cx);
+        theme::apply(manifest.appearance, manifest.colors, &manifest.fonts, entry.effect(), cx);
         return;
     }
     let preset = Preset::named(&display.theme).unwrap_or_default();
@@ -993,6 +1021,7 @@ pub(super) fn apply_theme(
         preset.appearance(),
         preset.palette(),
         &theme::Fonts::default(),
+        preset.effect(),
         cx,
     );
 }

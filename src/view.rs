@@ -780,7 +780,7 @@ impl Render for Desktop {
             // its back layer.
             .children(
                 (self.has_workspace_background() && !winter)
-                    .then(|| self.workspace_background()),
+                    .then(|| self.chat_background(window)),
             )
             .child(
                 self.title_strip(connecting, window, cx)
@@ -1928,7 +1928,7 @@ impl Desktop {
                 .into_any_element()
         })
         .with_sizing_behavior(ListSizingBehavior::Auto)
-        .pr(px(self.transcript_right_inset() - TRANSCRIPT_INSET))
+        .pr(px(self.transcript_right_inset(window) - TRANSCRIPT_INSET))
         .flex_1()
         .min_h_0();
         let show_jump = !self.following && !self.at_latest();
@@ -1973,7 +1973,7 @@ impl Desktop {
                 }
             }))
             .child(transcript)
-            .children(self.sticky_prompt(message_size, cx))
+            .children(self.sticky_prompt(message_size, window, cx))
             .children(self.turn_rail_element(window, cx))
             .child(Scrollbar::vertical(&self.transcript_scrollbar))
             .children(show_jump.then(|| {
@@ -2046,6 +2046,7 @@ impl Desktop {
     fn sticky_prompt(
         &self,
         message_size: gpui::Pixels,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Stateful<Div>> {
         if self.following || self.transcript_find.open {
@@ -2079,7 +2080,7 @@ impl Desktop {
                 .absolute()
                 .top(top)
                 .left(px(TRANSCRIPT_INSET))
-                .right(px(self.transcript_right_inset()))
+                .right(px(self.transcript_right_inset(window)))
                 .h(height)
                 .px(px(MESSAGE_INSET))
                 .flex()
@@ -2508,6 +2509,9 @@ impl Desktop {
             .flex_none()
             .rounded_full()
             .bg(rgb(if can_submit { 0x272d36 } else { 0xdde2e9 }))
+            .when(crate::theme::cloud_post(), |button| {
+                button.bg(gpui::rgb(if can_submit { 0xb55687 } else { 0xc8a7bf }))
+            })
             .text_color(ink(SURFACE))
             .flex()
             .items_center()
@@ -2700,7 +2704,7 @@ impl Desktop {
             .children(self.voice_status(cx).map(|activity| div().px_2().pt_1().child(activity)))
             .bg(crate::theme::composer(0xf9f9fb).alpha(0.93))
             .border_color(rgb(if focused { ACCENT } else { LINE }))
-            .when(crate::ambience::enabled(), |panel| {
+            .when(crate::ambience::enabled() || crate::theme::cloud_post(), |panel| {
                 crate::ambience::panel(panel, crate::ambience::PANEL_CORNERS, true)
                     .border_color(crate::ambience::edge(focused))
             })
@@ -2723,6 +2727,9 @@ impl Desktop {
             div()
                 .relative()
                 .child(composer)
+                .children(crate::theme::cloud_post().then(|| crate::cloud_post::stationery(crate::ambience::Surface::Composer)))
+                .children((focused && crate::ambience::effect() == Some(crate::theme::Effect::CloudPost))
+                    .then(|| crate::cloud_post::caret(self.composer.clone())))
                 .children(
                     crate::ambience::enabled()
                         .then(|| crate::ambience::anchor(crate::ambience::Surface::Composer)),
@@ -2994,6 +3001,12 @@ fn message_body(
     };
     let editing = inline_editor.is_some();
     let has_body = editing || !visible.is_empty();
+    let writing = !user && crate::ambience::effect() == Some(crate::theme::Effect::CloudPost) && {
+        let owner = desktop.read(cx);
+        owner.selected.as_ref().and_then(|key| owner.sessions.get(key)).is_some_and(|session| {
+            session.running && row_index >= session.rows.len() + session.live.len()
+        })
+    };
     let attachments = (!files.is_empty()).then(|| {
         div().flex().flex_col().gap_1().pt_1().children(
             files.into_iter().enumerate().map(|(index, (path, name))| {
@@ -3014,10 +3027,13 @@ fn message_body(
                 .border_color(rgb(if editing { ACCENT } else { USER_MESSAGE_BORDER }))
                 .text_color(ink_alpha((CONVERSATION_INK << 8) | 0xe3))
                 .line_height((font_size * 1.3).max(px(19.)))
-                .when(crate::ambience::enabled(), |body| {
+                .when(crate::ambience::enabled() || crate::theme::cloud_post(), |body| {
                     crate::ambience::panel(body, crate::ambience::BUBBLE_CORNERS, true)
                         .border_color(crate::ambience::edge(editing))
-                        .child(crate::ambience::anchor(crate::ambience::Surface::Message(row_index)))
+                        .children(crate::ambience::enabled().then(|| crate::ambience::anchor(crate::ambience::Surface::Message(row_index))))
+                        .when(crate::theme::cloud_post(), |note| {
+                            note.child(crate::cloud_post::stationery(crate::ambience::Surface::Message(row_index)))
+                        })
                 })
         })
         .when_some(highlight.filter(|_| !editing), |body, color| {
@@ -3028,6 +3044,7 @@ fn message_body(
         })
         .when(editing, |body| body.pr(px(6.)).py(px(5.)))
         .children(inline_editor)
+        .children(writing.then(crate::ambience::writing_line))
         .when(!editing && !visible.is_empty(), |body| {
             body.child(if user {
                 markdown(
@@ -3628,7 +3645,7 @@ fn transcript_image_width(desktop: &Desktop, window: &Window) -> f32 {
     } else {
         0.
     };
-    (f32::from(window.viewport_size().width) - sidebar - TRANSCRIPT_INSET - desktop.transcript_right_inset() - 2. * MESSAGE_INSET)
+    (f32::from(window.viewport_size().width) - sidebar - TRANSCRIPT_INSET - desktop.transcript_right_inset(window) - 2. * MESSAGE_INSET)
         .max(180.)
 }
 
@@ -3653,6 +3670,7 @@ pub(in crate::app) fn markdown(
     }
     let table = crate::theme::table();
     TextView::markdown(id, text)
+        .when(crate::ambience::effect() == Some(crate::theme::Effect::CloudPost), |text| text.stream_fade(true))
         .style(
             style
                 .code_block(chat_markdown::code_fence_style(px(120.)))

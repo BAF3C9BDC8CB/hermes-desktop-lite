@@ -211,12 +211,13 @@ impl Desktop {
         }
     }
 
-    pub(super) fn transcript_right_inset(&self) -> f32 {
-        if self.settings.display.turn_rail && !self.turns.is_empty() {
+    pub(super) fn transcript_right_inset(&self, window: &Window) -> f32 {
+        let inset = if self.settings.display.turn_rail && !self.turns.is_empty() {
             RAIL_GUTTER + 4.
         } else {
             crate::style::TRANSCRIPT_INSET
-        }
+        };
+        inset.max(self.cloud_post_margin(window).unwrap_or_default())
     }
 
     pub(super) fn turn_rail_element(

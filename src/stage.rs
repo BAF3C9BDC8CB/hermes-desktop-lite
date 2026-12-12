@@ -43,7 +43,7 @@ impl Render for Stage {
         div()
             .size_full()
             .relative()
-            .child(desktop.ambient_backdrop(effect))
+            .child(desktop.ambient_backdrop(effect, window))
             .child(crate::ambience::back_layer())
             .child(self.desktop.clone().cached(StyleRefinement::default().size_full()))
             .child(self.front.clone())

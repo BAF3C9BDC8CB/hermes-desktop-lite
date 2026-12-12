@@ -439,7 +439,7 @@ impl BackgroundPreferences {
             image: None,
             builtin_image: Some(image),
             use_theme_image: false,
-            image_opacity: 72,
+            image_opacity: if image.postal_scene() { 100 } else { 72 },
             window_transparency: 0,
         }
     }
@@ -457,6 +457,7 @@ impl BackgroundPreferences {
         static KAWAII: BackgroundPreferences = BackgroundPreferences::seasonal(Builtin::Kawaii);
         static XIAOKE: BackgroundPreferences = BackgroundPreferences::seasonal(Builtin::Xiaoke);
         static ABYSS: BackgroundPreferences = BackgroundPreferences::seasonal(Builtin::Abyss);
+        static CLOUD_POST: BackgroundPreferences = BackgroundPreferences::seasonal(Builtin::CloudPostDusk);
         match id {
             "winter" => &WINTER,
             "frost" => &FROST,
@@ -466,6 +467,7 @@ impl BackgroundPreferences {
             "kawaii" => &KAWAII,
             "xiaoke" => &XIAOKE,
             "abyss" => &ABYSS,
+            "cloud-post" => &CLOUD_POST,
             _ => &PLAIN,
         }
     }
