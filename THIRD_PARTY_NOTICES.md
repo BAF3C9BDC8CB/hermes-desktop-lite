@@ -15,3 +15,5 @@ Rust 依赖的具体版本记录在 [Cargo.lock](Cargo.lock) 中，各依赖适�
 Windows 电脑控制运行时包含 [Cua Driver 0.52.0](https://github.com/trycua/cua/tree/ca6a6434ea8469ce08417bf1f639240d7a30352b) 及 Lite 的[共享鼠标补丁](scripts/cua-shared-pointer.patch)和 [Windows 拖动补丁](scripts/cua-windows-drag.patch)（参见 [Cua #9246](https://github.com/trycua/cua/pull/9246)）。[路径拖动补丁](scripts/cua-stroke.patch)使用 svgtypes 解析单笔 SVG 路径；依赖许可随运行包提供。内嵌运行包提供上游 MIT 许可和第三方声明。Bash、MSYS 和命令行工具来自 [Git for Windows 2.52.0.windows.1](https://github.com/git-for-windows/git/releases/tag/v2.52.0.windows.1)，相关许可、版本和源码入口随工具释放到用户缓存。
 
 Windows GPT-Live 使用 [LiveKit Rust SDK 的 libwebrtc 绑定](https://github.com/livekit/rust-sdks)和 [WebRTC 原生库](https://github.com/livekit/rust-sdks/releases/tag/webrtc-a545de4)。许可见 [LiveKit](assets/voice/LICENSE-livekit)和 [WebRTC 及其第三方依赖](assets/voice/LICENSE-webrtc.md)。
+
+Windows 工作屏内置 [VirtualDrivers Virtual Display Driver 26.12.3](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/tag/26.12.3) 的 x64 驱动包。Copyright (c) 2024 Virtual Display，适用 [MIT 许可](work-screen/VirtualDrivers-LICENSE.txt)。

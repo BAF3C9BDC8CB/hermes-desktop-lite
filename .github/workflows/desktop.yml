@@ -64,7 +64,7 @@ jobs:
           $digest = (Get-FileHash -LiteralPath "dist/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
           Set-Content -LiteralPath "dist/$name.sha256" -Value "$digest  $name" -Encoding ascii
           $notices = @(
-            'LICENSE', 'THIRD_PARTY_NOTICES.md', 'assets/tabler/LICENSE',
+            'LICENSE', 'THIRD_PARTY_NOTICES.md', 'work-screen/VirtualDrivers-LICENSE.txt', 'assets/tabler/LICENSE',
             'assets/codicon/LICENSE', 'assets/codicon/NOTICE',
             'assets/phosphor/LICENSE',
             'assets/voice/LICENSE-livekit', 'assets/voice/LICENSE-webrtc.md',

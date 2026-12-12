@@ -26,7 +26,10 @@ fn main() {
         use sha2::{Digest, Sha256};
         let runtime = "assets/device/windows-x64.zip";
         println!("cargo:rerun-if-changed={runtime}");
-        let bytes = std::fs::read(runtime).expect("read bundled Windows device runtime");
+        let workspace = "assets/device/work-screen-x64.zip";
+        println!("cargo:rerun-if-changed={workspace}");
+        let mut bytes = std::fs::read(runtime).expect("read bundled Windows device runtime");
+        bytes.extend(std::fs::read(workspace).expect("read work screen package"));
         let id: String = Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect();
         println!("cargo:rustc-env=LITE_DEVICE_RUNTIME_ID={id}");
     }

@@ -216,7 +216,9 @@ unsafe extern "system" fn compact_limits(
 pub(crate) struct ControlPanel {
     hwnd: usize,
     hook: usize,
-    mirror: Mirror,
+    mirror: Option<Mirror>,
+    original: RECT,
+    dpi: u32,
     placement: WINDOWPLACEMENT,
     style: u32,
     affinity: u32,
@@ -225,13 +227,20 @@ pub(crate) struct ControlPanel {
 }
 
 impl ControlPanel {
-    pub(crate) fn open(window: &Window, alpha: u8) -> Option<Self> {
+    pub(crate) fn open(window: &Window, alpha: u8, interactive: bool) -> Option<Self> {
         let RawWindowHandle::Win32(raw) = HasWindowHandle::window_handle(window).ok()?.as_raw()
         else {
             return None;
         };
-        let hwnd = raw.hwnd.get() as HWND;
+        Self::open_hwnd(raw.hwnd.get() as HWND, alpha, interactive)
+    }
+
+    fn open_hwnd(hwnd: HWND, alpha: u8, interactive: bool) -> Option<Self> {
         unsafe {
+            let mut original = RECT::default();
+            if GetWindowRect(hwnd, &mut original) == 0 {
+                return None;
+            }
             let mut placement = WINDOWPLACEMENT {
                 length: mem::size_of::<WINDOWPLACEMENT>() as u32,
                 ..Default::default()
@@ -255,12 +264,19 @@ impl ControlPanel {
             let layered = (style & WS_EX_LAYERED != 0
                 && GetLayeredWindowAttributes(hwnd, &mut key, &mut saved_alpha, &mut flags) != 0)
                 .then_some((key, saved_alpha, flags));
-            let mirror = Mirror::new(hwnd, alpha)?;
-            let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(route_mouse), ptr::null_mut(), 0);
-            if hook.is_null() {
-                return None;
-            }
+            let (mirror, hook) = if interactive {
+                (None, ptr::null_mut())
+            } else {
+                let mirror = Mirror::new(hwnd, alpha)?;
+                let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(route_mouse), ptr::null_mut(), 0);
+                if hook.is_null() {
+                    return None;
+                }
+                (Some(mirror), hook)
+            };
             let panel = Self {
+                original,
+                dpi: GetDpiForWindow(hwnd),
                 hwnd: hwnd as usize,
                 hook: hook as usize,
                 mirror,
@@ -283,7 +299,8 @@ impl ControlPanel {
             let width = (available * 28 / 100)
                 .clamp((440. * scale) as i32, (550. * scale) as i32)
                 .min(available - 2 * margin);
-            if SetWindowSubclass(hwnd, Some(compact_limits), 1, width as usize) == 0 {
+            let limits = width as usize;
+            if SetWindowSubclass(hwnd, Some(compact_limits), 1, limits) == 0 {
                 return None;
             }
             if IsZoomed(hwnd) != 0 || IsIconic(hwnd) != 0 {
@@ -313,13 +330,15 @@ impl ControlPanel {
                 return None;
             }
             queue_layout(hwnd);
-            ROUTING.set(Some(Routing {
-                chat: hwnd,
-                mirror: panel.mirror.hwnd,
-                thumbnail: panel.mirror.thumbnail,
-                showing_mirror: false,
-                input_active: false,
-            }));
+            if let Some(mirror) = &panel.mirror {
+                ROUTING.set(Some(Routing {
+                    chat: hwnd,
+                    mirror: mirror.hwnd,
+                    thumbnail: mirror.thumbnail,
+                    showing_mirror: false,
+                    input_active: false,
+                }));
+            }
             Some(panel)
         }
     }
@@ -327,11 +346,16 @@ impl ControlPanel {
     pub(crate) fn set_alpha(&self, alpha: u8) {
         unsafe {
             SetLayeredWindowAttributes(self.hwnd as HWND, 0, alpha, LWA_ALPHA);
-            SetLayeredWindowAttributes(self.mirror.hwnd, 0, alpha, LWA_ALPHA);
+            if let Some(mirror) = &self.mirror {
+                SetLayeredWindowAttributes(mirror.hwnd, 0, alpha, LWA_ALPHA);
+            }
         }
     }
 
     pub(crate) fn begin_call(&mut self) {
+        if self.mirror.is_none() {
+            return;
+        }
         self.calls += 1;
         if self.calls == 1
             && let Some(mut route) = ROUTING.get()
@@ -343,6 +367,9 @@ impl ControlPanel {
     }
 
     pub(crate) fn end_call(&mut self) {
+        if self.calls == 0 {
+            return;
+        }
         self.calls -= 1;
         if self.calls == 0
             && let Some(mut route) = ROUTING.get()
@@ -355,17 +382,76 @@ impl ControlPanel {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop with DWM"]
+    fn restores_physical_window_after_main_control() {
+        struct Fixture(HWND);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                unsafe {
+                    DestroyWindow(self.0);
+                }
+            }
+        }
+        let rect = |hwnd| unsafe {
+            let mut r = RECT::default();
+            assert_ne!(GetWindowRect(hwnd, &mut r), 0);
+            (r.left, r.top, r.right, r.bottom)
+        };
+        let fixture = Fixture(unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                windows_sys::w!("STATIC"),
+                windows_sys::w!("Lite panel test"),
+                WS_POPUP | WS_THICKFRAME,
+                42,
+                46,
+                1050,
+                640,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null(),
+            )
+        });
+        let hwnd = fixture.0;
+        assert!(!hwnd.is_null());
+        unsafe {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        let original = rect(hwnd);
+        for interactive in [true, false] {
+            let panel = ControlPanel::open_hwnd(hwnd, 204, interactive).unwrap();
+            assert_ne!(rect(hwnd), original);
+            drop(panel);
+            assert_eq!(rect(hwnd), original);
+            assert_eq!(
+                unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST,
+                0
+            );
+        }
+    }
+}
+
 impl Drop for ControlPanel {
     fn drop(&mut self) {
         let hwnd = self.hwnd as HWND;
         ROUTING.set(None);
         unsafe {
-            UnhookWindowsHookEx(self.hook as HHOOK);
+            if self.hook != 0 {
+                UnhookWindowsHookEx(self.hook as HHOOK);
+            }
             if IsWindow(hwnd) == 0 {
                 return;
             }
             RemoveWindowSubclass(hwnd, Some(compact_limits), 1);
-            ShowWindow(self.mirror.hwnd, SW_HIDE);
+            if let Some(mirror) = &self.mirror {
+                ShowWindow(mirror.hwnd, SW_HIDE);
+            }
             SetWindowDisplayAffinity(hwnd, self.affinity);
             if let Some((key, alpha, flags)) = self.layered {
                 SetLayeredWindowAttributes(hwnd, key, alpha, flags);
@@ -396,6 +482,26 @@ impl Drop for ControlPanel {
                 placement.showCmd = SW_SHOWNOACTIVATE as u32;
             }
             SetWindowPlacement(hwnd, &placement);
+            // WINDOWPLACEMENT uses workspace coordinates. Compare physical
+            // rectangles only on the same DPI and an available monitor.
+            let r = self.original;
+            let mut now = RECT::default();
+            if self.placement.showCmd == SW_SHOWNORMAL as u32
+                && self.dpi == GetDpiForWindow(hwnd)
+                && !MonitorFromRect(&r, MONITOR_DEFAULTTONULL).is_null()
+                && GetWindowRect(hwnd, &mut now) != 0
+                && (now.left, now.top, now.right, now.bottom) != (r.left, r.top, r.right, r.bottom)
+            {
+                SetWindowPos(
+                    hwnd,
+                    ptr::null_mut(),
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                );
+            }
             queue_layout(hwnd);
         }
     }

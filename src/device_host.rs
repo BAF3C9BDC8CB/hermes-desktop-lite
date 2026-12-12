@@ -16,6 +16,8 @@ pub(crate) struct Host {
     #[cfg(windows)]
     independent_pointer: bool,
     #[cfg(windows)]
+    pub has_work_runtime: bool,
+    #[cfg(windows)]
     ready: tokio::sync::OnceCell<bool>,
 }
 
@@ -103,7 +105,7 @@ fn locate_driver(home: &Path) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-fn shell_path(path: &Path) -> String {
+pub(crate) fn shell_path(path: &Path) -> String {
     let path = path.to_string_lossy();
     if cfg!(windows) && path.as_bytes().get(1) == Some(&b':') {
         return format!(
@@ -189,6 +191,8 @@ impl Host {
             #[cfg(windows)]
             independent_pointer: _independent_pointer,
             #[cfg(windows)]
+            has_work_runtime: crate::device_workspace::desktop_runtime(),
+            #[cfg(windows)]
             ready: Default::default(),
             #[cfg(windows)]
             driver_shim,
@@ -230,6 +234,9 @@ impl Host {
         }).await?;
         Ok(())
     }
+
+    #[cfg(windows)]
+    pub fn control(&self) -> PathBuf { self.runtime_dir.join("lite-control.exe") }
 
     pub fn environment(&self, command: &mut tokio::process::Command) {
         command.env_clear();

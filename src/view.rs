@@ -538,6 +538,8 @@ impl Render for Desktop {
         self.sync_mcp_scope(window, cx);
         self.sync_provider_scope(window, cx);
         self.sync_skills_scope(window, cx);
+        #[cfg(windows)]
+        self.sync_work_skill(cx);
         self.sync_toolsets_scope(window, cx);
         self.sync_messaging_scope(window, cx);
         let winter = self.ambient_effect().is_some();
@@ -583,6 +585,10 @@ impl Render for Desktop {
             None => self.composer_panel(window, cx),
         });
         let pet_layer = (showing_chat && !self.control_panel_open()).then(|| self.pane_pet.clone());
+        #[cfg(windows)]
+        let work_panel = self.work_panel(window, cx);
+        #[cfg(not(windows))]
+        let work_panel: Option<Div> = None;
         let snow_on = |surface| winter.then(|| crate::ambience::anchor(surface));
         let page = div()
             .id("desktop")
@@ -847,6 +853,7 @@ impl Render for Desktop {
                                     ))
                             }))
                             .children(settings)
+                            .children(work_panel)
                             .when(showing_chat, |this| {
                                 this.children(chat_header)
                                     .children(content)
@@ -2280,6 +2287,15 @@ impl Desktop {
                 session
                     .prompts
                     .iter()
+                    .filter(|(id, _)| {
+                        #[cfg(windows)]
+                        if self.selected.as_ref().is_some_and(|key| self.handled_work_question(key, id)) {
+                            return false;
+                        }
+                        #[cfg(not(windows))]
+                        let _ = id;
+                        true
+                    })
                     .map(|(key, prompt)| (key.clone(), prompt.clone()))
                     .collect::<Vec<_>>()
             })
@@ -3635,8 +3651,20 @@ pub(in crate::app) fn markdown(
             .selectable(true)
             .into_any_element();
     }
+    let table = crate::theme::table();
     TextView::markdown(id, text)
-        .style(style.code_block(chat_markdown::code_fence_style(px(120.))))
+        .style(
+            style
+                .code_block(chat_markdown::code_fence_style(px(120.)))
+                .table(
+                    gpui::StyleRefinement::default()
+                        .rounded(px(8.))
+                        .bg(table.surface)
+                        .border_color(table.line),
+                )
+                .table_head(gpui::StyleRefinement::default().font_weight(gpui::FontWeight::SEMIBOLD))
+                .table_cell(gpui::StyleRefinement::default().border_color(table.line)),
+        )
         .markdown_extensions(chat_markdown::code_fences())
         .inline_code_style(
             gpui::StyleRefinement::default()

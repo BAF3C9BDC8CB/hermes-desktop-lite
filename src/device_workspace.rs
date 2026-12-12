@@ -1,0 +1,362 @@
+//! Local Windows control channel. Only the Cua shim talks to the gateway.
+//! Preview frames go directly to the local renderer, never through device.exec.
+use crate::{
+    device_host::{Host, shell_path},
+    settings::ScreenMode,
+};
+use anyhow::{Result, ensure};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::Command,
+    sync::mpsc,
+};
+use uuid::Uuid;
+
+pub(crate) struct PreviewStyle {
+    colors: [u32; 8],
+    wallpaper: Option<Arc<gpui::RenderImage>>,
+    opacity: u8,
+}
+
+impl PreviewStyle {
+    pub(crate) fn new(wallpaper: Option<Arc<gpui::RenderImage>>, opacity: u8) -> Self {
+        let p = crate::theme::control_palette();
+        Self {
+            colors: [
+                p.chrome,
+                p.foreground,
+                p.muted,
+                p.line,
+                p.selection,
+                p.positive,
+                p.warning,
+                p.danger,
+            ],
+            wallpaper,
+            opacity,
+        }
+    }
+
+    // Sample only a small color wash for the window chrome. No file paths or
+    // background images are written to disk or sent to the gateway.
+    fn tint(&self) -> Option<Vec<u8>> {
+        let picture = self.wallpaper.as_ref()?;
+        let size = picture.size(0);
+        let (w, h) = (size.width.0 as usize, size.height.0 as usize);
+        let source = picture.as_bytes(0)?;
+        if w == 0 || h == 0 || source.len() < 4 * w * h || self.opacity == 0 {
+            return None;
+        }
+        let mut pixels = Vec::with_capacity(96 * 54 * 4);
+        for y in 0..54 {
+            for x in 0..96 {
+                let offset = (y * h / 54 * w + x * w / 96) * 4;
+                pixels.extend_from_slice(&source[offset..offset + 3]);
+                pixels.push((source[offset + 3] as u32 * self.opacity as u32 / 160) as u8);
+            }
+        }
+        Some(pixels)
+    }
+}
+
+pub(crate) fn desktop_runtime() -> bool {
+    let Some(base) = std::env::var_os("ProgramW6432").or_else(|| std::env::var_os("ProgramFiles"))
+    else {
+        return false;
+    };
+    PathBuf::from(base)
+        .join("dotnet/shared/Microsoft.WindowsDesktop.App")
+        .read_dir()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .split('.')
+                .next()
+                .and_then(|s| s.parse::<u32>().ok())
+                .is_some_and(|major| major >= 8)
+        })
+}
+
+pub(crate) fn driver_installed() -> bool {
+    use winreg::{RegKey, enums::HKEY_LOCAL_MACHINE};
+    RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(r"SOFTWARE\HermesDesktopLite\WorkDisplay")
+        .and_then(|key| key.get_value::<String, _>("Instance"))
+        .is_ok_and(|id| !id.is_empty())
+}
+
+pub(crate) async fn manage_driver(remove: bool) -> Result<()> {
+    let dir = crate::device_runtime::directory()
+        .ok_or_else(|| anyhow::anyhow!("No local runtime directory"))?;
+    let exe = dir.join("lite-control.exe");
+    tokio::task::spawn_blocking(move || crate::device_runtime::prepare(&dir)).await??;
+    let result = Command::new(exe)
+        .arg(if remove {
+            "driver-uninstall"
+        } else {
+            "driver-install"
+        })
+        .creation_flags(0x0800_0000)
+        .env("DOTNET_DISABLE_GUI_ERRORS", "1")
+        .stdin(Stdio::null())
+        .output()
+        .await?;
+    ensure!(
+        result.status.success() && driver_installed() != remove,
+        "Work display operation failed"
+    );
+    Ok(())
+}
+
+// A manual-reset event belongs to exactly one compact-panel lifetime. It
+// also reaches a busy worker when the command pipe or the viewer has closed.
+pub(crate) struct Lifetime(
+    std::os::windows::io::OwnedHandle,
+    std::os::windows::io::OwnedHandle,
+);
+
+impl Lifetime {
+    pub(crate) fn new(label: &str) -> Result<Self> {
+        Ok(Self(
+            Self::event(label, "End", false)?,
+            Self::event(label, "Closed", true)?,
+        ))
+    }
+    fn event(label: &str, kind: &str, ready: bool) -> Result<std::os::windows::io::OwnedHandle> {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::Threading::CreateEventW;
+        let name: Vec<u16> = format!(r"Local\HermesLite-{kind}-{label}")
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        let raw = unsafe { CreateEventW(std::ptr::null(), 1, ready as i32, name.as_ptr()) };
+        if raw.is_null() {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+    }
+    pub(crate) fn display_closed(&self) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::{
+            Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject,
+        };
+        unsafe { WaitForSingleObject(self.1.as_raw_handle(), 0) == WAIT_OBJECT_0 }
+    }
+    pub(crate) fn end(&self) {
+        use std::os::windows::io::AsRawHandle;
+        unsafe {
+            windows_sys::Win32::System::Threading::SetEvent(self.0.as_raw_handle());
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Route {
+    pub(crate) label: String,
+    pub(crate) exe: PathBuf,
+    mode: ScreenMode,
+}
+
+impl Route {
+    pub(crate) fn new(host: &Host, epoch: Uuid, owner: &str, mode: ScreenMode) -> Self {
+        Self {
+            label: session_label(epoch, owner),
+            exe: host.control(),
+            mode,
+        }
+    }
+
+    pub(crate) fn configure(&self, cmd: &mut Command) {
+        cmd.env("LITE_CONTROL_SESSION", &self.label)
+            .env("LITE_CONTROL_SCOPED", "1")
+            .env("LITE_CONTROL_PARENT", std::process::id().to_string())
+            .env("LITE_CONTROL_BIN", shell_path(&self.exe))
+            .env(
+                "LITE_CONTROL_MODE",
+                if self.mode == ScreenMode::Work {
+                    "work"
+                } else {
+                    "smart"
+                },
+            )
+            .env("DOTNET_DISABLE_GUI_ERRORS", "1");
+    }
+
+    fn helper(&self) -> Command {
+        let mut cmd = Command::new(&self.exe);
+        cmd.creation_flags(0x0800_0000)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true);
+        self.configure(&mut cmd);
+        cmd.env("LITE_CONTROL_OPERATOR", "1");
+        cmd
+    }
+
+    pub(crate) async fn run(&self, verb: &str) -> Result<Value> {
+        let mut cmd = self.helper();
+        cmd.arg(verb);
+        let out = tokio::time::timeout(Duration::from_secs(160), cmd.output()).await??;
+        let v: Value = serde_json::from_slice(&out.stdout)?;
+        ensure!(
+            v["ok"] == true,
+            "{}",
+            v["error"].as_str().unwrap_or("Work screen unavailable")
+        );
+        Ok(v)
+    }
+
+    pub(crate) async fn watch(
+        &self,
+        host: Arc<Host>,
+        preview: bool,
+        bounds: Option<[i32; 4]>,
+        style: PreviewStyle,
+        question: Option<String>,
+        output: mpsc::Sender<Event>,
+    ) -> Result<()> {
+        host.prepare().await?;
+        let mut cmd = self.helper();
+        cmd.args([
+            "--lite-watch",
+            &self.label,
+            if preview { "preview" } else { "quiet" },
+        ]);
+        cmd.env(
+            "LITE_PREVIEW_LANG",
+            if crate::i18n::is_english() {
+                "en"
+            } else {
+                "zh"
+            },
+        );
+        if let Some(rect) = bounds {
+            cmd.env("LITE_PREVIEW_RECT", serde_json::to_string(&rect)?);
+        } else {
+            cmd.env_remove("LITE_PREVIEW_RECT");
+        }
+        if let Some(text) = question {
+            cmd.env(
+                "LITE_PREVIEW_QUESTION",
+                text.replace('\0', "").chars().take(240).collect::<String>(),
+            );
+        } else {
+            cmd.env_remove("LITE_PREVIEW_QUESTION");
+        }
+        cmd.env("LITE_PREVIEW_COLORS", serde_json::to_string(&style.colors)?);
+        let tint = if preview { style.tint() } else { None };
+        drop(style);
+        if tint.is_some() {
+            cmd.stdin(Stdio::piped()).env("LITE_PREVIEW_TINT", "1");
+        } else {
+            cmd.env_remove("LITE_PREVIEW_TINT");
+        }
+        let mut child = cmd.spawn()?;
+        if let (Some(mut stdin), Some(pixels)) = (child.stdin.take(), tint) {
+            use tokio::io::AsyncWriteExt;
+            stdin.write_all(&pixels).await?;
+        }
+        let mut lines = BufReader::new(
+            child
+                .stdout
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("No work screen stream"))?,
+        )
+        .lines();
+        loop {
+            let line = tokio::select! {
+                _=output.closed()=>return Ok(()),
+                line=lines.next_line()=>line?,
+            };
+            let Some(line) = line else {
+                anyhow::bail!("Work screen viewer closed")
+            };
+            let event = match line.as_str() {
+                "preview ready" => continue,
+                "preview hide" => Event::Hide,
+                "preview stop" => Event::Action("stop"),
+                "preview pause" => Event::Action("pause"),
+                "preview resume" => Event::Action("resume"),
+                "preview complete-assist" => Event::Action("complete-assist"),
+                "preview takeback" => Event::Action("takeback"),
+                other => match other.strip_prefix("preview bounds ") {
+                    Some(rect) => Event::Bounds(serde_json::from_str(rect)?),
+                    None => Event::Status(serde_json::from_str(other)?),
+                },
+            };
+            if output.send(event).await.is_err() {
+                return Ok(());
+            }
+        }
+    }
+}
+
+pub(crate) enum Event {
+    Action(&'static str),
+    Bounds([i32; 4]),
+    Hide,
+    Status(Value),
+    Unavailable,
+}
+
+fn session_label(epoch: Uuid, owner: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update(epoch.as_bytes());
+    hash.update(owner.as_bytes());
+    format!(
+        "lite-{}",
+        hash.finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ending_one_turn_does_not_end_the_next() {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::{
+            Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+            System::Threading::WaitForSingleObject,
+        };
+        let first = Lifetime::new(&session_label(Uuid::new_v4(), "chat")).unwrap();
+        let second = Lifetime::new(&session_label(Uuid::new_v4(), "chat")).unwrap();
+        let state = |turn: &Lifetime| unsafe { WaitForSingleObject(turn.0.as_raw_handle(), 0) };
+        assert_eq!(state(&first), WAIT_TIMEOUT);
+        assert!(first.display_closed());
+        unsafe {
+            windows_sys::Win32::System::Threading::ResetEvent(first.1.as_raw_handle());
+        }
+        first.end();
+        assert!(!first.display_closed());
+        assert!(second.display_closed());
+        unsafe {
+            windows_sys::Win32::System::Threading::SetEvent(first.1.as_raw_handle());
+        }
+        assert!(first.display_closed());
+        assert_eq!(state(&first), WAIT_OBJECT_0);
+        assert_eq!(state(&first), WAIT_OBJECT_0);
+        assert_eq!(state(&second), WAIT_TIMEOUT);
+    }
+
+    #[test]
+    fn session_bound_across_calls_and_rotated_on_reconnect() {
+        let epoch = Uuid::new_v4();
+        let label = session_label(epoch, "chat");
+        assert_eq!(label, session_label(epoch, "chat"));
+        assert_ne!(label, session_label(epoch, "other"));
+        assert_ne!(label, session_label(Uuid::new_v4(), "chat"));
+        assert!(label.len() <= 72);
+    }
+}

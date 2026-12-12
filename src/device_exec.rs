@@ -147,6 +147,7 @@ async fn collect(
 pub(crate) async fn run(
     host: std::sync::Arc<Host>,
     script: Script,
+    #[cfg(windows)] route: Option<crate::device_workspace::Route>,
     mut cancel: oneshot::Receiver<()>,
 ) -> Result<Value> {
     let shell = host
@@ -161,6 +162,10 @@ pub(crate) async fn run(
     host.prepare().await?;
     let mut cmd = Command::new(shell);
     host.environment(&mut cmd);
+    #[cfg(windows)]
+    if let Some(route) = route {
+        route.configure(&mut cmd);
+    }
     // Stage the shell before attaching its process tree. No requested code runs before the gate opens.
     const GATE: &str = r#"IFS= read -r gate && [ "$gate" = start ] || exit 126
 exec 2>&1
@@ -171,6 +176,16 @@ shift
 if [ -n "${HERMES_LITE_CUA_SHIM:-}" ]; then
     function cua-driver { "$HERMES_LITE_CUA_SHIM" "$@"; }
     export -f cua-driver
+fi
+if [ -n "${LITE_CONTROL_BIN:-}" ]; then
+    function lite-control { "$LITE_CONTROL_BIN" "$@"; }
+    export -f lite-control
+fi
+# The gateway can source an older terminal snapshot in its command.
+# This execution's binding must survive it, including a change back to main mode.
+if [ -n "${HERMES_LITE_CUA_SHIM:-}" ]; then
+    readonly LITE_CONTROL_SESSION LITE_CONTROL_SCOPED LITE_CONTROL_PARENT LITE_CONTROL_BIN LITE_CONTROL_MODE
+    readonly HERMES_LITE_CUA_SHIM HERMES_LITE_CUA_EXECUTABLE HERMES_LITE_CUA_HELPER
 fi
 unset gate
 "#;

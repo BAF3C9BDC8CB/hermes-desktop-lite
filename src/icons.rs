@@ -35,6 +35,10 @@ pub const DOTS_VERTICAL: &str = "tabler/dots-vertical.svg";
 pub const FILE_TEXT: &str = "tabler/file-text.svg";
 pub const CLIPBOARD: &str = "tabler/clipboard.svg";
 pub const TERMINAL: &str = "tabler/terminal-2.svg";
+pub const WORK_RESUME: &str = "status/work-resume.svg";
+pub const WORK_STOP: &str = "status/work-stop.svg";
+pub const WORK_EYE: &str = "status/work-eye.svg";
+pub const WORK_EYE_OFF: &str = "status/work-eye-off.svg";
 pub const DESKTOP: &str = "status/desktop.svg";
 pub const ZAP: &str = "status/bolt.svg";
 pub const PHOTO: &str = "tabler/photo.svg";
@@ -184,6 +188,10 @@ const ASSETS: &[(&str, &[u8])] = &[
     (FILE_TEXT, include_bytes!("../assets/tabler/file-text.svg")),
     (CLIPBOARD, include_bytes!("../assets/tabler/clipboard.svg")),
     (TERMINAL, include_bytes!("../assets/tabler/terminal-2.svg")),
+    (WORK_RESUME, include_bytes!("../assets/status/work-resume.svg")),
+    (WORK_STOP, include_bytes!("../assets/status/work-stop.svg")),
+    (WORK_EYE, include_bytes!("../assets/status/work-eye.svg")),
+    (WORK_EYE_OFF, include_bytes!("../assets/status/work-eye-off.svg")),
     (DESKTOP, include_bytes!("../assets/status/desktop.svg")),
     (ZAP, include_bytes!("../assets/status/bolt.svg")),
     (PHOTO, include_bytes!("../assets/tabler/photo.svg")),

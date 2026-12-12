@@ -1,4 +1,7 @@
 /target/
+/work-screen/**/obj/
+/work-screen/**/bin/
+/work-screen/out/
 /.env
 /.env.*
 *.pdb

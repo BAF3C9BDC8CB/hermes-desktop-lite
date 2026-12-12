@@ -1,6 +1,7 @@
 #!/bin/bash
 # Hermes keeps its heartbeat and log on disk. Only the driver's IPC argument
 # needs the Win32 pipe namespace; every command for the session shares it.
+export DO_NOT_TRACK=1
 args=("$@")
 # @pointer-mode@
 pipe_prefix='\\.\pipe\hermes-lite-@bundle-id@-hcua-'
@@ -20,6 +21,22 @@ for ((i=0; i+1<$#; i++)); do
         break
     fi
 done
+result=
+# Keep the driver's command line and JSON envelope unchanged for the gateway.
+if [[ $1 == call && -n ${LITE_CONTROL_BIN:-} ]]; then
+    case $2 in
+        get_window_state|get_desktop_state|screenshot|click|right_click|middle_click|double_click|drag|scroll|type_text|press_key|hotkey|set_value|bring_to_front|focus_app|activate_app|move_cursor)
+            if ! result=$(printf '%s' "$3" | "$LITE_CONTROL_BIN" --lite-gate "$2"); then
+                if [[ $result == *'"isError":true'* ]]; then
+                    printf '%s\n' "$result"
+                else
+                    printf '%s\n' '{"isError":true,"code":"work_screen_unavailable","message":"Lite work screen unavailable. Check the Windows Desktop Runtime and recapture."}'
+                fi
+                exit 1
+            fi
+            ;;
+    esac
+fi
 if [[ $1 == call && $2 == double_click && $3 == *'"button"'* ]]; then
     # Hermes also supplies click's default button to double_click, whose
     # Windows schema already implies left. Preserve the target and other args.
@@ -28,6 +45,11 @@ fi
 if [[ $1 == call && ( $2 == get_window_state || $2 == get_desktop_state ) ]]; then
     # The driver canonicalizes the PNG name to \\?\C:\...; Hermes subsequently
     # reads that file with Bash utilities. Convert only that JSON string.
+    if [[ $result == reframe && -x $HERMES_LITE_CUA_HELPER ]]; then
+        set -o pipefail
+        "$HERMES_LITE_CUA_EXECUTABLE" "${args[@]}" | "$LITE_CONTROL_BIN" --lite-frame "$3" | "$HERMES_LITE_CUA_HELPER" --device-screenshot-result "$3"
+        exit $?
+    fi
     if [[ -x $HERMES_LITE_CUA_HELPER ]]; then
         "$HERMES_LITE_CUA_EXECUTABLE" "${args[@]}" | "$HERMES_LITE_CUA_HELPER" --device-screenshot-result "$3"
         codes=("${PIPESTATUS[@]}")

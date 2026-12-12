@@ -176,6 +176,9 @@ mod gateway_panel;
 use gateway_panel::GatewayPanel;
 #[path = "device_access.rs"]
 mod device_access;
+#[cfg(windows)]
+#[path = "work_skill.rs"]
+mod work_skill;
 
 #[path = "pet_controller.rs"]
 mod pet_controller;
@@ -1704,7 +1707,11 @@ impl Desktop {
                     self.banner = Some(reason.into());
                 }
             }
-            Update::Frame(frame) => self.frame(frame, window, cx),
+            Update::Frame(frame) => {
+                self.frame(frame, window, cx);
+                #[cfg(windows)]
+                self.sync_work_help(window, cx);
+            }
             Update::AttachmentCancelled(id) => {
                 self.pending.remove(&id);
             }
@@ -1970,8 +1977,10 @@ impl Desktop {
             }
             let Some(session) = self.sessions.get_mut(&key) else {
                 #[cfg(windows)]
-                if matches!(kind, "message.complete" | "session.reclaimed") {
-                    self.device.finish_screen_turn(sid, &key);
+                match kind {
+                    "session.reclaimed" => self.device.end_screen_session(sid, &key),
+                    "message.complete" => self.device.finish_screen_turn(sid, &key),
+                    _ => {}
                 }
                 if self.pending.values().any(|call| {
                     matches!(
@@ -1988,7 +1997,7 @@ impl Desktop {
             };
             #[cfg(windows)]
             if kind == "session.reclaimed" {
-                self.device.finish_screen_turn(sid, &key);
+                self.device.end_screen_session(sid, &key);
             }
             if matches!(kind, "session.replay_gap" | "session.reclaimed") {
                 session.attached = false;
@@ -2463,7 +2472,7 @@ impl Desktop {
         session.replace_snapshot(response, self.canonical, keep);
         if old_runtime != session.runtime && !old_runtime.is_empty() {
             #[cfg(windows)]
-            self.device.finish_screen_turn(&old_runtime, "");
+            self.device.end_screen_session(&old_runtime, "");
             self.aliases.remove(&old_runtime);
         }
         if response["messages_omitted"] != true && response["hydrating"] != true {
@@ -3099,6 +3108,10 @@ impl Desktop {
         let Some(key) = self.selected.clone() else {
             return;
         };
+        self.stop_session(key);
+    }
+
+    fn stop_session(&mut self, key: String) {
         let Some(session) = self
             .sessions
             .get(&key)

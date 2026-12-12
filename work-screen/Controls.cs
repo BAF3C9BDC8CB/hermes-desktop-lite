@@ -1,0 +1,246 @@
+using System.Windows.Automation;
+using System.Runtime.InteropServices;
+using System.Windows.Media;
+using static ScreenLab.Native;
+using static LiteControl.Problem;
+
+namespace LiteControl;
+
+internal sealed record Field(AutomationElement Element, Rectangle Bounds, bool Editable);
+
+internal static class Controls
+{
+    static Rectangle Frame(AutomationElement e)
+    {
+        var b = e.Current.BoundingRectangle;
+        return b.IsEmpty ? Rectangle.Empty : new Rectangle((int)b.X, (int)b.Y, (int)b.Width, (int)b.Height);
+    }
+    internal static object Inspect(Target t, bool labels)
+    {
+        var layout = t.Current;
+        var root = AutomationElement.FromHandle(t.H);
+        var condition = new OrCondition(new[] { ControlType.Edit, ControlType.Document, ControlType.Button }
+            .Select(k => new PropertyCondition(AutomationElement.ControlTypeProperty, k)).ToArray<Condition>());
+        var items = new List<object>();
+        foreach (AutomationElement e in root.FindAll(TreeScope.Descendants, condition))
+        {
+            if (items.Count >= 100) break;
+            var c = e.Current;
+            if (c.IsPassword || c.ProcessId != t.Id || !c.IsEnabled || c.IsOffscreen) continue;
+            var rect = Frame(e);
+            if (!layout.Client.Contains(rect) || rect.Width < 2 || rect.Height < 2) continue;
+            bool editable = c.ControlType != ControlType.Button;
+            if (editable && (!e.TryGetCurrentPattern(ValuePattern.Pattern, out var v) || ((ValuePattern)v).Current.IsReadOnly)) continue;
+            if (!editable && !e.TryGetCurrentPattern(InvokePattern.Pattern, out _)) continue;
+            int key = items.Count + 1;
+            t.Fields[key] = new(e, rect, editable);
+            rect.Offset(-layout.Client.X, -layout.Client.Y);
+            string? name = labels ? c.Name : null;
+            items.Add(new { field = key, role = editable ? "edit" : "button", bounds = Win.Box(rect), label = name?[..Math.Min(100, name.Length)] });
+        }
+        Check(!t.Refresh(), "stale_observation", "Window moved during inspection");
+        return items;
+    }
+    static Field Resolve(Target t, Request req, bool editable)
+    {
+        var key = req.Number("field", 1);
+        if (!t.Fields.TryGetValue(key, out var field) || field.Editable != editable)
+            throw new Problem("unknown_field", "Inspect again and use the matching control type");
+        var e = field.Element;
+        var c = e.Current;
+        Check(c.IsEnabled && !c.IsOffscreen && !c.IsPassword && c.ProcessId == t.Id && Frame(e) == field.Bounds,
+            "stale_observation", "Control changed since inspect");
+        var top = AutomationElement.FromHandle(t.H);
+        var current = e;
+        for (int i = 0; i < 60 && current != null; i++)
+        {
+            if (Automation.Compare(current, top)) return field;
+            current = TreeWalker.RawViewWalker.GetParent(current);
+        }
+        throw new Problem("stale_observation", "Control no longer belongs to target");
+    }
+    [DllImport("user32", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern nint SendMessageTimeoutW(nint h, uint msg, nint undo, string text, uint flags, uint ms, out nint result);
+
+    static nint PlainEdit(Target t, AutomationElement e)
+    {
+        nint h = e.Current.NativeWindowHandle;
+        if (h == 0 || Pid(h) != t.Id || GetAncestor(h, 2) != t.H || !Win.IsWindowEnabled(h)) return 0;
+        var name = Win.Class(h);
+        return name.Equals("Edit", StringComparison.OrdinalIgnoreCase) ||
+            name.StartsWith("WindowsForms10.EDIT.", StringComparison.OrdinalIgnoreCase) ? h : 0;
+    }
+    internal static async Task<(string effect, string route)> SetValue(Target t, Request req, string text, Action begin)
+    {
+        var control = Resolve(t, req, true).Element;
+        var pattern = (ValuePattern)control.GetCurrentPattern(ValuePattern.Pattern);
+        Check(!pattern.Current.IsReadOnly && pattern.Current.Value == "", "occupied_field", "Only writable empty controls are accepted");
+        // Some MSAA-backed providers activate WinForms when SetValue is invoked.
+        // Use the exact native edit control when UIA can prove its identity.
+        nint h = req.Options.GetValueOrDefault("via") == "uia" ? 0 : PlainEdit(t, control);
+        begin();
+        if (h == 0) pattern.SetValue(text);
+        else
+        {
+            Check(PlainEdit(t, control) == h && pattern.Current.Value == "", "target_changed", "Edit changed before insertion");
+            Check(SendMessageTimeoutW(h, 0x00c2, 1, text, 0x23, 1200, out _) != 0, "edit_timeout", "Edit insertion was not confirmed");
+        }
+        await Task.Delay(130);
+        return (pattern.Current.Value == text ? "verified" : "unknown", h != 0 ? "edit_replace_sel" : "uia_value");
+    }
+    internal static (string effect, string route) Invoke(Target t, Request req, Action begin)
+    {
+        var e = Resolve(t, req, false).Element;
+        var pattern = (InvokePattern)e.GetCurrentPattern(InvokePattern.Pattern);
+        nint h = e.Current.NativeWindowHandle;
+        string cls = Win.Class(h);
+        bool native = h != 0 && Pid(h) == t.Id && GetAncestor(h, 2) == t.H && Win.IsWindowEnabled(h)
+            && (cls.Equals("Button", StringComparison.OrdinalIgnoreCase) || cls.StartsWith("WindowsForms10.BUTTON.", StringComparison.OrdinalIgnoreCase));
+        begin();
+        if (native)
+        {
+            Check(PostMessageW(h, 0xf5, 0, 0), "message_rejected", "Button rejected the click");
+            return ("unverified", "button_click");
+        }
+        pattern.Invoke();
+        return ("unverified", "uia_invoke");
+    }
+}
+
+internal static class Messages
+{
+    internal static Point PointOf(Request q) => new(q.Number("x"), q.Number("y"));
+    internal static Point Absolute(Target t, Point p)
+    {
+        var r = t.Current.Client;
+        Check(p.X >= 0 && p.Y >= 0 && p.X < r.Width && p.Y < r.Height, "outside_window", "Choose a point in the client frame");
+        var a = new Point(p.X + r.X, p.Y + r.Y);
+        Check(t.Current.ScreenBounds.Contains(a), "offscreen", "Target pixel outside the current display");
+        return a;
+    }
+    static nint Recipient(Target t, Point p)
+    {
+        var child = WindowFromPoint(p);
+        Check(child != 0 && Pid(child) == t.Id && GetAncestor(child, 2) == t.H && Win.IsWindowEnabled(child),
+            "occluded", "Point is covered or not owned by this target");
+        return child;
+    }
+    static int Packed(Point p)
+    {
+        Check(p.X >= short.MinValue && p.X <= short.MaxValue && p.Y >= short.MinValue && p.Y <= short.MaxValue, "coordinate_overflow", "Coordinates cannot be encoded");
+        return (p.Y << 16) | (ushort)p.X;
+    }
+    static void Send(nint hwnd, uint msg, int wp, int lp)
+    {
+        Check(PostMessageW(hwnd, msg, wp, lp), "message_rejected", "Window rejected the message");
+    }
+    internal static async Task<string> Scroll(Target t, Request q, Action begin, Action verify)
+    {
+        int steps = q.Number("steps", -10, 10);
+        Check(steps != 0, "invalid_steps", "Choose a nonzero signed wheel count");
+        var p = Absolute(t, PointOf(q));
+        var h = Recipient(t, p);
+        int hover = Packed(Win.Local(h, p)), screen = Packed(p);
+        begin();
+        Send(h, 0x200, 0, hover);
+        // WM_MOUSEWHEEL takes physical screen coordinates, not scaled client coordinates.
+        for (int i = 0; i < Math.Abs(steps); i++)
+        {
+            await Task.Delay(75); verify();
+            Check(Recipient(t, p) == h, "target_changed", "Scroll recipient changed");
+            Send(h, 0x20a, (Math.Sign(steps) * 120) << 16, screen);
+        }
+        return "unverified";
+    }
+    internal static async Task<string> Type(Target t, string text, Action begin, Action verify)
+    {
+        Check(!text.Any(char.IsSurrogate), "unsupported_text", "Use UIA for supplementary characters");
+        begin();
+        foreach (char c in text)
+        {
+            verify();
+            Send(t.H, 0x102, c, 1);
+            await Task.Delay(12);
+        }
+        return "unverified";
+    }
+    internal static async Task<string> Gesture(Target t, IReadOnlyList<Point> points, Action begin, Action verify)
+    {
+        var absolute = points.Select(p => Absolute(t, p)).ToArray();
+        var receiver = Recipient(t, absolute[0]);
+        var mapped = absolute.Select(p =>
+        {
+            Check(Recipient(t, p) == receiver, "target_changed", "Gesture crosses a control boundary");
+            return Packed(Win.Local(receiver, p));
+        }).ToArray();
+        begin();
+        Send(receiver, 0x200, 0, mapped[0]);
+        await Task.Delay(55); verify();
+        Check(Recipient(t, absolute[0]) == receiver, "target_changed", "Pointer target changed");
+        int last = mapped[0];
+        Send(receiver, 0x201, 1, last);
+        try
+        {
+            for (int i = 1; i < mapped.Length; i++)
+            {
+                await Task.Delay(8); verify();
+                Check(Recipient(t, absolute[i]) == receiver, "target_changed", "Pointer target changed");
+                last = mapped[i]; Send(receiver, 0x200, 1, last);
+            }
+            await Task.Delay(30);
+        }
+        finally
+        {
+            if (t.Live && Pid(receiver) == t.Id && GetAncestor(receiver, 2) == t.H) Send(receiver, 0x202, 0, last);
+        }
+        return "unverified";
+    }
+}
+
+internal static class Stroke
+{
+    internal static List<Point> Parse(string path)
+    {
+        Check(path.Length is >= 3 and <= 4096 && !string.IsNullOrWhiteSpace(path) && path.TrimStart()[0] is 'M' or 'm' &&
+            path.All(c => "MmLlHhVvCcQqZz+-., 0123456789".Contains(c)) && path.Count(c => c is 'M' or 'm') == 1,
+            "invalid_path", "Provide one M/L/H/V/Q/C/Z stroke");
+        PathGeometry g;
+        try
+        {
+            var curve = Geometry.Parse(path);
+            var bounds = curve.Bounds;
+            Check(!bounds.IsEmpty && bounds.X >= 0 && bounds.Y >= 0 && bounds.Right <= 32000 && bounds.Bottom <= 32000,
+                "invalid_path", "Invalid stroke bounds");
+            g = curve.GetFlattenedPathGeometry(0.65, ToleranceType.Absolute);
+        }
+        catch (Exception e) when (e is FormatException or ArgumentException or InvalidOperationException)
+        {
+            throw new Problem("invalid_path", "Cannot parse stroke");
+        }
+        Check(g.Figures.Count == 1, "invalid_path", "Expected a single stroke");
+        var fig = g.Figures[0];
+        var output = new List<Point>();
+        var last = fig.StartPoint;
+        Point Pixel(System.Windows.Point p) => new((int)Math.Round(p.X), (int)Math.Round(p.Y));
+        output.Add(Pixel(last));
+        void Line(System.Windows.Point p)
+        {
+            int count = Math.Max(1, (int)Math.Ceiling((p - last).Length / 6));
+            Check(count + output.Count <= 450, "stroke_limit", "Use a shorter stroke");
+            for (int j = 1; j <= count; j++) output.Add(Pixel(last + (p - last) * ((double)j / count)));
+            last = p;
+        }
+        foreach (var segment in fig.Segments)
+        {
+            switch (segment)
+            {
+                case PolyLineSegment poly: foreach (var p in poly.Points) Line(p); break;
+                case LineSegment line: Line(line.Point); break;
+                default: throw new Problem("invalid_path", "Unsupported curve");
+            }
+        }
+        if (fig.IsClosed) Line(fig.StartPoint);
+        Check(output.Distinct().Skip(1).Any(), "invalid_path", "Empty stroke");
+        return output;
+    }
+}

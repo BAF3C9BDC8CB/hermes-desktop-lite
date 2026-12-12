@@ -20,13 +20,14 @@
   <br><sub>Live themes: Winter Night · Sweet Dream · Deep Sea · Summer Day (rendered in real time)</sub>
 </p>
 
-Hermes Lite is a third-party client for Hermes Agent, with a desktop app (Rust + GPUI) and a mobile app (Flutter). Connect it to your own Hermes gateway to browse conversations, send messages, share attachments and talk by voice, and to let Hermes operate your computer remotely.
+Hermes Lite connects to your own Hermes gateway from a desktop app built with Rust and GPUI or a mobile app built with Flutter.
 
 > Hermes Lite is a community project and is not made by Nous Research.
 
 - **Performance**: the main window appears 0.85 s after a cold start, with about a seventh of the official desktop client's memory use. See [Performance](#performance)
 - **Themes**: 12 built-in themes, 8 of them animated, plus AI-assisted theme design. See [Live themes](#live-themes)
 - **Desktop pet**: a built-in pet, Xiaoke, driven by her own Hermes conversation. See [Desktop pet](#desktop-pet)
+- **[Windows work screen](work-screen/README.en.md)** lets Hermes use your open apps on a virtual display while you keep working on your main screen.
 - **Cross-platform**: desktop apps for Windows, macOS and Linux; mobile apps for Android and iOS
 
 Bug reports and feature requests go to [Issues](https://github.com/hejuntt1014/hermes-desktop-lite/issues).
@@ -96,22 +97,6 @@ On Windows x64, Lite v0.1.0 took **84% less time** than the official Hermes Desk
 | Private memory after warm start | 191.0 MiB | 747.4 MiB |
 
 Both clients used the same profile and restored the same conversation containing one prompt and one reply. Figures are medians of three runs. The official client was built from upstream commit `e96221fa73d2`.
-
-## Desktop
-
-### SSH gateway and terminal
-
-In Settings → Gateway connection → SSH, enter `user@host:port` or an OpenSSH alias. The username and port are optional. Verify the host fingerprint in a system terminal first. Configure a key or SSH agent so `ssh -o BatchMode=yes alias` works without prompts. Set custom keys, jump hosts and ports in `~/.ssh/config`.
-
-The Linux or macOS host must allow SSH local forwarding and support `hermes gateway ensure` and `hermes gateway tickets`. Test and save the connection, then open the terminal to the left of Search in the title bar. Each tab runs its own SSH session under the remote account.
-
-- **Conversations**: tabs, pinning and archiving, branches and date groups, full-text search and profile switching; long conversations load in pages and remember where you were reading
-- **Chat**: streamed replies, reasoning, tool-call summaries, task lists, clarification and approval cards, plus edit, retry, branch and export
-- **Workspace**: browse remote files, reference files and folders, review Git changes, and drag, drop or paste to attach files
-- **Voice**: dictation, voice conversation (GPT-Live or speech-to-text) and wake word
-- **Computer control**: let Hermes operate your Windows computer remotely. Copy the [lite-desktop-control skill directory](skills/lite-desktop-control) into the target gateway profile's `skills/` directory and use it from the next chat. It uses the official Hermes 1.0 computer-use interface for window targeting, canvas input and verification. While Hermes works, Lite docks on the right, vertically centered at about 58% of the available screen height; in Settings → Gateway connection → Computer use you can turn off docking or set the compact window's transparency from 0% to 80% (20% by default). The Windows executable includes the device driver and a Bash runtime. Lite extracts them to its per-user cache on the first local action. With the shared system pointer, foreground clicks leave the pointer at the click and drags leave it at the release point.
-- **Scheduled tasks**: see and manage the gateway's scheduled tasks in the sidebar, with results collected in an inbox
-- **Connection**: a local gateway or a remote one, with an access token or browser sign-in
 
 ## Desktop pet
 

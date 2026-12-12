@@ -103,6 +103,8 @@ pub(super) struct SettingsView {
     control_transparency: Entity<SliderState>,
     #[cfg(windows)]
     _control_subscription: Subscription,
+    #[cfg(windows)]
+    pub driver_busy: bool,
 }
 
 impl SettingsView {
@@ -155,6 +157,8 @@ impl SettingsView {
             control_transparency,
             #[cfg(windows)]
             _control_subscription: control_subscription,
+            #[cfg(windows)]
+            driver_busy: false,
         }
     }
 }
@@ -874,7 +878,13 @@ impl Desktop {
                         self.device_mode(), |this, mode, _, cx| this.set_device_mode(mode, cx), cx),
                 ))
             })
-            .when(cfg!(windows) && access_available && self.device_mode() != DeviceMode::Off, |panel| {
+            .children({
+                #[cfg(windows)]
+                { (access_available && self.device_mode() != DeviceMode::Off).then(||self.work_preferences(cx)) }
+                #[cfg(not(windows))]
+                { None::<Div> }
+            })
+            .when(cfg!(windows) && access_available && self.device_mode() != DeviceMode::Off && self.work_prefs().mode == crate::settings::ScreenMode::Main, |panel| {
                 panel.child(setting_row(tr("控制指针"), Some(tr("共享时高亮 Windows 鼠标；后台控件操作不会移动系统指针。")),
                     segments("device-pointer", [(false,tr("共享系统鼠标")), (true,tr("独立指针"))],
                         self.settings.independent_device_pointer, |this, separate, _, cx| {
@@ -891,7 +901,8 @@ impl Desktop {
                 {
                     let prefs = self.settings.control_panel;
                     vec![
-                        setting_row(tr("控制电脑时自动缩到右侧"), None,
+                        self.driver_preferences(cx),
+                        setting_row(tr("主屏控制时将聊天窗口缩到右侧"), None,
                             Switch::new("auto-control-panel").small().checked(prefs.enabled)
                                 .on_click(cx.listener(|this, enabled: &bool, window, cx| {
                                     this.enable_control_panel(*enabled, window);

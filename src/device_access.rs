@@ -15,6 +15,10 @@ use std::{
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
+#[cfg(windows)]
+#[path = "work_panel.rs"]
+mod work_panel;
+
 type Sender = mpsc::UnboundedSender<Outgoing>;
 struct Grant {
     session: String,
@@ -32,7 +36,11 @@ struct Running {
 #[derive(Default)]
 pub(super) struct DeviceAccess {
     pub supported: bool,
-    epoch: Uuid,
+    pub(super) epoch: Uuid,
+    #[cfg(windows)]
+    pub(super) skills: super::work_skill::Sync,
+    #[cfg(windows)]
+    work: Option<work_panel::Workspace>,
     host: Option<Arc<Host>>,
     prompt: bool,
     grants: HashMap<String, Grant>,
@@ -42,7 +50,11 @@ pub(super) struct DeviceAccess {
     #[cfg(windows)]
     panel: Option<crate::device_panel::ControlPanel>,
     #[cfg(windows)]
+    restoring: Option<String>,
+    #[cfg(windows)]
     screen_turns: std::collections::HashSet<String>,
+    #[cfg(windows)]
+    stopped: std::collections::HashSet<String>,
 }
 
 fn answer(out: &Sender, id: Value, result: Value) {
@@ -117,26 +129,85 @@ fn device_dialog(
 
 #[cfg(windows)]
 impl DeviceAccess {
+    pub(super) fn end_screen_session(&mut self, runtime: &str, stored: &str) {
+        if self.work.as_ref().is_some_and(|w| w.owner == runtime || w.owner == stored) {
+            for call in self.running.values_mut().filter(|call| call.screen && (call.session == runtime || call.session == stored)) {
+                if let Some(cancel) = call.cancel.take() { let _ = cancel.send(()); }
+            }
+            self.close_workspace();
+            self.indicator = None;
+        }
+        self.finish_screen_turn(runtime, stored);
+    }
+
     pub(super) fn finish_screen_turn(&mut self, runtime: &str, stored: &str) {
-        self.screen_turns.remove(runtime);
-        self.screen_turns.remove(stored);
+        self.stopped.remove(runtime);
+        self.stopped.remove(stored);
+        let finished = self.screen_turns.remove(runtime) | self.screen_turns.remove(stored);
+        if finished && let Some(work) = self.work.as_mut().filter(|w| w.owner == runtime || w.owner == stored) {
+            work.finish_turn();
+        }
         self.hide_if_idle();
+    }
+
+    fn close_workspace(&mut self) {
+        if let Some(label) = self.work.take().and_then(work_panel::Workspace::close) {
+            self.restoring = Some(label);
+        }
+        if self.restoring.is_none() {
+            self.panel = None;
+        }
     }
 
     fn hide_if_idle(&mut self) {
         if self.screen_turns.is_empty() && !self.running.values().any(|call| call.screen) {
             self.indicator = None;
-            self.panel = None;
+            if self.work.as_ref().is_none_or(|w| w.unused()) {
+                self.close_workspace();
+            }
         }
     }
 }
 
 impl Desktop {
     #[cfg(windows)]
+    fn show_control_signal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.device.indicator.is_some() { return; }
+        let (exit, stop) = oneshot::channel();
+        let skip = self.device.work.as_ref().and_then(|w| w.work_origin());
+        let shared = self.device.work.is_none() && !self.settings.independent_device_pointer;
+        let signal = crate::device_indicator::Indicator::show(shared, skip, exit);
+        let id = signal.id;
+        self.device.indicator = Some(signal);
+        cx.spawn_in(window, async move |view, cx| {
+            if stop.await.is_err() { return; }
+            let _ = view.update_in(cx, |this, window, cx| {
+                if this.device.indicator.as_ref().is_none_or(|i| i.id != id) { return; }
+                this.device.indicator = None;
+                if this.device.work.is_some() {
+                    this.work_command("stop", window, cx);
+                } else {
+                    let users = &this.device.screen_turns;
+                    this.device.stopped.extend(users.iter().cloned());
+                    for call in this.device.running.values_mut().filter(|c| c.screen) {
+                        if let Some(cancel) = call.cancel.take() { let _ = cancel.send(()); }
+                    }
+                    let keys = this.sessions.iter()
+                        .filter(|(key, s)| users.contains(*key) || users.contains(&s.runtime))
+                        .map(|(k, _)| k.clone()).collect::<Vec<_>>();
+                    this.device.panel = None;
+                    for key in keys { this.stop_session(key); }
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    #[cfg(windows)]
     fn open_control_panel(&mut self, window: &Window) {
         let prefs = self.settings.control_panel;
         if prefs.enabled && self.device.panel.is_none()
-            && let Some(mut panel) = crate::device_panel::ControlPanel::open(window, prefs.alpha()) {
+            && let Some(mut panel) = crate::device_panel::ControlPanel::open(window, prefs.alpha(), self.work_prefs().mode != crate::settings::ScreenMode::Main) {
             for _ in self.device.running.values().filter(|call| call.input) {
                 panel.begin_call();
             }
@@ -149,7 +220,7 @@ impl Desktop {
         self.settings.control_panel.enabled = enabled;
         if !enabled {
             self.device.panel = None;
-        } else if self.device.indicator.is_some() {
+        } else if self.device.indicator.is_some() && self.device.work.as_ref().is_none_or(|w| w.on_main()) {
             self.open_control_panel(window);
         }
     }
@@ -174,6 +245,10 @@ impl Desktop {
             return None;
         }
         let host = self.device.host.as_ref()?;
+        #[cfg(windows)]
+        if self.work_prefs().mode != crate::settings::ScreenMode::Main && !host.has_work_runtime {
+            return Some(tr("工作屏需要 .NET 8 或更高版本的桌面运行时"));
+        }
         if host.shell.is_none() {
             return Some(tr(
                 "需要 Bash 才能执行本机操作。Windows 请安装 Git for Windows。",
@@ -183,6 +258,12 @@ impl Desktop {
             .is_none()
             .then(|| tr("文件和终端已就绪。屏幕操作需要本机安装 cua-driver。"))
     }
+
+    pub(super) fn work_prefs(&self) -> crate::settings::WorkPreferences {
+        self.gateway.as_ref().filter(|g| !g.is_local())
+            .and_then(|g| self.settings.work_screens.get(g.url.as_str()).copied()).unwrap_or_default()
+    }
+
 
     pub(super) fn device_mode(&self) -> DeviceMode {
         self.gateway
@@ -261,7 +342,13 @@ impl Desktop {
 
     pub(super) fn device_connected(&mut self, supported: bool) {
         // Dropping the cancellation senders stops active process trees, even on reconnect to the same URL.
+        #[cfg(windows)]
+        self.device.close_workspace();
         self.device = DeviceAccess {
+            #[cfg(windows)]
+            panel: self.device.panel.take(),
+            #[cfg(windows)]
+            restoring: self.device.restoring.take(),
             supported,
             epoch: Uuid::new_v4(),
             ..Default::default()
@@ -275,7 +362,8 @@ impl Desktop {
         let id = &self.settings.device_id;
         let mut descriptor = json!({"device_id":id,"mode":"off"});
         if self.device_enabled() {
-            if let Some(host) = Host::detect(self.settings.independent_device_pointer) {
+            let independent = self.settings.independent_device_pointer || self.work_prefs().mode != crate::settings::ScreenMode::Main;
+            if let Some(host) = Host::detect(independent) {
                 descriptor = host.declaration(
                     id,
                     if self.device_mode() == DeviceMode::Always {
@@ -464,7 +552,22 @@ impl Desktop {
             return;
         };
         #[cfg(windows)]
-        let screen = script.command.contains("cua-driver") && script.command.contains("--socket");
+        let screen = (script.command.contains("cua-driver") && script.command.contains("--socket"))
+            || script.command.contains("lite-control");
+        #[cfg(windows)]
+        let route = screen.then(||self.work_route(session, &host)).flatten();
+        #[cfg(windows)]
+        if screen && self.device.stopped.contains(session) {
+            refuse(&out, id, 4403, "Computer use was stopped by the user.");
+            return;
+        }
+        #[cfg(windows)]
+        if screen && let Some(route) = &route {
+            if !self.bind_work_screen(session, route.clone(), window, cx) {
+                refuse(&out, id, 4403, "Work screen is busy or paused. Wait for the user to resume the workspace.");
+                return;
+            }
+        }
         #[cfg(windows)]
         let input = screen && ![" call get_window_state ", " call get_desktop_state ", " call list_apps ",
             " call list_windows ", " call start_session ", " serve ", " mcp "]
@@ -473,16 +576,15 @@ impl Desktop {
         if screen {
             // The model may spend several seconds inspecting a frame before its next input.
             self.device.screen_turns.insert(session.to_owned());
-            if self.device.indicator.is_none() {
+            self.show_control_signal(window, cx);
+            if route.is_none() && self.device.panel.is_none() {
                 self.open_control_panel(window);
                 cx.notify();
             }
-            if input && let Some(panel) = &mut self.device.panel {
+            if input && route.is_none() && let Some(panel) = &mut self.device.panel {
                 panel.begin_call();
             }
-            self.device.indicator.get_or_insert_with(|| {
-                crate::device_indicator::Indicator::show(!self.settings.independent_device_pointer)
-            });
+
         }
         let (cancel, stop) = oneshot::channel();
         self.device.running.insert(
@@ -497,7 +599,12 @@ impl Desktop {
             },
         );
         let epoch = self.device.epoch;
-        let job = self.runtime.spawn(device_exec::run(host, script, stop));
+        let job = self.runtime.spawn(device_exec::run(
+            host, script,
+            #[cfg(windows)]
+            route,
+            stop,
+        ));
         cx.spawn_in(window, async move |view, cx| {
             let result = job.await;
             let _ = view.update_in(cx, |this, _, _cx| {
@@ -507,7 +614,7 @@ impl Desktop {
                 this.device.running.remove(&exec);
                 #[cfg(windows)]
                 if screen {
-                    if input && let Some(panel) = &mut this.device.panel {
+                    if input && this.device.work.is_none() && let Some(panel) = &mut this.device.panel {
                         panel.end_call();
                     }
                     this.device.hide_if_idle();

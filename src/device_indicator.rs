@@ -37,7 +37,55 @@ fn blend(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 }
 
 #[derive(Default)]
-pub(crate) struct Indicator(Vec<usize>);
+pub(crate) struct Indicator {
+    windows: Vec<usize>,
+    hook: usize,
+    pub(crate) id: uuid::Uuid,
+}
+
+thread_local! {
+    static ESCAPE: RefCell<Option<tokio::sync::oneshot::Sender<()>>> = const { RefCell::new(None) };
+}
+
+fn physical_escape(message: u32, event: &KBDLLHOOKSTRUCT) -> bool {
+    message == WM_KEYDOWN
+        && event.vkCode == 0x1b
+        && event.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED | LLKHF_ALTDOWN) == 0
+}
+
+unsafe extern "system" fn exit_key(code: i32, message: WPARAM, data: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32
+        && physical_escape(message as u32, unsafe {
+            &*(data as *const KBDLLHOOKSTRUCT)
+        })
+        && ![0x10, 0x11, 0x12, 0x5b, 0x5c].iter().any(|key| unsafe {
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(*key) < 0
+        })
+        && let Some(stop) = ESCAPE.take()
+        && stop.send(()).is_ok()
+    {
+        return 1;
+    }
+    unsafe { CallNextHookEx(ptr::null_mut(), code, message, data) }
+}
+
+#[cfg(test)]
+#[test]
+fn only_physical_escape_down_can_end_control() {
+    let mut event = KBDLLHOOKSTRUCT {
+        vkCode: 0x1b,
+        ..Default::default()
+    };
+    assert!(physical_escape(WM_KEYDOWN, &event));
+    assert!(!physical_escape(WM_KEYUP, &event));
+    for flags in [LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, LLKHF_ALTDOWN] {
+        event.flags = flags;
+        assert!(!physical_escape(WM_KEYDOWN, &event));
+    }
+    event.flags = 0;
+    event.vkCode = 13;
+    assert!(!physical_escape(WM_KEYDOWN, &event));
+}
 
 struct Pointer {
     colors: Colors,
@@ -223,7 +271,13 @@ unsafe fn render_pointer(
 
 impl Drop for Indicator {
     fn drop(&mut self) {
-        for hwnd in self.0.drain(..) {
+        if self.hook != 0 {
+            unsafe {
+                UnhookWindowsHookEx(self.hook as HHOOK);
+            }
+            ESCAPE.take();
+        }
+        for hwnd in self.windows.drain(..) {
             unsafe {
                 if POINTERS.with(|s| s.borrow_mut().remove(&hwnd)).is_some() {
                     KillTimer(hwnd as HWND, 1);
@@ -242,7 +296,11 @@ unsafe extern "system" fn monitor(_: HMONITOR, _: HDC, rect: *mut RECT, data: LP
 }
 
 impl Indicator {
-    pub fn show(shared_pointer: bool) -> Self {
+    pub fn show(
+        shared_pointer: bool,
+        skip: Option<(i32, i32)>,
+        stop: tokio::sync::oneshot::Sender<()>,
+    ) -> Self {
         let mut monitors: Vec<RECT> = Vec::new();
         unsafe {
             EnumDisplayMonitors(
@@ -253,8 +311,20 @@ impl Indicator {
             );
         }
         let colors = Colors::from(crate::theme::control_palette());
-        let mut result = Self::default();
+        let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(exit_key), ptr::null_mut(), 0) };
+        let escape = !hook.is_null();
+        if escape {
+            ESCAPE.replace(Some(stop));
+        }
+        let mut result = Self {
+            windows: Vec::new(),
+            hook: hook as usize,
+            id: uuid::Uuid::new_v4(),
+        };
         for r in monitors {
+            if skip == Some((r.left, r.top)) {
+                continue;
+            }
             let w = r.right - r.left;
             let h = r.bottom - r.top;
             let scale = display_scale(r.left, r.top);
@@ -286,20 +356,21 @@ impl Indicator {
                     }
                 }
             }
-            let label = if crate::i18n::is_english() {
-                "Hermes Lite · Controlling this computer"
-            } else {
-                "Hermes Lite · 正在控制电脑"
-            };
             let english = crate::i18n::is_english();
-            let bw = ((if english { 284. } else { 236. }) * scale).round() as i32;
+            let label = match (english, escape) {
+                (false, true) => "Hermes Lite 正在控制你的电脑，按 Esc 退出",
+                (false, false) => "Hermes Lite 正在控制你的电脑",
+                (true, true) => "Hermes Lite is controlling your computer. Press Esc to stop",
+                (true, false) => "Hermes Lite is controlling your computer",
+            };
+            let bw = (badge_width(english, escape) * scale).round() as i32;
             let bh = (52. * scale).round() as i32;
             let x = r.left + (w - bw) / 2;
             let y = r.top + (13. * scale).round() as i32;
             if let Some(hwnd) = result.window(x, y, bw, bh, label, 0) {
                 unsafe {
                     paint(hwnd, x, y, bw, bh, |dc, pixels| {
-                        badge(dc, pixels, bw, bh, scale, english, colors)
+                        badge(dc, pixels, bw, bh, scale, english, escape, colors)
                     });
                 }
             }
@@ -337,7 +408,7 @@ impl Indicator {
             if hwnd.is_null() {
                 return None;
             }
-            self.0.push(hwnd as usize);
+            self.windows.push(hwnd as usize);
             SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
             Some(hwnd)
         }
@@ -436,7 +507,26 @@ fn edge_pixels(
     }
 }
 
-unsafe fn badge(dc: HDC, out: &mut [u32], w: i32, h: i32, s: f32, en: bool, colors: Colors) {
+fn badge_width(en: bool, escape: bool) -> f32 {
+    (if en { 323. } else { 255. })
+        + if escape {
+            if en { 129. } else { 103. }
+        } else {
+            0.
+        }
+}
+
+unsafe fn badge(
+    dc: HDC,
+    out: &mut [u32],
+    w: i32,
+    h: i32,
+    s: f32,
+    en: bool,
+    escape: bool,
+    colors: Colors,
+) {
+    let key = if en { 353. } else { 258. };
     // Draw glyph coverage into the DIB, then composite it onto the translucent surface.
     unsafe {
         SetBkMode(dc, TRANSPARENT as i32);
@@ -445,14 +535,24 @@ unsafe fn badge(dc: HDC, out: &mut [u32], w: i32, h: i32, s: f32, en: bool, colo
             ("Hermes Lite", 35., 600),
             (
                 if en {
-                    "Controlling computer"
+                    "Controlling your computer"
                 } else {
-                    "正在控制电脑"
+                    "正在控制你的电脑"
                 },
                 127.,
                 400,
             ),
+            (
+                if en { "Press" } else { "按" },
+                if en { 312. } else { 239. },
+                400,
+            ),
+            ("Esc", key + 6., 600),
+            (if en { "to stop" } else { "退出" }, key + 41., 400),
         ] {
+            if !escape && left > 127. {
+                break;
+            }
             let font = CreateFontW(
                 -(13. * s).round() as i32,
                 0,
@@ -516,6 +616,17 @@ unsafe fn badge(dc: HDC, out: &mut [u32], w: i32, h: i32, s: f32, en: bool, colo
         let mut color = blend(face, colors.line, rim * 0.9);
         color = blend(color, colors.accent, (0.25 * glow + signal).min(1.));
         color = blend(color, colors.line, divider);
+        if escape && (key..=key + 34.).contains(&x) && (12.0..=34.0).contains(&y) {
+            let dx = (x - key - 17.).abs() - 13.;
+            let dy = (y - 23.).abs() - 7.;
+            let dist = dx.max(0.).hypot(dy.max(0.)) - 4.;
+            let keycap = (0.5 - dist * s).clamp(0., 1.);
+            color = blend(
+                color,
+                colors.text,
+                keycap * if dist > -1. { 0.28 } else { 0.10 },
+            );
+        }
         color = blend(color, colors.text, glyph);
         for v in &mut color {
             *v *= cover * 0.97 / alpha.max(0.0001);

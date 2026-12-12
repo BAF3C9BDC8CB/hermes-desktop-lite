@@ -755,6 +755,7 @@ impl Desktop {
                                         cx.listener(move |this, _, window, cx| {
                                             this.settings.saved_gateways.remove(&remove);
                                             this.settings.device_modes.remove(&remove);
+                                            this.settings.work_screens.remove(&remove);
                                             if this.settings.address == remove {
                                                 this.settings.address.clear();
                                                 this.settings.remote_auth = None;

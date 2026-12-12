@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <UseWPF>true</UseWPF>
+    <OutputType>Exe</OutputType>
+    <DisableWinExeOutputInference>true</DisableWinExeOutputInference>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <Import Project="../../PreviewIcons.props" />
+  <ItemGroup>
+    <Using Include="System.IO" />
+    <Compile Include="../../Native.cs" />
+    <Compile Include="../../PreviewWindow.cs" />
+    <Compile Include="../../PreviewPaint.cs" />
+    <Compile Include="../../PreviewHint.cs" />
+  </ItemGroup>
+</Project>

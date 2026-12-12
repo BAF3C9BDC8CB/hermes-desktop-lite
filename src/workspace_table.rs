@@ -1,7 +1,7 @@
 use std::{cell::RefCell, ops::Range, rc::Rc, sync::Arc};
 
 use crate::app::view::markdown;
-use crate::theme::rgb;
+use crate::theme;
 use gpui::{
     AnyElement, App, AvailableSpace, Div, FontWeight, ScrollHandle, SharedString, Window, canvas,
     div, point, prelude::*, px, size,
@@ -25,13 +25,15 @@ pub(super) fn render_table(
     cx: &mut App,
 ) -> Div {
     let cols = table.column_weights.len();
+    let colors = theme::table();
     let mut grid = div()
         .flex_none()
         .flex()
         .flex_col()
         .border_1()
-        .border_color(rgb(0xdfe5ed))
-        .rounded(px(5.))
+        .bg(colors.surface)
+        .border_color(colors.line)
+        .rounded(px(8.))
         .overflow_hidden();
     let table_width;
     if cols.saturating_mul(table.rows.len()) > INLINE_CELL_LIMIT {
@@ -97,17 +99,23 @@ fn render_row(
     columns: Range<usize>,
     window: &Window,
 ) -> Div {
+    let colors = theme::table();
     let mut line = div()
         .flex()
         .flex_none()
         .text_size(px(12.))
         .line_height(px(LINE_HEIGHT))
         .when(row == 0, |line| {
-            line.bg(rgb(0xf0f4f9)).font_weight(FontWeight::SEMIBOLD)
+            line.bg(colors.header)
+                .rounded_t(px(7.))
+                .font_weight(FontWeight::SEMIBOLD)
         })
         .when(row > 0, |line| {
-            line.border_t_1().border_color(rgb(0xe6ebf2))
-        });
+            line.border_t_1()
+                .border_color(colors.line)
+                .hover(move |style| style.bg(colors.hover))
+        })
+        .when(row + 1 == table.rows.len(), |line| line.rounded_b(px(7.)));
     for col in columns {
         let mut cell = div()
             .w(px(edges[col + 1] - edges[col]))
@@ -116,7 +124,7 @@ fn render_row(
             .px_2()
             .py(px(CELL_PADDING_Y))
             .when(col + 2 < edges.len(), |cell| {
-                cell.border_r_1().border_color(rgb(0xe6ebf2))
+                cell.border_r_1().border_color(colors.line)
             })
             .when_some(table.align.get(col), |cell, align| match align {
                 AlignKind::Center => cell.text_center(),

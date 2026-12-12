@@ -507,8 +507,10 @@ pub fn apply(appearance: Appearance, palette: Palette, fonts: &Fonts, cx: &mut A
     Theme::update(cx, |theme| {
         theme.foreground = ink(INK).into();
         theme.muted_foreground = ink(MUTED).into();
-        // Markdown table headers otherwise keep the library's colour, unreadable on dark scenes.
+        let table = table_colors(palette, dark);
+        theme.table_head = table.header.into();
         theme.table_head_foreground = ink(INK).into();
+        theme.table_hover = table.hover.into();
         theme.accent = if reference {
             gpui::rgba(0x1414140d).into()
         } else {
@@ -547,6 +549,31 @@ pub fn apply(appearance: Appearance, palette: Palette, fonts: &Fonts, cx: &mut A
             theme.primary_foreground = gpui::rgb(0xffffff).into();
         }
     });
+}
+
+pub(crate) struct TableColors {
+    pub surface: Rgba,
+    pub header: Rgba,
+    pub hover: Rgba,
+    pub line: Rgba,
+}
+
+// The header and row highlight are painted over the shared table surface.
+// Keep those overlays light so they don't obscure the wallpaper twice.
+fn table_colors(palette: Palette, dark: bool) -> TableColors {
+    let chrome = gpui::rgb(palette.chrome);
+    let selection = gpui::rgb(palette.selection);
+    TableColors {
+        surface: gpui::rgb(palette.surface).alpha(if dark { 0.82 } else { 0.64 }),
+        header: mix(chrome, selection, 0.65).alpha(0.54),
+        hover: gpui::rgb(palette.accent).alpha(0.09),
+        line: gpui::rgb(palette.line).alpha(0.82),
+    }
+}
+
+pub(crate) fn table() -> TableColors {
+    let active = current();
+    table_colors(active.colors, active.dark)
 }
 
 pub fn primary() -> Rgba {
@@ -683,6 +710,33 @@ fn mix(start: Rgba, end: Rgba, amount: f32) -> Rgba {
         g: start.g + (end.g - start.g) * amount,
         b: start.b + (end.b - start.b) * amount,
         a: start.a + (end.a - start.a) * amount,
+    }
+}
+
+#[cfg(test)]
+mod table_tests {
+    use super::*;
+
+    #[test]
+    fn wallpaper_remains_visible_through_header_and_hover_in_every_preset() {
+        for preset in Preset::ALL {
+            let palette = preset.palette();
+            let colors = table_colors(palette, preset.appearance() == Appearance::Dark);
+            let white = gpui::rgb(0xffffff);
+            let black = gpui::rgb(0);
+            for overlay in [colors.header, colors.hover] {
+                let paint = |wallpaper| {
+                    let body = mix(wallpaper, colors.surface, colors.surface.a);
+                    mix(body, overlay, overlay.a)
+                };
+                let light = paint(white);
+                let dark = paint(black);
+                assert!(light.r - dark.r > 0.05, "{preset:?} hides the background");
+                assert!(light.r - dark.r < 0.5, "{preset:?} lacks a legible surface");
+            }
+            assert_eq!(colors.surface.alpha(1.), gpui::rgb(palette.surface));
+            assert_eq!(colors.line.alpha(1.), gpui::rgb(palette.line));
+        }
     }
 }
 

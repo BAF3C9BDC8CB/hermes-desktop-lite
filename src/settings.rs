@@ -20,6 +20,8 @@ pub struct Settings {
     #[serde(skip_serializing)]
     device_gateways: BTreeSet<String>,
     pub device_modes: BTreeMap<String, DeviceMode>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub work_screens: BTreeMap<String, WorkPreferences>,
     pub remote_auth: Option<RemoteAuth>,
     pub saved_gateways: BTreeMap<String, SavedGateway>,
     pub workspaces: BTreeMap<String, Workspace>,
@@ -69,6 +71,29 @@ fn read_bot_sections<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<BotS
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeviceMode { Off, Ask, Always }
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenMode {
+    #[default]
+    Main,
+    Smart,
+    Work,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkPreferences {
+    pub mode: ScreenMode,
+    pub preview: bool,
+    pub sync_skill: bool,
+}
+
+impl Default for WorkPreferences {
+    fn default() -> Self {
+        Self { mode: ScreenMode::Main, preview: true, sync_skill: true }
+    }
+}
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(default)]
@@ -949,6 +974,17 @@ impl Settings {
 #[cfg(test)]
 mod appearance_tests {
     use super::*;
+    #[test]
+    fn work_screen_preferences_discard_previous_turn_geometry() {
+        let prefs: WorkPreferences = serde_json::from_str(
+            r#"{"mode":"smart","preview":false,"preview_bounds":[320,150,1100,710]}"#,
+        ).unwrap();
+        let saved = serde_json::to_value(prefs).unwrap();
+        assert!(saved.get("preview_bounds").is_none());
+        assert_eq!(saved["mode"], "smart");
+        assert_eq!(saved["preview"], false);
+    }
+
     #[test]
     fn terminal_changes_preserve_the_custom_background_from_an_existing_config() {
         let mut settings: DisplayPreferences = serde_json::from_str(

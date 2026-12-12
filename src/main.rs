@@ -12,6 +12,8 @@ mod device_host;
 #[cfg(windows)]
 mod device_runtime;
 #[cfg(windows)]
+mod device_workspace;
+#[cfg(windows)]
 mod device_indicator;
 #[cfg(windows)]
 mod device_panel;

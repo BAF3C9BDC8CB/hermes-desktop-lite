@@ -131,6 +131,10 @@ impl Desktop {
             .get(key)
             .filter(|session| session.attached && !session.loading)?;
         session.prompts.iter().find_map(|(id, prompt)| {
+            #[cfg(windows)]
+            if self.handled_work_question(key, id) {
+                return None;
+            }
             if !prompt.clarify {
                 return None;
             }
@@ -520,7 +524,22 @@ impl Desktop {
             cx.notify();
             return;
         }
+        self.send_question_answers(request.session, request.prompt, answers, skip, cx);
+    }
+
+    pub(super) fn send_question_answers(
+        &mut self,
+        session_key: String,
+        prompt_key: String,
+        answers: BTreeMap<String, Option<String>>,
+        skip: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let request = Request { session: session_key, prompt: prompt_key };
         let Some(session) = self.sessions.get(&request.session) else {
+            return;
+        };
+        let Some(prompt) = session.prompts.get(&request.prompt).filter(|p| p.clarify) else {
             return;
         };
         match &prompt.route {
@@ -979,7 +998,7 @@ fn choice_key(index: usize, selected: bool, pointed: bool) -> Div {
         .child(label)
 }
 
-fn choice_label(value: &str) -> &str {
+pub(super) fn choice_label(value: &str) -> &str {
     value
         .strip_suffix("(Recommended)")
         .map(str::trim_end)
