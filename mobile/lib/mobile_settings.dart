@@ -19,6 +19,7 @@ import 'mobile_locale.dart';
 import 'mobile_shortcuts.dart';
 import 'split_pane.dart';
 import 'ui_kit.dart';
+import 'ui_kit.dart' as glass show glassEffects;
 
 part 'appearance_page.dart';
 part 'chat_display_settings.dart';
@@ -42,6 +43,7 @@ class _AppearanceState {
     this.conversationBackdrop = true,
     this.autoReadReplies = false,
     this.restoreSession = true,
+    this.glassEffects = true,
     this.voiceEngineChosen = false,
     this.attachmentTransport = AttachmentTransport.automatic,
   });
@@ -60,6 +62,9 @@ class _AppearanceState {
   final bool conversationBackdrop;
   final bool autoReadReplies;
   final bool restoreSession;
+
+  /// Frosted glass on floating chrome; off draws solid fills instead.
+  final bool glassEffects;
 
   /// Whether the user picked a voice engine in this app; until then calls
   /// prefer GPT-Live whenever the gateway can run it.
@@ -136,6 +141,7 @@ class _AppearanceState {
       conversationBackdrop: wire['conversation_backdrop'] != false,
       autoReadReplies: wire['auto_read_replies'] == true,
       restoreSession: wire['restore_session'] != false,
+      glassEffects: wire['glass_effects'] != false,
       voiceEngineChosen: wire['voice_engine_chosen'] == true,
       attachmentTransport:
           wire['attachment_transport'] == AttachmentTransport.base64.name
@@ -168,6 +174,7 @@ class _AppearanceState {
     if (!conversationBackdrop) 'conversation_backdrop': false,
     if (autoReadReplies) 'auto_read_replies': true,
     if (!restoreSession) 'restore_session': false,
+    if (!glassEffects) 'glass_effects': false,
     if (voiceEngineChosen) 'voice_engine_chosen': true,
     if (attachmentTransport != AttachmentTransport.automatic)
       'attachment_transport': attachmentTransport.name,
@@ -195,6 +202,7 @@ class _AppearanceState {
     bool? conversationBackdrop,
     bool? autoReadReplies,
     bool? restoreSession,
+    bool? glassEffects,
     bool? voiceEngineChosen,
     AttachmentTransport? attachmentTransport,
   }) => _AppearanceState(
@@ -212,6 +220,7 @@ class _AppearanceState {
     conversationBackdrop: conversationBackdrop ?? this.conversationBackdrop,
     autoReadReplies: autoReadReplies ?? this.autoReadReplies,
     restoreSession: restoreSession ?? this.restoreSession,
+    glassEffects: glassEffects ?? this.glassEffects,
     voiceEngineChosen: voiceEngineChosen ?? this.voiceEngineChosen,
     attachmentTransport: attachmentTransport ?? this.attachmentTransport,
   );
@@ -237,6 +246,7 @@ class MobileAppearance extends ChangeNotifier {
   bool get conversationBackdrop => _state.conversationBackdrop;
   bool get autoReadReplies => _state.autoReadReplies;
   bool get restoreSession => _state.restoreSession;
+  bool get glassEffects => _state.glassEffects;
   bool get voiceEngineChosen => _state.voiceEngineChosen;
   AttachmentTransport get attachmentTransport => _state.attachmentTransport;
   LitePalette get palette => _state.palette;
@@ -295,6 +305,7 @@ class MobileAppearance extends ChangeNotifier {
     final restored = _AppearanceState.fromWire(wire);
     if (restored.gallery.isNotEmpty) _folder = await _wallpapers.root();
     _state = restored;
+    glass.glassEffects.value = restored.glassEffects;
     notifyListeners();
   });
 
@@ -310,6 +321,7 @@ class MobileAppearance extends ChangeNotifier {
         if (identical(state, _state)) return;
         await _storage.write(key: _key, value: jsonEncode(state.toWire()));
         _state = state;
+        glass.glassEffects.value = state.glassEffects;
         notifyListeners();
       });
 
@@ -371,6 +383,13 @@ class MobileAppearance extends ChangeNotifier {
         ? state
         : state.copyWith(restoreSession: restore),
   );
+
+  Future<void> setGlassEffects(bool enabled) => _change(
+    (state) => state.glassEffects == enabled
+        ? state
+        : state.copyWith(glassEffects: enabled),
+  );
+
   Future<void> markVoiceEngineChosen() => _change(
     (state) => state.voiceEngineChosen
         ? state
@@ -698,15 +717,20 @@ class MobileSettingsPage extends StatelessWidget {
         autofocus: true,
         skipTraversal: true,
         child: Scaffold(
+          extendBodyBehindAppBar: true,
           appBar: FloatingPageBar(title: context.tr('设置')),
-          body: SafeArea(
+          body: Builder(
+            builder: (context) => SafeArea(
             top: false,
             child: Align(
               alignment: Alignment.topCenter,
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 650),
                 child: ListView(
-                  padding: const EdgeInsets.fromLTRB(14, 10, 14, 24),
+                  padding: underGlassBar(
+                    context,
+                    const EdgeInsets.fromLTRB(14, 10, 14, 24),
+                  ),
                   children: [
                     SettingsGroup(
                       title: context.tr('常规'),
@@ -793,6 +817,32 @@ class MobileSettingsPage extends StatelessWidget {
                             ),
                           ),
                         ),
+                        ListenableBuilder(
+                          listenable: prefs,
+                          builder: (context, _) => SwitchListTile(
+                            secondary: Icon(
+                              Icons.blur_on_rounded,
+                              color: colors.onSurfaceVariant,
+                              size: 21,
+                            ),
+                            title: Text(context.tr('毛玻璃效果')),
+                            subtitle: Text(context.tr('关闭后改用纯色，更流畅省电。')),
+                            value: prefs.glassEffects,
+                            onChanged: (enabled) async {
+                              try {
+                                await prefs.setGlassEffects(enabled);
+                              } catch (_) {
+                                if (context.mounted) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(
+                                      content: Text(context.tr('无法保存外观设置')),
+                                    ),
+                                  );
+                                }
+                              }
+                            },
+                          ),
+                        ),
                       ],
                     ),
                     SettingsGroup(
@@ -842,6 +892,7 @@ class MobileSettingsPage extends StatelessWidget {
                 ),
               ),
             ),
+          ),
           ),
         ),
       ),

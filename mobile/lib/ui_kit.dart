@@ -6,9 +6,42 @@ import 'package:flutter/physics.dart' show SpringDescription, SpringSimulation;
 import 'package:flutter/rendering.dart' show RenderProxyBox;
 import 'package:material_ui/material_ui.dart';
 
+/// Whether floating chrome is frosted glass (on) or solid fills (off), from
+/// 设置 › 外观 › 毛玻璃效果. Off skips every blur, for slower phones.
+final glassEffects = ValueNotifier<bool>(true);
+
+/// Blur strength for floating glass: enough to frost text behind it while
+/// keeping its colours, light enough for mid-range phones.
+const double glassBlur = 20;
+
+/// Blur plus a saturation lift, so colours behind the glass glow through
+/// instead of washing out to grey.
+ImageFilter glassFilter(double sigma) => ImageFilter.compose(
+  outer: const ColorFilter.matrix(<double>[
+    1.4215, -.3575, -.064, 0, 0, //
+    -.0785, 1.1425, -.064, 0, 0, //
+    -.0785, -.3575, 1.436, 0, 0, //
+    0, 0, 0, 1, 0, //
+  ]),
+  inner: ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
+);
+
+/// Marks a subtree that already sits on blurred glass, so glass inside it
+/// draws its fill and edge without blurring a second time.
+class _OnGlass extends InheritedWidget {
+  const _OnGlass({required super.child});
+
+  static bool of(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<_OnGlass>() != null;
+
+  @override
+  bool updateShouldNotify(_OnGlass oldWidget) => false;
+}
+
 /// Frosted, translucent surface: content behind it is blurred and tinted, the
-/// edge is a hairline highlight instead of an outline, and a soft shadow lifts
-/// it off the page. Every floating control in the chat uses this.
+/// edge catches light like a pane of glass, and a soft shadow lifts it off
+/// the page. Every floating control uses this. Glass inside glass skips the
+/// second blur; with [glassEffects] off it is a plain solid card.
 class GlassSurface extends StatelessWidget {
   const GlassSurface({
     super.key,
@@ -32,26 +65,62 @@ class GlassSurface extends StatelessWidget {
   /// Fill colour before transparency; defaults to the surface colour.
   final Color? tint;
 
-  /// Replaces the hairline highlight, e.g. to show a drop target.
+  /// Replaces the edge highlight, e.g. to show a drop target.
   final Color? borderColor;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ValueListenableBuilder(
+    valueListenable: glassEffects,
+    builder: (context, on, _) => _glass(context, on),
+  );
+
+  Widget _glass(BuildContext context, bool on) {
     final colors = Theme.of(context).colorScheme;
     final dark = Theme.of(context).brightness == Brightness.dark;
     final shape = BorderRadius.circular(radius);
+    final nested = _OnGlass.of(context);
+    final blur = on && !nested;
+    final base = tint ?? (dark ? colors.surfaceContainerHigh : colors.surface);
+    // Without a blur behind it the fill has to hide what it covers.
+    final alpha = !on
+        ? 1.0
+        : blur
+        ? (opacity ?? (dark ? .56 : .62))
+        : math.max(opacity ?? 0, dark ? .8 : .85);
+    final edge = borderColor;
+    final content = Padding(padding: padding, child: child);
+    final body = DecoratedBox(
+      decoration: BoxDecoration(
+        borderRadius: shape,
+        color: base.withValues(alpha: alpha),
+        border: edge != null
+            ? Border.all(width: 1.4, color: edge)
+            : on
+            ? null
+            : Border.all(width: .7, color: colors.outlineVariant),
+      ),
+      child: content,
+    );
+    final lit = on && edge == null
+        ? CustomPaint(
+            foregroundPainter: _GlassEdge(radius: radius, dark: dark),
+            child: body,
+          )
+        : body;
     return DecoratedBox(
       decoration: BoxDecoration(
         borderRadius: shape,
         boxShadow: shadow
             ? [
                 BoxShadow(
-                  color: Colors.black.withValues(alpha: dark ? .35 : .07),
+                  color: Colors.black.withValues(
+                    alpha: dark ? .32 : (on ? .08 : .06),
+                  ),
                   blurRadius: 24,
                   offset: const Offset(0, 6),
                 ),
                 BoxShadow(
-                  color: Colors.black.withValues(alpha: dark ? .2 : .03),
+                  color: Colors.black.withValues(alpha: dark ? .2 : .04),
                   blurRadius: 3,
                   offset: const Offset(0, 1),
                 ),
@@ -60,34 +129,87 @@ class GlassSurface extends StatelessWidget {
       ),
       child: ClipRRect(
         borderRadius: shape,
-        child: BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: 22, sigmaY: 22),
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              borderRadius: shape,
-              color:
-                  (tint ??
-                          (dark ? colors.surfaceContainerHigh : colors.surface))
-                      .withValues(alpha: opacity ?? (dark ? .62 : .74)),
-              border: Border.all(
-                width: borderColor == null ? .7 : 1.4,
-                color:
-                    borderColor ??
-                    (dark
-                        ? Colors.white.withValues(alpha: .09)
-                        : Colors.black.withValues(alpha: .05)),
-              ),
-            ),
-            child: Padding(padding: padding, child: child),
-          ),
-        ),
+        child: blur
+            ? BackdropFilter(
+                filter: glassFilter(glassBlur),
+                child: _OnGlass(child: lit),
+              )
+            : _OnGlass(child: lit),
       ),
     );
   }
 }
 
+/// The lit rim of a glass pane: bright along the top edge, fading towards
+/// the bottom, over a hairline that keeps the shape on light backgrounds.
+class _GlassEdge extends CustomPainter {
+  const _GlassEdge({required this.radius, required this.dark});
+
+  final double radius;
+  final bool dark;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final rect = Offset.zero & size;
+    // A faint sheen across the top, as light falls on glass. It fades over
+    // a fixed depth so tall sheets and small pills catch light alike.
+    final sheen = Rect.fromLTWH(0, 0, size.width, math.min(size.height, 56));
+    canvas.save();
+    canvas.clipRRect(RRect.fromRectAndRadius(rect, Radius.circular(radius)));
+    canvas.drawRect(
+      sheen,
+      Paint()
+        ..shader = LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [
+            Colors.white.withValues(alpha: dark ? .045 : .3),
+            Colors.white.withValues(alpha: 0),
+          ],
+        ).createShader(sheen),
+    );
+    canvas.restore();
+    final outline = RRect.fromRectAndRadius(
+      rect.deflate(.35),
+      Radius.circular(math.max(0, radius - .35)),
+    );
+    canvas.drawRRect(
+      outline,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = .7
+        ..color = dark
+            ? Colors.white.withValues(alpha: .07)
+            : Colors.black.withValues(alpha: .06),
+    );
+    final rim = RRect.fromRectAndRadius(
+      rect.deflate(1),
+      Radius.circular(math.max(0, radius - 1)),
+    );
+    canvas.drawRRect(
+      rim,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1
+        ..shader = LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [
+            Colors.white.withValues(alpha: dark ? .22 : .95),
+            Colors.white.withValues(alpha: dark ? .03 : .35),
+          ],
+        ).createShader(rect),
+    );
+  }
+
+  @override
+  bool shouldRepaint(_GlassEdge oldDelegate) =>
+      oldDelegate.radius != radius || oldDelegate.dark != dark;
+}
+
 /// Full-bleed frosted layer: blurs whatever is behind it and washes it with
-/// [tint], for drawers and overlays that cover the screen.
+/// [tint], for drawers and overlays that cover the screen. Glass inside it
+/// does not blur again.
 class GlassBackdrop extends StatelessWidget {
   const GlassBackdrop({
     super.key,
@@ -108,16 +230,52 @@ class GlassBackdrop extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final dark = theme.brightness == Brightness.dark;
-    return ClipRect(
-      child: BackdropFilter(
-        filter: ImageFilter.blur(sigmaX: blur, sigmaY: blur),
-        child: ColoredBox(
+    return ValueListenableBuilder(
+      valueListenable: glassEffects,
+      builder: (context, on, _) {
+        final wash = opacity ?? (dark ? .72 : .8);
+        final layer = ColoredBox(
           color: (tint ?? theme.colorScheme.surface).withValues(
-            alpha: opacity ?? (dark ? .72 : .8),
+            // Without the blur, a light wash would leave the page behind
+            // sharp and busy, so it gets denser.
+            alpha: on ? wash : math.max(wash, .55),
           ),
-          child: child,
+          child: _OnGlass(child: child),
+        );
+        return ClipRect(
+          child: on
+              ? BackdropFilter(filter: glassFilter(blur), child: layer)
+              : layer,
+        );
+      },
+    );
+  }
+}
+
+/// Soft wash behind a floating top bar, so text that scrolls under it fades
+/// out instead of clashing with the bar's glass buttons.
+class GlassBarFade extends StatelessWidget {
+  const GlassBarFade({super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final page = Theme.of(context).scaffoldBackgroundColor;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          stops: const [0, .55, 1],
+          colors: [
+            page.withValues(alpha: .92),
+            page.withValues(alpha: .6),
+            page.withValues(alpha: 0),
+          ],
         ),
       ),
+      child: child,
     );
   }
 }
@@ -140,40 +298,70 @@ Route<T> floatingPageRoute<T>(
       FractionallySizedBox(heightFactor: .97, child: builder(sheet)),
 );
 
-/// Header for a [floatingPageRoute] page: round close button, centred title.
+/// Floating glass top bar for a page that slides over the app: a round close
+/// button, the title in a glass pill, and an optional [trailing] action.
+/// Pages that use it set `extendBodyBehindAppBar` so content scrolls faintly
+/// visible under the glass; the body's top padding then includes the bar.
 class FloatingPageBar extends StatelessWidget implements PreferredSizeWidget {
-  const FloatingPageBar({super.key, required this.title});
+  const FloatingPageBar({super.key, required this.title, this.trailing});
 
   final String title;
+  final Widget? trailing;
 
   @override
-  Size get preferredSize => const Size.fromHeight(72);
+  Size get preferredSize => const Size.fromHeight(68);
 
   @override
-  Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.fromLTRB(14, 14, 14, 10),
-    child: Row(
-      children: [
-        GlassIconButton(
-          icon: Icons.close_rounded,
-          tooltip: MaterialLocalizations.of(context).closeButtonTooltip,
-          onPressed: () => Navigator.of(context).maybePop(),
+  Widget build(BuildContext context) => GlassBarFade(
+    child: SafeArea(
+      bottom: false,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+        child: Row(
+          children: [
+            GlassIconButton(
+              icon: Icons.close_rounded,
+              tooltip: MaterialLocalizations.of(context).closeButtonTooltip,
+              onPressed: () => Navigator.of(context).maybePop(),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: GlassSurface(
+                radius: 22,
+                child: SizedBox(
+                  height: 44,
+                  child: Center(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      child: Text(
+                        title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.titleMedium
+                            ?.copyWith(fontWeight: FontWeight.w700),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            if (trailing case final trailing?) ...[
+              const SizedBox(width: 10),
+              trailing,
+            ] else
+              const SizedBox(width: 54),
+          ],
         ),
-        Expanded(
-          child: Text(
-            title,
-            textAlign: TextAlign.center,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: Theme.of(context).textTheme.titleMedium
-                ?.copyWith(fontWeight: FontWeight.w700),
-          ),
-        ),
-        const SizedBox(width: 44),
-      ],
+      ),
     ),
   );
 }
+
+/// List padding for a page whose [FloatingPageBar] floats over its body:
+/// [base] plus the room the bar and status bar take. Call with a context
+/// inside the Scaffold body.
+EdgeInsets underGlassBar(BuildContext context, EdgeInsets base) =>
+    base.copyWith(top: base.top + MediaQuery.paddingOf(context).top);
 
 /// Round glass button for the floating chat chrome.
 class GlassIconButton extends StatelessWidget {
@@ -564,7 +752,7 @@ class GlassSheetFrame extends StatelessWidget {
         padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
         child: GlassSurface(
           radius: 30,
-          opacity: dark ? .84 : .92,
+          opacity: dark ? .64 : .68,
           padding: const EdgeInsets.fromLTRB(10, 8, 10, 10),
           child: Column(
             mainAxisSize: expand ? MainAxisSize.max : MainAxisSize.min,

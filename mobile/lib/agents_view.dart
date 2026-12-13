@@ -1110,16 +1110,21 @@ class _AgentFormPageState extends State<AgentFormPage> {
     final hasPicture =
         avatar != null || (editing?.hasAvatar == true && !clearAvatar);
     return Scaffold(
+      extendBodyBehindAppBar: true,
       appBar: _FormBar(
         title: context.tr(editing == null ? '新建智能体' : '编辑资料'),
         action: context.tr(editing == null ? '创建' : '保存'),
         busy: busy,
         onPressed: busy ? null : save,
       ),
-      body: SafeArea(
+      body: Builder(
+        builder: (context) => SafeArea(
         top: false,
         child: ListView(
-          padding: const EdgeInsets.fromLTRB(14, 6, 14, 28),
+          padding: underGlassBar(
+            context,
+            const EdgeInsets.fromLTRB(14, 6, 14, 28),
+          ),
           children: [
             Center(
               child: Column(
@@ -1288,6 +1293,7 @@ class _AgentFormPageState extends State<AgentFormPage> {
           ],
         ),
       ),
+      ),
     );
   }
 }
@@ -1360,58 +1366,36 @@ class _FormBar extends StatelessWidget implements PreferredSizeWidget {
   final bool busy;
 
   @override
-  Size get preferredSize => const Size.fromHeight(72);
+  Size get preferredSize => const Size.fromHeight(68);
 
   @override
   Widget build(BuildContext context) {
     final c = Theme.of(context).colorScheme;
     final enabled = onPressed != null;
-    return SafeArea(
-      bottom: false,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(14, 14, 14, 10),
-        child: Row(
-          children: [
-            GlassIconButton(
-              icon: Icons.close_rounded,
-              tooltip: MaterialLocalizations.of(context).closeButtonTooltip,
-              onPressed: () => Navigator.of(context).maybePop(),
-            ),
-            Expanded(
-              child: Text(
-                title,
-                textAlign: TextAlign.center,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(context).textTheme.titleMedium
-                    ?.copyWith(fontWeight: FontWeight.w700),
-              ),
-            ),
-            SizedBox(
-              height: 40,
-              child: FilledButton(
-                onPressed: onPressed,
-                style: FilledButton.styleFrom(
-                  backgroundColor: c.onSurface,
-                  foregroundColor: c.surface,
-                  disabledBackgroundColor: c.onSurface.withValues(alpha: .1),
-                  disabledForegroundColor: c.onSurface.withValues(alpha: .38),
-                  padding: const EdgeInsets.symmetric(horizontal: 18),
-                  shape: const StadiumBorder(),
-                  textStyle: const TextStyle(fontWeight: FontWeight.w600),
-                ),
-                child: busy
-                    ? SizedBox.square(
-                        dimension: 16,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: enabled ? c.surface : c.onSurfaceVariant,
-                        ),
-                      )
-                    : Text(action),
-              ),
-            ),
-          ],
+    return FloatingPageBar(
+      title: title,
+      trailing: SizedBox(
+        height: 44,
+        child: FilledButton(
+          onPressed: onPressed,
+          style: FilledButton.styleFrom(
+            backgroundColor: c.onSurface,
+            foregroundColor: c.surface,
+            disabledBackgroundColor: c.onSurface.withValues(alpha: .1),
+            disabledForegroundColor: c.onSurface.withValues(alpha: .38),
+            padding: const EdgeInsets.symmetric(horizontal: 18),
+            shape: const StadiumBorder(),
+            textStyle: const TextStyle(fontWeight: FontWeight.w600),
+          ),
+          child: busy
+              ? SizedBox.square(
+                  dimension: 16,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: enabled ? c.surface : c.onSurfaceVariant,
+                  ),
+                )
+              : Text(action),
         ),
       ),
     );
@@ -1634,16 +1618,21 @@ class _RoomMembersPageState extends State<RoomMembersPage> {
         picked.length <= maxRoomMembers &&
         !unchanged;
     return Scaffold(
+      extendBodyBehindAppBar: true,
       appBar: _FormBar(
         title: context.tr(widget.room == null ? '新建群聊' : '管理成员'),
         action: context.tr(widget.room == null ? '创建' : '保存'),
         busy: busy,
         onPressed: ready ? save : null,
       ),
-      body: SafeArea(
+      body: Builder(
+        builder: (context) => SafeArea(
         top: false,
         child: ListView(
-          padding: const EdgeInsets.fromLTRB(14, 6, 14, 28),
+          padding: underGlassBar(
+            context,
+            const EdgeInsets.fromLTRB(14, 6, 14, 28),
+          ),
           children: [
             if (widget.room == null)
               SettingsGroup(
@@ -1707,6 +1696,7 @@ class _RoomMembersPageState extends State<RoomMembersPage> {
             if (error != null) _FormError(text: error!),
           ],
         ),
+      ),
       ),
     );
   }

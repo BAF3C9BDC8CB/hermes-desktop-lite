@@ -2400,7 +2400,7 @@ class _SessionsPageState extends State<SessionsPage> {
                 // beside the sidebar; the sidebar itself is denser frost.
                 child: GlassBackdrop(
                   tint: color,
-                  blur: 12,
+                  blur: 32,
                   opacity: .18,
                   child: Row(
                     children: [
@@ -2965,34 +2965,31 @@ class _SessionsPageState extends State<SessionsPage> {
     }
   }
 
-  /// 会话 | 智能体, under the profile pill.
+  /// 会话 | 智能体 switcher: a recessed track with a glass thumb that slides
+  /// to the chosen side.
   Widget librarySections(BuildContext context) {
     final c = Theme.of(context).colorScheme;
+    final dark = Theme.of(context).brightness == Brightness.dark;
     Widget segment(String label, bool agents) {
       final selected = agentsTab == agents;
       return Expanded(
         child: Semantics(
           button: true,
           selected: selected,
-          child: Material(
-            color: selected ? c.surface : Colors.transparent,
-            elevation: selected ? 1 : 0,
-            shadowColor: Colors.black.withValues(alpha: .2),
-            borderRadius: BorderRadius.circular(10),
-            child: InkWell(
-              borderRadius: BorderRadius.circular(10),
-              onTap: () => setState(() => agentsTab = agents),
-              child: SizedBox(
-                height: 34,
-                child: Center(
-                  child: Text(
-                    context.tr(label),
-                    style: TextStyle(
-                      fontSize: 14,
-                      fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-                      color: selected ? c.onSurface : c.onSurfaceVariant,
-                    ),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(12),
+            onTap: () => setState(() => agentsTab = agents),
+            child: SizedBox(
+              height: 36,
+              child: Center(
+                child: AnimatedDefaultTextStyle(
+                  duration: const Duration(milliseconds: 200),
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                    color: selected ? c.onSurface : c.onSurfaceVariant,
                   ),
+                  child: Text(context.tr(label)),
                 ),
               ),
             ),
@@ -3006,10 +3003,32 @@ class _SessionsPageState extends State<SessionsPage> {
       child: Container(
         padding: const EdgeInsets.all(3),
         decoration: BoxDecoration(
-          color: c.onSurface.withValues(alpha: .05),
-          borderRadius: BorderRadius.circular(13),
+          color: c.onSurface.withValues(alpha: dark ? .07 : .05),
+          borderRadius: BorderRadius.circular(15),
         ),
-        child: Row(children: [segment('会话', false), segment('智能体', true)]),
+        child: Stack(
+          children: [
+            Positioned.fill(
+              child: AnimatedAlign(
+                duration: const Duration(milliseconds: 260),
+                curve: Curves.easeOutCubic,
+                alignment: agentsTab
+                    ? Alignment.centerRight
+                    : Alignment.centerLeft,
+                child: const FractionallySizedBox(
+                  widthFactor: .5,
+                  heightFactor: 1,
+                  child: GlassSurface(
+                    radius: 12,
+                    opacity: .96,
+                    child: SizedBox.expand(),
+                  ),
+                ),
+              ),
+            ),
+            Row(children: [segment('会话', false), segment('智能体', true)]),
+          ],
+        ),
       ),
     );
   }
