@@ -176,7 +176,9 @@ mod tests {
     use super::*;
     #[test]
     fn protect_remote_edits_and_disabled_skills() {
-        assert_eq!(action(&CONTENT.replace('\n', "\r\n")), Some(State::Ready));
+        // A Windows checkout may already have CRLF line endings in CONTENT.
+        let crlf = CONTENT.replace("\r\n", "\n").replace('\n', "\r\n");
+        assert_eq!(action(&crlf), Some(State::Ready));
         assert_eq!(
             action(&format!("{CONTENT}\nCustom rule")),
             Some(State::Preserved)
