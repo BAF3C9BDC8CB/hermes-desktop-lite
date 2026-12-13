@@ -18,9 +18,9 @@ const double glassBlur = 20;
 /// instead of washing out to grey.
 ImageFilter glassFilter(double sigma) => ImageFilter.compose(
   outer: const ColorFilter.matrix(<double>[
-    1.4215, -.3575, -.064, 0, 0, //
-    -.0785, 1.1425, -.064, 0, 0, //
-    -.0785, -.3575, 1.436, 0, 0, //
+    1.6299, -.5722, -.0578, 0, 0, //
+    -.1701, 1.2278, -.0578, 0, 0, //
+    -.1701, -.5722, 1.7422, 0, 0, //
     0, 0, 0, 1, 0, //
   ]),
   inner: ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
@@ -85,7 +85,7 @@ class GlassSurface extends StatelessWidget {
     final alpha = !on
         ? 1.0
         : blur
-        ? (opacity ?? (dark ? .56 : .62))
+        ? (opacity ?? (dark ? .4 : .42))
         : math.max(opacity ?? 0, dark ? .8 : .85);
     final edge = borderColor;
     final content = Padding(padding: padding, child: child);
@@ -114,7 +114,7 @@ class GlassSurface extends StatelessWidget {
             ? [
                 BoxShadow(
                   color: Colors.black.withValues(
-                    alpha: dark ? .32 : (on ? .08 : .06),
+                    alpha: dark ? .32 : (on ? .11 : .06),
                   ),
                   blurRadius: 24,
                   offset: const Offset(0, 6),
@@ -209,7 +209,8 @@ class _GlassEdge extends CustomPainter {
 
 /// Full-bleed frosted layer: blurs whatever is behind it and washes it with
 /// [tint], for drawers and overlays that cover the screen. Glass inside it
-/// does not blur again.
+/// does not blur again. A [blur] of 0 is a plain wash, leaving the glass on
+/// top free to frost what is behind it.
 class GlassBackdrop extends StatelessWidget {
   const GlassBackdrop({
     super.key,
@@ -240,8 +241,9 @@ class GlassBackdrop extends StatelessWidget {
             // sharp and busy, so it gets denser.
             alpha: on ? wash : math.max(wash, .55),
           ),
-          child: _OnGlass(child: child),
+          child: blur > 0 ? _OnGlass(child: child) : child,
         );
+        if (blur <= 0) return layer;
         return ClipRect(
           child: on
               ? BackdropFilter(filter: glassFilter(blur), child: layer)
@@ -596,7 +598,7 @@ class _GlassMenuRoute<T> extends PopupRoute<T> {
                   radius,
                   shape.clamp(0.0, 1.0),
                 )!,
-                opacity: dark ? .78 : .86,
+                opacity: dark ? .64 : .7,
                 child: OverflowBox(
                   alignment: Alignment(alignRight ? 1 : -1, above ? 1 : -1),
                   minWidth: width,
@@ -752,7 +754,7 @@ class GlassSheetFrame extends StatelessWidget {
         padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
         child: GlassSurface(
           radius: 30,
-          opacity: dark ? .64 : .68,
+          opacity: dark ? .5 : .52,
           padding: const EdgeInsets.fromLTRB(10, 8, 10, 10),
           child: Column(
             mainAxisSize: expand ? MainAxisSize.max : MainAxisSize.min,

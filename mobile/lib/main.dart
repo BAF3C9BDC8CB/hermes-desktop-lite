@@ -2396,12 +2396,12 @@ class _SessionsPageState extends State<SessionsPage> {
                 backgroundColor: Colors.transparent,
                 elevation: 0,
                 shape: const RoundedRectangleBorder(),
-                // A light blur over the whole screen keeps the chat visible
-                // beside the sidebar; the sidebar itself is denser frost.
+                // A light wash dims the chat beside the sidebar; the sidebar
+                // is the one pane of frosted glass, so colour shows through it.
                 child: GlassBackdrop(
                   tint: color,
-                  blur: 32,
-                  opacity: .18,
+                  blur: 0,
+                  opacity: .3,
                   child: Row(
                     children: [
                       SizedBox(
@@ -2417,8 +2417,8 @@ class _SessionsPageState extends State<SessionsPage> {
                             tint: color,
                             opacity:
                                 Theme.of(context).brightness == Brightness.dark
-                                ? .7
-                                : .72,
+                                ? .5
+                                : .54,
                             child: sidebar ?? const SizedBox.shrink(),
                           ),
                         ),

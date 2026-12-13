@@ -124,33 +124,41 @@ extension _ChatChrome on _ChatPageState {
     // Solid from the composer's middle to the screen edge, measured in pixels
     // so the system inset cannot skew it, so no text shows below the
     // composer; above that a short fade keeps text off the glass edge.
-    final solid = MediaQuery.paddingOf(context).bottom + 34;
-    return Stack(
-      children: [
-        Positioned(
-          left: 0,
-          right: 0,
-          bottom: 0,
-          height: solid,
-          child: ColoredBox(color: canvas),
-        ),
-        Positioned(
-          left: 0,
-          right: 0,
-          bottom: solid,
-          height: 70,
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topCenter,
-                end: Alignment.bottomCenter,
-                colors: [canvas.withValues(alpha: 0), canvas],
-              ),
+    // With frosted glass on, only the strip under the composer stays solid
+    // and the conversation scrolls visibly behind the glass itself.
+    return ValueListenableBuilder(
+      valueListenable: glassEffects,
+      builder: (context, glass, _) {
+        final solid = MediaQuery.paddingOf(context).bottom + (glass ? 8 : 34);
+        return Stack(
+          children: [
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 0,
+              height: solid,
+              child: ColoredBox(color: canvas),
             ),
-          ),
-        ),
-        dockContent(compact: compact, colors: colors, maxHeight: maxHeight),
-      ],
+            if (!glass)
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: solid,
+                height: 70,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [canvas.withValues(alpha: 0), canvas],
+                    ),
+                  ),
+                ),
+              ),
+            dockContent(compact: compact, colors: colors, maxHeight: maxHeight),
+          ],
+        );
+      },
     );
   }
 
@@ -202,20 +210,27 @@ extension _ChatChrome on _ChatPageState {
           0.0,
           .6,
         );
+    final glass = glassEffects.value;
     return DecoratedBox(
       decoration: BoxDecoration(
         gradient: LinearGradient(
           begin: Alignment.topCenter,
           end: Alignment.bottomCenter,
           // Solid behind the status bar so the clock never sits on text,
-          // then a soft fade below the floating controls.
+          // then a soft fade below the floating controls. With frosted
+          // glass on, the fade is short so text scrolls behind the glass.
           colors: [
             canvas,
             canvas,
-            canvas.withValues(alpha: .88),
+            canvas.withValues(alpha: glass ? .3 : .88),
             canvas.withValues(alpha: 0),
           ],
-          stops: [0, statusShare, statusShare + (1 - statusShare) * .45, 1],
+          stops: [
+            0,
+            statusShare,
+            statusShare + (1 - statusShare) * (glass ? .15 : .45),
+            glass ? statusShare + (1 - statusShare) * .45 : 1,
+          ],
         ),
       ),
       child: SafeArea(
