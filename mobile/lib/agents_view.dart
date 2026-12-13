@@ -715,163 +715,228 @@ class _AgentDetailsState extends State<_AgentDetails> {
 
   @override
   Widget build(BuildContext context) {
-    final c = Theme.of(context).colorScheme;
-    final agent = this.agent;
-    final tag = mentionTag(agent, widget.roster.taken);
     return ListenableBuilder(
       listenable: widget.roster,
-      builder: (context, _) => GlassSheetFrame(
-        child: SingleChildScrollView(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(10, 4, 10, 14),
-                child: Row(
-                  children: [
-                    AgentAvatar(agent: agent, roster: widget.roster, size: 52),
-                    const SizedBox(width: 14),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            agent.title,
-                            style: Theme.of(context).textTheme.titleMedium
-                                ?.copyWith(fontWeight: FontWeight.w700),
+      builder: (context, _) {
+        final theme = Theme.of(context);
+        final c = theme.colorScheme;
+        final agent = this.agent;
+        final tag = mentionTag(agent, widget.roster.taken);
+        return GlassSheetFrame(
+          child: SingleChildScrollView(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(4, 2, 4, 2),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(6, 2, 0, 0),
+                    child: Row(
+                      children: [
+                        AgentAvatar(
+                          agent: agent,
+                          roster: widget.roster,
+                          size: 52,
+                        ),
+                        const SizedBox(width: 14),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                agent.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.titleMedium?.copyWith(
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                [
+                                  '@$tag',
+                                  if (agent.name != tag) agent.name,
+                                  if (agent.model.isNotEmpty) agent.model,
+                                ].join(' · '),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  color: c.onSurfaceVariant,
+                                ),
+                              ),
+                            ],
                           ),
-                          Text(
-                            [
-                              '@$tag',
-                              if (agent.name != tag) agent.name,
-                              if (agent.model.isNotEmpty) agent.model,
-                            ].join(' · '),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 12.5,
-                              color: c.onSurfaceVariant,
+                        ),
+                        _SheetIconButton(
+                          icon: Icons.edit_outlined,
+                          tooltip: context.tr('编辑资料'),
+                          onTap: busy ? null : () => widget.onEdit(agent),
+                        ),
+                        const SizedBox(width: 8),
+                        _SheetIconButton(
+                          icon: Icons.copy_all_outlined,
+                          tooltip: context.tr('复制'),
+                          onTap: busy
+                              ? null
+                              : () => run(
+                                  () => widget.roster.duplicate(agent),
+                                  '已复制智能体',
+                                  close: true,
+                                ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (agent.description.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(6, 12, 6, 0),
+                      child: Text(
+                        agent.description,
+                        style: TextStyle(
+                          fontSize: 14.5,
+                          height: 1.4,
+                          color: c.onSurface,
+                        ),
+                      ),
+                    ),
+                  const SizedBox(height: 16),
+                  SizedBox(
+                    height: 50,
+                    child: FilledButton.icon(
+                      onPressed: busy ? null : () => widget.onOpen(agent),
+                      style: FilledButton.styleFrom(
+                        backgroundColor: c.onSurface,
+                        foregroundColor: c.surface,
+                        disabledBackgroundColor: c.onSurface.withValues(
+                          alpha: .1,
+                        ),
+                        shape: const StadiumBorder(),
+                        textStyle: const TextStyle(
+                          fontSize: 15.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      icon: const Icon(
+                        Icons.chat_bubble_outline_rounded,
+                        size: 19,
+                      ),
+                      label: Text(botChatTitle),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  GlassGroup(
+                    children: [
+                      GlassListRow(
+                        icon: Icons.visibility_off_outlined,
+                        title: context.tr('从列表隐藏'),
+                        subtitle: context.tr('隐藏后它照常工作，也还能被 @'),
+                        onTap: busy ? null : () => toggleHidden(agent),
+                        trailing: Switch(
+                          value: agent.hidden,
+                          onChanged: busy ? null : (_) => toggleHidden(agent),
+                        ),
+                      ),
+                    ],
+                  ),
+                  FutureBuilder(
+                    future: routines,
+                    builder: (context, snapshot) {
+                      final rows = snapshot.data ?? const <AgentRoutine>[];
+                      // Nothing to show until there is a routine: no empty
+                      // heading, no "none yet" line.
+                      if (rows.isEmpty) return const SizedBox.shrink();
+                      return Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(16, 18, 16, 8),
+                            child: Text(
+                              context.tr('定时任务'),
+                              style: theme.textTheme.labelMedium?.copyWith(
+                                color: c.onSurfaceVariant,
+                                fontWeight: FontWeight.w600,
+                                letterSpacing: .2,
+                              ),
                             ),
+                          ),
+                          GlassGroup(
+                            children: [
+                              for (final routine in rows)
+                                GlassListRow(
+                                  icon: routine.enabled
+                                      ? Icons.schedule_rounded
+                                      : Icons.pause_circle_outline_rounded,
+                                  title: routine.title.isEmpty
+                                      ? context.tr('未命名任务')
+                                      : routine.title,
+                                  subtitle: routine.enabled
+                                      ? routine.schedule
+                                      : '${routine.schedule} · ${context.tr('已暂停')}',
+                                ),
+                            ],
                           ),
                         ],
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              if (agent.description.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 0, 12, 14),
-                  child: Text(agent.description),
-                ),
-              Row(
-                children: [
-                  Expanded(
-                    child: GlassTile(
-                      icon: Icons.chat_bubble_outline_rounded,
-                      label: botChatTitle,
-                      onTap: busy ? null : () => widget.onOpen(agent),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: GlassTile(
-                      icon: Icons.edit_outlined,
-                      label: context.tr('编辑资料'),
-                      onTap: busy ? null : () => widget.onEdit(agent),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: GlassTile(
-                      icon: Icons.copy_all_outlined,
-                      label: context.tr('复制'),
-                      onTap: busy
-                          ? null
-                          : () => run(
-                              () => widget.roster.duplicate(agent),
-                              '已复制智能体',
-                              close: true,
-                            ),
-                    ),
+                      );
+                    },
                   ),
                 ],
               ),
-              const SizedBox(height: 8),
-              GlassGroup(
-                children: [
-                  GlassListRow(
-                    icon: agent.hidden
-                        ? Icons.visibility_outlined
-                        : Icons.visibility_off_outlined,
-                    title: context.tr(agent.hidden ? '显示在列表里' : '从列表隐藏'),
-                    subtitle: context.tr('隐藏后它照常工作，也还能被 @'),
-                    onTap: busy
-                        ? null
-                        : () => run(
-                            () => widget.roster.setHidden(agent, !agent.hidden),
-                            agent.hidden ? '已显示' : '已隐藏',
-                            close: true,
-                          ),
-                  ),
-                ],
-              ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(12, 16, 12, 6),
-                child: Text(
-                  context.tr('定时任务'),
-                  style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                    color: c.onSurfaceVariant,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ),
-              FutureBuilder(
-                future: routines,
-                builder: (context, snapshot) {
-                  if (snapshot.connectionState != ConnectionState.done) {
-                    return const Padding(
-                      padding: EdgeInsets.all(12),
-                      child: Center(
-                        child: SizedBox.square(
-                          dimension: 18,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        ),
-                      ),
-                    );
-                  }
-                  final rows = snapshot.data ?? const <AgentRoutine>[];
-                  if (snapshot.hasError || rows.isEmpty) {
-                    return Padding(
-                      padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-                      child: Text(
-                        context.tr(
-                          snapshot.hasError ? '无法读取定时任务' : '这个智能体还没有定时任务',
-                        ),
-                        style: TextStyle(color: c.onSurfaceVariant),
-                      ),
-                    );
-                  }
-                  return GlassGroup(
-                    children: [
-                      for (final routine in rows)
-                        GlassListRow(
-                          icon: routine.enabled
-                              ? Icons.schedule_rounded
-                              : Icons.pause_circle_outline_rounded,
-                          title: routine.title.isEmpty
-                              ? context.tr('未命名任务')
-                              : routine.title,
-                          subtitle: routine.enabled
-                              ? routine.schedule
-                              : '${routine.schedule} · ${context.tr('已暂停')}',
-                        ),
-                    ],
-                  );
-                },
-              ),
-            ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  /// Flips the hidden flag in place; the switch shows the result, and the
+  /// list behind the sheet follows through the roster.
+  Future<void> toggleHidden(Agent agent) async {
+    setState(() => busy = true);
+    try {
+      await widget.roster.setHidden(agent, !agent.hidden);
+    } catch (e) {
+      if (mounted) _flash(context, _errorText(e));
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+}
+
+/// A small round icon button for the agent sheet's header.
+class _SheetIconButton extends StatelessWidget {
+  const _SheetIconButton({
+    required this.icon,
+    required this.tooltip,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String tooltip;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = Theme.of(context).colorScheme;
+    return Tooltip(
+      message: tooltip,
+      child: Material(
+        color: glassGroupColor(context),
+        shape: const CircleBorder(),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          child: SizedBox.square(
+            dimension: 40,
+            child: Icon(
+              icon,
+              size: 19,
+              color: onTap == null
+                  ? c.onSurface.withValues(alpha: .38)
+                  : c.onSurface,
+            ),
           ),
         ),
       ),
