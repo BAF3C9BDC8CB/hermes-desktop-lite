@@ -467,7 +467,7 @@ impl Desktop {
                             .child(div().size(px(6.)).rounded_full().bg(rgb(color)))
                             .child(quiet(status)),
                     )
-                    .child(detail(tr("计划"), job.schedule_label()))
+                    .child(detail(tr("计划"), job.schedule_words()))
                     .children(
                         cron_datetime(job.next_run_at.as_deref())
                             .map(|time| detail(tr("下次执行"), time)),

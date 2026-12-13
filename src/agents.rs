@@ -1694,7 +1694,8 @@ pub(super) struct Agents {
 #[derive(Clone)]
 pub(super) struct Routine {
     pub title: String,
-    pub schedule: String,
+    /// The job's `schedule` and `schedule_display`, shown in plain words.
+    pub schedule: Value,
     pub enabled: bool,
 }
 
@@ -2801,12 +2802,10 @@ impl Desktop {
                 .iter()
                 .map(|job| Routine {
                     title: routine_title(string(job, "name")),
-                    schedule: job["schedule_display"]
-                        .as_str()
-                        .or_else(|| job["schedule"].as_str())
-                        .or_else(|| job["schedule"]["display"].as_str())
-                        .unwrap_or_default()
-                        .to_owned(),
+                    schedule: json!({
+                        "schedule": job["schedule"],
+                        "schedule_display": job["schedule_display"],
+                    }),
                     enabled: job["enabled"] != false && job["state"] != "paused",
                 })
                 .collect();

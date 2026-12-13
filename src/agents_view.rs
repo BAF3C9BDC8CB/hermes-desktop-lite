@@ -970,7 +970,11 @@ impl Desktop {
                                             .child(routine.title.clone()),
                                     )
                                     .child(quiet(if routine.enabled {
-                                        routine.schedule.clone()
+                                        crate::cron_schedule::schedule_words(
+                                            &crate::cron_schedule::ScheduleParts::from_job(
+                                                &routine.schedule,
+                                            ),
+                                        )
                                     } else {
                                         tr("已暂停").to_owned()
                                     }))

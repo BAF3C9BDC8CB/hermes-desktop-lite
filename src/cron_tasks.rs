@@ -41,6 +41,8 @@ pub(super) struct CronJob {
 
 #[derive(Clone, Deserialize)]
 pub(super) struct Schedule {
+    kind: Option<String>,
+    minutes: Option<i64>,
     expr: Option<String>,
     display: Option<String>,
     run_at: Option<String>,
@@ -67,6 +69,18 @@ impl CronJob {
             .or_else(|| self.schedule.as_ref()?.display.as_deref())
             .or_else(|| self.schedule.as_ref()?.expr.as_deref())
             .unwrap_or("—")
+    }
+
+    /// The schedule in plain words, like 「每天 9:00」.
+    pub fn schedule_words(&self) -> String {
+        let schedule = self.schedule.as_ref();
+        crate::cron_schedule::schedule_words(&crate::cron_schedule::ScheduleParts {
+            kind: schedule.and_then(|s| s.kind.as_deref()),
+            expr: schedule.and_then(|s| s.expr.as_deref()),
+            minutes: schedule.and_then(|s| s.minutes),
+            run_at: schedule.and_then(|s| s.run_at.as_deref()),
+            raw: self.schedule_label(),
+        })
     }
 
     fn next_run(&self) -> Option<DateTime<FixedOffset>> {

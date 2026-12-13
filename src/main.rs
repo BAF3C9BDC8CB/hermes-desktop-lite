@@ -19,6 +19,7 @@ mod device_indicator;
 mod device_panel;
 #[cfg(windows)]
 mod device_screenshot;
+mod cron_schedule;
 mod i18n;
 mod icons;
 mod local_gateway;
