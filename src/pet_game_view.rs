@@ -15,7 +15,7 @@ use std::{
 use gpui::{
     App, AppContext, Bounds, Context, Entity, IntoElement, MouseButton, ParentElement, PathBuilder, Render, RenderImage,
     SharedString, Styled, Task, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind,
-    WindowOptions, canvas, div, img, point, prelude::*, px, size,
+    WindowOptions, canvas, div, img, point, prelude::*, px, size, AnimationExt as _,
 };
 use gpui_component::Root;
 use serde_json::{Value, json};
@@ -48,6 +48,18 @@ const MOVE_GAP: Duration = Duration::from_millis(800);
 const INVITE_FOR: Duration = Duration::from_secs(150);
 /// A game asked for that hasn't reached this device yet is waited for this long.
 const AWAIT_FOR: Duration = Duration::from_secs(150);
+/// The loading screen appears only if opening takes longer than this (so a
+/// small game doesn't flash it).
+const LOADING_SHOW_AFTER: Duration = Duration::from_millis(250);
+/// Loading for this long reads as slow: say so.
+const LOADING_SLOW: Duration = Duration::from_secs(20);
+/// And this long offers to retry or open what's there.
+const LOADING_STUCK: Duration = Duration::from_secs(40);
+/// The page is shown under its own cover once parsed; the cover lifts when
+/// the page has loaded and asked for nothing more for this long…
+const LOADING_QUIET: Duration = Duration::from_millis(700);
+/// …or after this long at most.
+const COVER_MAX: Duration = Duration::from_secs(20);
 const NOTES_MAX: usize = 12;
 const ERRORS_MAX: usize = 5;
 pub(super) const DEFAULT_ACCENT: u32 = 0x9b7fd6;
@@ -96,6 +108,12 @@ pub(super) struct Session {
     errors: Vec<String>,
     /// Files the page asked for that its folder doesn't have.
     missing: crate::pet_game_files::Missing,
+    /// What the page is loading (shared with the files it is served).
+    progress: crate::pet_game_files::Progress,
+    /// Still getting ready: the web view stays hidden behind the loading
+    /// screen until the page is parsed, then the page's own cover shows
+    /// until it is done loading.
+    loading: Option<Loading>,
     /// A round finished during this session.
     ended: bool,
     ask: Option<(u64, Instant)>,
@@ -114,6 +132,51 @@ pub(super) struct Session {
     /// She was dropped after a drag: once she lands, the bubble settles
     /// back above her head.
     follow: bool,
+}
+
+struct Loading {
+    since: Instant,
+    /// The page was parsed (its scripts and libraries are in).
+    parsed: Option<Instant>,
+    /// Its `load` event fired.
+    loaded: bool,
+    /// Libraries that couldn't be fetched: the loading screen says so.
+    failed: Vec<String>,
+    /// Last line sent to the page's cover, and when.
+    told: (String, Option<Instant>),
+    /// What the loading screen shows now.
+    view: Option<LoadView>,
+}
+
+impl Loading {
+    fn new() -> Self {
+        Self { since: Instant::now(), parsed: None, loaded: false, failed: Vec::new(), told: (String::new(), None), view: None }
+    }
+
+    /// The web view stays hidden (the frame draws the loading screen).
+    fn hides_page(&self) -> bool {
+        self.parsed.is_none() || !self.failed.is_empty()
+    }
+}
+
+/// The loading screen in the frame's panel.
+#[derive(Clone, PartialEq)]
+struct LoadView {
+    title: SharedString,
+    detail: Option<SharedString>,
+    hint: Option<SharedString>,
+    /// Determinate progress (0–1); None slides.
+    fraction: Option<f32>,
+    /// Offer retry and "open anyway".
+    actions: bool,
+    failed: bool,
+}
+
+impl Session {
+    /// The game page itself is on screen.
+    fn page_shown(&self) -> bool {
+        !self.collapsed && !self.help && !self.loading.as_ref().is_some_and(Loading::hides_page)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -316,6 +379,7 @@ struct FrameData {
     title: SharedString,
     say: SharedString,
     help: Option<SharedString>,
+    loading: Option<LoadView>,
     collapsed: bool,
     tail: Option<f32>,
     avatar: Avatar,
@@ -334,6 +398,8 @@ enum FrameAction {
     Help,
     Collapse,
     Close,
+    Retry,
+    OpenAnyway,
 }
 
 impl GameFrame {
@@ -347,6 +413,8 @@ impl GameFrame {
                     FrameAction::Help => this.pet_game_help(cx),
                     FrameAction::Collapse => this.pet_game_collapse(cx),
                     FrameAction::Close => this.pet_game_close(cx),
+                    FrameAction::Retry => this.pet_game_retry(cx),
+                    FrameAction::OpenAnyway => this.pet_game_open_anyway(cx),
                 });
             });
         }
@@ -523,6 +591,10 @@ impl Render for GameFrame {
                     ),
                 )
             });
+        let panel = match (&data.help, &data.loading) {
+            (None, Some(view)) => panel.child(loading_screen(view, palette, self.act(FrameAction::Retry), self.act(FrameAction::OpenAnyway))),
+            _ => panel,
+        };
         let foot = div()
             .h(px(FOOT_H))
             .flex_none()
@@ -590,6 +662,129 @@ impl Render for GameFrame {
     }
 }
 
+/// The loading screen inside the panel: bouncing dots in her colour, what
+/// is going on, a bar, and (when stuck or failed) retry / open anyway.
+fn loading_screen(
+    view: &LoadView,
+    palette: Palette,
+    retry: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    open: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let accent = color(palette.accent);
+    let dots = div().h(px(26.)).flex().items_end().gap(px(9.)).children((0..3u32).map(|index| {
+        div().size(px(12.)).rounded_full().bg(accent).with_animation(
+            ("game-loading-dot", index),
+            gpui::Animation::new(Duration::from_millis(1100)).repeat(),
+            move |dot, t| {
+                // Each dot hops in turn (0.15 s apart), then rests.
+                let phase = (t - index as f32 * 0.136).rem_euclid(1.);
+                let hop = if phase < 0.8 { (phase / 0.8 * std::f32::consts::PI).sin() } else { 0. };
+                dot.mb(px(hop * 9.)).opacity(0.45 + 0.55 * hop)
+            },
+        )
+    }));
+    let track = div().w(px(180.)).h(px(6.)).rounded_full().bg(color(palette.soft)).overflow_hidden().relative();
+    let bar = match view.fraction {
+        Some(fraction) => track.child(div().h_full().w(px(180. * fraction.max(0.04))).rounded_full().bg(accent)).into_any_element(),
+        None => track
+            .child(div().absolute().top_0().h_full().w(px(72.)).rounded_full().bg(accent).with_animation(
+                "game-loading-bar",
+                gpui::Animation::new(Duration::from_millis(1300)).repeat().with_easing(gpui::ease_in_out),
+                |bar, t| bar.left(px(-72. + t * 252.)),
+            ))
+            .into_any_element(),
+    };
+    let button = |id: &'static str, label: &'static str, primary: bool| {
+        div()
+            .id(id)
+            .px(px(18.))
+            .py(px(7.))
+            .rounded(px(12.))
+            .when(primary, |button| button.bg(accent).text_color(color(0xffffff)))
+            .when(!primary, |button| button.bg(color(0xffffff)).border_1().border_color(color(palette.soft)).text_color(color(palette.ink)))
+            .font_weight(gpui::FontWeight::BOLD)
+            .text_size(px(14.))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(tr(label))
+    };
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(14.))
+        .px(px(28.))
+        .text_color(color(palette.ink))
+        .when(!view.failed, |screen| screen.child(dots))
+        .when(view.failed, |screen| {
+            screen.child(div().size(px(40.)).rounded_full().bg(color(palette.soft)).flex().items_center().justify_center().text_size(px(20.)).font_weight(gpui::FontWeight::BLACK).text_color(accent).child("!"))
+        })
+        .child(div().text_size(px(17.)).font_weight(gpui::FontWeight::BLACK).text_center().child(view.title.clone()))
+        .when_some(view.detail.clone(), |screen, detail| {
+            screen.child(div().text_size(px(13.)).text_center().text_color(color(mix(palette.ink, palette.panel, 0.3))).child(detail))
+        })
+        .when(!view.failed, |screen| screen.child(bar))
+        .when_some(view.hint.clone(), |screen, hint| {
+            screen.child(div().text_size(px(13.)).text_center().text_color(color(mix(palette.ink, palette.panel, 0.35))).child(hint))
+        })
+        .when(view.actions, |screen| {
+            screen.child(
+                div()
+                    .mt(px(4.))
+                    .flex()
+                    .gap(px(10.))
+                    .child(button("game-loading-retry", "重试", true).on_click(retry))
+                    .child(button("game-loading-open", "仍然打开", false).on_click(open)),
+            )
+        })
+}
+
+/// What the loading screen says: what failed, what is downloading, or how
+/// far it got.
+fn load_view(failed: &[String], downloads: &[(String, u64, Option<u64>)], done: u32, waited: Duration) -> LoadView {
+    if !failed.is_empty() {
+        return LoadView {
+            title: tr("有游戏组件没下载下来").into(),
+            detail: Some(failed.join("、").into()),
+            hint: Some(tr("检查一下网络，再试一次吧").into()),
+            fraction: None,
+            actions: true,
+            failed: true,
+        };
+    }
+    let slow = waited >= LOADING_SLOW;
+    let mb = |bytes: u64| format!("{:.1}", bytes as f64 / (1024. * 1024.));
+    let (title, detail, fraction, hint) = match downloads.first() {
+        Some((name, received, total)) => (
+            crate::i18n::format_text!("正在下载 {}…", "Downloading {}…", name),
+            Some(match total {
+                Some(total) => format!("{} / {} MB", mb(*received), mb(*total)),
+                None if *received > 0 => format!("{} MB", mb(*received)),
+                None => String::new(),
+            })
+            .filter(|detail| !detail.is_empty()),
+            total.filter(|total| *total > 0).map(|total| (*received as f32 / total as f32).clamp(0., 1.)),
+            tr(if slow { "比平时久一点，再等等～" } else { "第一次玩要联网下载，之后就快了" }),
+        ),
+        None => (
+            tr("正在准备游戏…").to_owned(),
+            (done > 0).then(|| crate::i18n::format_text!("已载入 {} 个文件", "{} files loaded", done)),
+            None,
+            tr(if slow { "比平时久一点，再等等～" } else { "" }),
+        ),
+    };
+    LoadView {
+        title: title.into(),
+        detail: detail.map(Into::into),
+        hint: (!hint.is_empty()).then(|| hint.to_owned().into()),
+        fraction,
+        actions: waited >= LOADING_STUCK,
+        failed: false,
+    }
+}
+
 fn shadow() -> Vec<gpui::BoxShadow> {
     vec![gpui::BoxShadow {
         color: gpui::hsla(0.72, 0.3, 0.25, 0.22),
@@ -643,6 +838,8 @@ fn build_view<W: wry::raw_window_handle::HasWindowHandle>(parent: &W, recipe: Re
         .with_devtools(cfg!(debug_assertions))
         .with_hotkeys_zoom(false)
         .with_clipboard(false)
+        // Hidden until the page is parsed: the frame shows the loading screen.
+        .with_visible(false)
         .with_focused(true)
         .with_bounds(Rect {
             position: LogicalPosition::new(at.0, at.1).into(),
@@ -665,6 +862,7 @@ mod web_thread {
 
     pub enum Command {
         Eval(String),
+        Reload,
         Show(bool),
         Quit,
     }
@@ -730,6 +928,9 @@ mod web_thread {
                     Ok(Command::Eval(script)) => {
                         let _ = view.evaluate_script(&script);
                     }
+                    Ok(Command::Reload) => {
+                        let _ = view.reload();
+                    }
                     Ok(Command::Show(visible)) => {
                         let _ = view.set_visible(visible);
                         if visible {
@@ -763,6 +964,19 @@ impl Surface {
                 server.send(message.to_string());
             }
             Surface::Pending => {}
+        }
+    }
+
+    /// Load the page again (retry after a failed library).
+    fn reload(&self) {
+        match self {
+            #[cfg(windows)]
+            Surface::Thread(host) => host.send(web_thread::Command::Reload),
+            #[cfg(target_os = "macos")]
+            Surface::View { view, .. } => {
+                let _ = view.reload();
+            }
+            Surface::Browser(_) | Surface::Pending => {}
         }
     }
 
@@ -821,7 +1035,17 @@ impl Desktop {
         Some((head, work))
     }
 
-    fn pet_game_frame_data(&mut self, game: &Game, collapsed: bool, help: bool, tail: Option<f32>, say: SharedString, cx: &mut App) -> FrameData {
+    #[allow(clippy::too_many_arguments)]
+    fn pet_game_frame_data(
+        &mut self,
+        game: &Game,
+        collapsed: bool,
+        help: bool,
+        tail: Option<f32>,
+        say: SharedString,
+        loading: Option<LoadView>,
+        cx: &mut App,
+    ) -> FrameData {
         let palette = self.pet_game_palette();
         let english = is_english();
         let avatar = match &self.pet.art {
@@ -842,6 +1066,7 @@ impl Desktop {
             title: game.name(english).to_owned().into(),
             say,
             help: help.then(|| game.help(english).to_owned().into()),
+            loading,
             collapsed,
             tail,
             avatar,
@@ -864,11 +1089,17 @@ impl Desktop {
 
     /// What the page may load: its folder and the libraries (this device's
     /// cache, then the gateway's shared copy, then CDNs).
-    fn pet_game_assets(&self, game: &Game, page: Arc<str>, missing: crate::pet_game_files::Missing) -> crate::pet_game_files::Assets {
+    fn pet_game_assets(
+        &self,
+        game: &Game,
+        page: Arc<str>,
+        missing: crate::pet_game_files::Missing,
+        progress: crate::pet_game_files::Progress,
+    ) -> crate::pet_game_files::Assets {
         use crate::pet_game_files::{Assets, Libs};
         let local = crate::settings::Settings::config_dir().ok().map(|dir| dir.join("pet-libs"));
         let gateway = self.gateway.clone().map(|gateway| (gateway, self.runtime.clone(), format!("{}/.lib", self.pet_pets_root())));
-        Assets { page, folder: game.folder.clone(), libs: Arc::new(Libs::new(local, gateway)), missing }
+        Assets { page, folder: game.folder.clone(), libs: Arc::new(Libs::new(local, gateway)), missing, progress }
     }
 
     fn pet_game_bridge(&self, game: &Game, base: Option<&str>) -> String {
@@ -888,6 +1119,7 @@ impl Desktop {
                 theme: [hex(palette.accent), hex(palette.soft), hex(palette.ink)],
                 saved: &saved,
                 game,
+                cover: (hex(palette.panel), tr("马上就好…")),
             },
             base,
         )
@@ -931,6 +1163,8 @@ impl Desktop {
             notes: Vec::new(),
             errors: Vec::new(),
             missing: Default::default(),
+            progress: Default::default(),
+            loading: Some(Loading::new()),
             ended: false,
             ask: None,
             last_say: None,
@@ -952,7 +1186,7 @@ impl Desktop {
         let (win_w, win_h) = geometry.window(false);
         let (origin, tail) = self.pet_game_place(geometry, cx);
         session.tail = tail;
-        let data = self.pet_game_frame_data(&game, false, false, tail, greeting, cx);
+        let data = self.pet_game_frame_data(&game, false, false, tail, greeting, None, cx);
         let weak = cx.entity().downgrade();
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(origin.0), px(origin.1)), size(px(win_w), px(win_h))))),
@@ -1028,10 +1262,10 @@ impl Desktop {
         let game = session.game.clone();
         let inbox = session.inbox.clone();
         #[cfg(any(windows, target_os = "macos"))]
-        let missing = session.missing.clone();
+        let (missing, progress) = (session.missing.clone(), session.progress.clone());
         #[cfg(any(windows, target_os = "macos"))]
         let recipe = Recipe {
-            assets: Arc::new(self.pet_game_assets(&game, game.page.clone(), missing)),
+            assets: Arc::new(self.pet_game_assets(&game, game.page.clone(), missing, progress)),
             bridge: self.pet_game_bridge(&game, None),
             inbox,
             background: self.pet_game_palette().panel,
@@ -1073,10 +1307,10 @@ impl Desktop {
     /// No web view to embed: serve the page locally and open the browser.
     fn pet_game_in_browser(&mut self, mut session: Session, cx: &mut Context<Self>) -> bool {
         let game = session.game.clone();
-        let missing = session.missing.clone();
+        let (missing, progress) = (session.missing.clone(), session.progress.clone());
         let assets_for = |base: &str| {
             let page = pet_games::with_bridge(&game.page, &self.pet_game_bridge(&game, Some(base)));
-            self.pet_game_assets(&game, Arc::from(page), missing)
+            self.pet_game_assets(&game, Arc::from(page), missing, progress)
         };
         match Server::start(assets_for, session.inbox.clone()) {
             Ok(server) => {
@@ -1099,8 +1333,9 @@ impl Desktop {
         let Some(session) = &self.pet.games.session else { return };
         let Some(frame) = session.frame.clone() else { return };
         let (game, collapsed, help, tail) = (session.game.clone(), session.collapsed, session.help, session.tail);
+        let loading = session.loading.as_ref().and_then(|loading| loading.view.clone());
         let current = frame.read(cx).data.say.clone();
-        let data = self.pet_game_frame_data(&game, collapsed, help, tail, say.unwrap_or(current), cx);
+        let data = self.pet_game_frame_data(&game, collapsed, help, tail, say.unwrap_or(current), loading, cx);
         frame.update(cx, |frame, cx| {
             frame.data = data;
             cx.notify();
@@ -1113,7 +1348,7 @@ impl Desktop {
             return;
         }
         session.help = !session.help;
-        session.surface.show(!session.help);
+        session.surface.show(session.page_shown());
         self.pet_game_refresh(None, cx);
     }
 
@@ -1121,7 +1356,7 @@ impl Desktop {
         let Some(session) = self.pet.games.session.as_mut() else { return };
         session.collapsed = !session.collapsed;
         let collapsed = session.collapsed;
-        session.surface.show(!collapsed && !session.help);
+        session.surface.show(session.page_shown());
         let geometry = Geometry { content: (session.game.width, session.game.height) };
         if let Some(handle) = session.handle {
             let (w, h) = geometry.window(collapsed);
@@ -1334,6 +1569,7 @@ impl Desktop {
                 return false;
             }
         }
+        self.pet_game_loading_tick(cx);
         if self.pet.games.session.as_ref().is_some_and(|session| session.follow && session.drag.is_none() && !session.collapsed) && !self.pet_world_airborne() {
             self.pet_game_settle(cx);
         }
@@ -1506,9 +1742,101 @@ impl Desktop {
                     self.pet_game_deliver(pet_games::reply_message(id, false, json!("busy")));
                 }
             }
+            "dom" => self.pet_game_parsed(cx),
+            "loaded" => {
+                if let Some(loading) = self.pet.games.session.as_mut().and_then(|session| session.loading.as_mut()) {
+                    loading.loaded = true;
+                }
+            }
+            "drawn" => self.pet_game_loading_done(cx),
             "end" => self.pet_game_ended(&value["result"], cx),
             "close" => self.pet_game_close(cx),
             _ => {}
+        }
+    }
+
+    /// The page is parsed: its libraries are in, so it shows (under its own
+    /// cover while it loads the rest), unless a library couldn't be fetched.
+    fn pet_game_parsed(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.pet.games.session.as_mut() else { return };
+        let browser = matches!(session.surface, Surface::Browser(_));
+        let failed = session.progress.lock().map(|state| state.failed.clone()).unwrap_or_default();
+        let Some(loading) = session.loading.as_mut() else { return };
+        if loading.parsed.is_some() {
+            return;
+        }
+        loading.parsed = Some(Instant::now());
+        // In the browser there is no loading screen of ours to say it on.
+        if !browser {
+            loading.failed = failed;
+        }
+        if loading.failed.is_empty() {
+            loading.view = None;
+            session.surface.show(session.page_shown());
+        }
+        self.pet_game_loading_tick(cx);
+        self.pet_game_refresh(None, cx);
+    }
+
+    /// Done getting ready: the page shows and its cover lifts.
+    fn pet_game_loading_done(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.pet.games.session.as_mut() else { return };
+        if session.loading.take().is_none() {
+            return;
+        }
+        session.surface.deliver(&json!({"kind": "loading", "done": true}));
+        session.surface.show(session.page_shown());
+        self.pet_game_refresh(None, cx);
+    }
+
+    /// Loading screen buttons: load the page again.
+    pub(super) fn pet_game_retry(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.pet.games.session.as_mut() else { return };
+        if let Ok(mut state) = session.progress.lock() {
+            *state = Default::default();
+        }
+        session.loading = Some(Loading::new());
+        session.surface.show(false);
+        session.surface.reload();
+        self.pet_game_loading_tick(cx);
+        self.pet_game_refresh(None, cx);
+    }
+
+    /// Loading screen buttons: show whatever the page has.
+    pub(super) fn pet_game_open_anyway(&mut self, cx: &mut Context<Self>) {
+        self.pet_game_loading_done(cx);
+    }
+
+    /// Keep the loading screen (or the page's cover) up to date, and lift
+    /// it once the page has finished loading.
+    fn pet_game_loading_tick(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.pet.games.session.as_mut() else { return };
+        let Some(loading) = session.loading.as_mut() else { return };
+        let Ok(state) = session.progress.lock() else { return };
+        let (inflight, done, changed, downloads) = (state.inflight, state.done, state.changed, state.downloads.clone());
+        drop(state);
+        let now = Instant::now();
+        if let Some(parsed) = loading.parsed
+            && loading.failed.is_empty()
+        {
+            let since_activity = changed.map_or(parsed, |at| at.max(parsed));
+            let quiet = inflight == 0 && now.duration_since(since_activity) >= LOADING_QUIET;
+            if (loading.loaded && quiet) || now.duration_since(parsed) >= COVER_MAX {
+                self.pet_game_loading_done(cx);
+                return;
+            }
+            let line = if done > 0 { crate::i18n::format_text!("正在载入素材（{}）…", "Loading assets ({})…", done) } else { tr("马上就好…").to_owned() };
+            if line != loading.told.0 && loading.told.1.is_none_or(|at| now.duration_since(at) >= Duration::from_millis(250)) {
+                session.surface.deliver(&json!({"kind": "loading", "text": line}));
+                loading.told = (line, Some(now));
+            }
+            return;
+        }
+        let waited = now.duration_since(loading.since);
+        let view = (waited >= LOADING_SHOW_AFTER || !loading.failed.is_empty()).then(|| load_view(&loading.failed, &downloads, done, waited));
+        if view != loading.view {
+            loading.view = view;
+            self.pet_game_refresh(None, cx);
         }
     }
 

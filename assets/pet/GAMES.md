@@ -1,7 +1,7 @@
 ---
 name: pet-games
 description: "Make a mini game to play with your owner."
-version: 2.1.0
+version: 2.2.0
 author: Hermes Desktop Lite
 license: MIT
 metadata:
@@ -141,13 +141,20 @@ scripts):
 | `pet.save(data)` / `pet.info.saved` | Keep a JSON record between sessions (difficulty, best score, progress, level unlocks). Kept on this device only. | 256 KB of JSON; a bigger save is ignored. |
 | `await pet.ask(question, context)` | Ask **you** (this conversation) something; resolves to your `game_reply`. Takes several seconds. | Question 1000 chars, `context` 4000 chars of JSON. One at a time: rejects with `"busy"` while one is pending or you're busy, and with `"no answer"` after 2 minutes. |
 | `pet.close()` | Close the game window. | |
+| `pet.ready()` | Your first screen is drawn and its art is loaded: lift the loading cover now. Optional. | |
+
+While the page loads, the client shows a loading screen in the window's colours, and
+keeps a cover over your page until it has loaded and stopped asking for files (Phaser's
+`preload()` included), at most 20 s. Call `pet.ready()` when your title screen is up to
+lift it at once. Load big art in `preload()`/up front rather than in the middle of a
+round, so the cover hides it.
 
 Errors report themselves: an uncaught exception or unhandled promise rejection is sent
 to you (up to 5 different ones per round) so you can fix the game later. You don't call
 anything for that.
 
 Always start with a stub so the page also runs in a plain browser while you test:
-`const pet = window.pet || { info: { lang: "zh", name: "Pet", theme: {} }, say(){}, move(){}, note(){}, end(){}, save(){} };`
+`const pet = window.pet || { info: { lang: "zh", name: "Pet", theme: {} }, say(){}, move(){}, note(){}, end(){}, save(){}, ready(){} };`
 
 ## Who plays the pet's side
 

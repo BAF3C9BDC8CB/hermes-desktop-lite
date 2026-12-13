@@ -248,12 +248,16 @@ pub struct Info<'a> {
     pub theme: [String; 3],
     pub saved: &'a str,
     pub game: &'a Game,
+    /// The loading cover the page shows while the game gets ready: its
+    /// background (CSS hex) and first line.
+    pub cover: (String, &'a str),
 }
 
 /// The script every game page gets before its own code: defines `pet`.
 /// `base`: the local address the page is served from when it runs in the
 /// default browser (no web view), where messages go over HTTP.
 pub fn bridge_script(info: &Info, base: Option<&str>) -> String {
+    let info_cover = &info.cover;
     let saved: Value = serde_json::from_str(info.saved).unwrap_or(Value::Null);
     let info = json!({
         "name": info.name,
@@ -266,7 +270,9 @@ pub fn bridge_script(info: &Info, base: Option<&str>) -> String {
         "saved": saved,
         "game": {"id": info.game.id, "version": info.game.version},
     });
+    let cover = json!({"bg": info_cover.0, "text": info_cover.1});
     BRIDGE
+        .replace("%COVER%", &cover.to_string())
         .replace("%INFO%", &info.to_string())
         .replace("%BASE%", &base.map_or("null".to_owned(), |base| Value::from(base).to_string()))
 }
@@ -282,7 +288,45 @@ const BRIDGE: &str = r#"(function () {
   }
   function clip(value, max) { value = String(value == null ? "" : value); return value.length > max ? value.slice(0, max) : value; }
   var seq = 0, waits = {}, listeners = {};
+  // A loading cover in the frame's colours while the game gets ready (big
+  // games load libraries and art first). The client lifts it once nothing
+  // more is loading, or when the game calls pet.ready().
+  var COVER = %COVER%, cover = null, coverText = null, coverTimer = null;
+  function uncover() {
+    if (coverTimer) { clearTimeout(coverTimer); coverTimer = null; }
+    if (!cover) return;
+    var node = cover;
+    cover = null;
+    node.style.opacity = "0";
+    setTimeout(function () { if (node.parentNode) node.parentNode.removeChild(node); }, 220);
+  }
+  function showCover() {
+    if (cover || coverTimer === false || !document.documentElement) return;
+    var t = info.theme;
+    cover = document.createElement("div");
+    cover.style.cssText = "position:fixed;inset:0;z-index:2147483647;transition:opacity .2s;";
+    var root = cover.attachShadow ? cover.attachShadow({ mode: "closed" }) : cover;
+    root.innerHTML = "<style>" +
+      ".c{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;" +
+      "background:" + COVER.bg + ";color:" + t.ink + ";font:700 15px system-ui,-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;cursor:default;user-select:none}" +
+      ".d{display:flex;gap:9px}.d i{width:12px;height:12px;border-radius:50%;background:" + t.accent + ";animation:b 1.1s infinite ease-in-out}" +
+      ".d i:nth-child(2){animation-delay:.15s}.d i:nth-child(3){animation-delay:.3s}" +
+      "@keyframes b{0%,80%,100%{transform:translateY(0);opacity:.45}40%{transform:translateY(-9px);opacity:1}}" +
+      ".r{width:168px;height:6px;border-radius:3px;background:" + t.soft + ";overflow:hidden}" +
+      ".r b{display:block;width:40%;height:100%;border-radius:3px;background:" + t.accent + ";animation:s 1.3s infinite ease-in-out}" +
+      "@keyframes s{0%{transform:translateX(-100%)}100%{transform:translateX(250%)}}" +
+      "</style><div class=c><div class=d><i></i><i></i><i></i></div><div class=t></div><div class=r><b></b></div></div>";
+    coverText = root.querySelector(".t");
+    coverText.textContent = COVER.text;
+    document.documentElement.appendChild(cover);
+    // Never stay over the game for good, even if the client stays quiet.
+    coverTimer = setTimeout(uncover, 25000);
+  }
   window.__petDeliver = function (message) {
+    if (message.kind === "loading") {
+      if (message.done) { uncover(); coverTimer = false; } else if (coverText && message.text) coverText.textContent = message.text;
+      return;
+    }
     if (message.kind === "reply") {
       var wait = waits[message.id];
       if (!wait) return;
@@ -308,6 +352,7 @@ const BRIDGE: &str = r#"(function () {
     save: function (data) { post({ type: "save", data: data === undefined ? null : data }); },
     close: function () { post({ type: "close" }); },
     on: function (name, listener) { (listeners[name] = listeners[name] || []).push(listener); },
+    ready: function () { uncover(); coverTimer = false; post({ type: "drawn" }); },
   });
   window.addEventListener("error", function (event) {
     post({ type: "error", text: clip((event.message || "error") + (event.lineno ? " (line " + event.lineno + ")" : ""), 300) });
@@ -325,6 +370,10 @@ const BRIDGE: &str = r#"(function () {
     })();
     window.addEventListener("pagehide", function () { navigator.sendBeacon(BASE + "/ipc", JSON.stringify({ type: "close" })); });
   }
+  function parsed() { showCover(); post({ type: "dom" }); }
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", parsed); else parsed();
+  if (document.readyState === "complete") post({ type: "loaded" });
+  else window.addEventListener("load", function () { post({ type: "loaded" }); });
   post({ type: "ready" });
 })();"#;
 

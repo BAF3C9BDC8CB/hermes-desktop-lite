@@ -24,6 +24,13 @@ pub const DEPTH_MAX: usize = 6;
 /// One library file.
 const LIB_FILE_MAX: usize = 32 * 1024 * 1024;
 const CDN_TIMEOUT: Duration = Duration::from_secs(60);
+/// A CDN that hasn't delivered by then gets company: the next one starts
+/// too, and whichever finishes first wins (one may be slow or blocked where
+/// the owner lives).
+const CDN_HEDGE: Duration = Duration::from_millis(2500);
+
+/// Bytes received and the size when known, as a download goes.
+pub type OnBytes = Arc<dyn Fn(u64, Option<u64>) + Send + Sync>;
 
 /// A relative path inside a game folder, or None when it could leave it.
 /// Accepts a URL path (percent-encoded, maybe with a query).
@@ -139,8 +146,18 @@ impl Libs {
         Self { local, gateway }
     }
 
+    /// This device already keeps the file.
+    pub fn cached(&self, file: &LibFile) -> bool {
+        self.local.as_ref().is_some_and(|dir| dir.join(file.key()).is_file())
+    }
+
     /// Blocking: call off the UI thread.
     pub fn get(&self, file: &LibFile) -> Option<Vec<u8>> {
+        self.get_with(file, Arc::new(|_, _| {}))
+    }
+
+    /// Like `get`, telling `on_bytes` how a download goes.
+    pub fn get_with(&self, file: &LibFile, on_bytes: OnBytes) -> Option<Vec<u8>> {
         let key = file.key();
         let local = self.local.as_ref().map(|dir| dir.join(&key));
         if let Some(bytes) = local.as_ref().and_then(|path| std::fs::read(path).ok()) {
@@ -159,13 +176,16 @@ impl Libs {
         };
         if let Some((gateway, runtime, root)) = &self.gateway {
             let path = format!("{root}/{key}");
-            let shared = runtime.block_on(gateway.workspace_preview_bytes(&path, "", PET_PROFILE, LIB_FILE_MAX, |_, _| {}));
+            let report = on_bytes.clone();
+            let shared = runtime.block_on(gateway.workspace_preview_bytes(&path, "", PET_PROFILE, LIB_FILE_MAX, move |received, total| {
+                report(received as u64, total)
+            }));
             if let Ok(bytes) = shared {
                 keep_local(&bytes);
                 return Some(bytes);
             }
         }
-        let bytes = self.from_cdn(file)?;
+        let bytes = self.from_cdn(file, on_bytes)?;
         keep_local(&bytes);
         if let Some((gateway, runtime, root)) = &self.gateway {
             let gateway = gateway.clone();
@@ -180,33 +200,73 @@ impl Libs {
         Some(bytes)
     }
 
-    fn from_cdn(&self, file: &LibFile) -> Option<Vec<u8>> {
+    /// The CDNs one after another, the next one joining in when the one
+    /// before is slow; the first complete copy wins.
+    fn from_cdn(&self, file: &LibFile, on_bytes: OnBytes) -> Option<Vec<u8>> {
         let runtime = match &self.gateway {
             Some((_, runtime, _)) => runtime.clone(),
             None => tokio::runtime::Handle::try_current().ok()?,
         };
         let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).timeout(CDN_TIMEOUT).build().ok()?;
-        for url in file.urls() {
-            let fetched = runtime.block_on(async {
-                let mut response = client.get(&url).send().await.ok()?;
-                if !response.status().is_success() || response.content_length().is_some_and(|size| size > LIB_FILE_MAX as u64) {
-                    return None;
-                }
-                let mut bytes = Vec::new();
-                while let Some(chunk) = response.chunk().await.ok()? {
-                    if bytes.len() + chunk.len() > LIB_FILE_MAX {
+        let fetched = runtime.block_on(hedged(file.urls().to_vec(), CDN_HEDGE, move |url| {
+            let (client, on_bytes) = (client.clone(), on_bytes.clone());
+            async move { download(&client, &url, &on_bytes).await }
+        }));
+        if fetched.is_none() {
+            eprintln!("pet game library unavailable: {}", file.key());
+        }
+        fetched
+    }
+}
+
+async fn download(client: &reqwest::Client, url: &str, on_bytes: &OnBytes) -> Option<Vec<u8>> {
+    let mut response = client.get(url).send().await.ok()?;
+    let total = response.content_length();
+    if !response.status().is_success() || total.is_some_and(|size| size > LIB_FILE_MAX as u64) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if bytes.len() + chunk.len() > LIB_FILE_MAX {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+        on_bytes(bytes.len() as u64, total);
+    }
+    Some(bytes)
+}
+
+/// Run `fetch` on the sources in order: the next starts when the ones
+/// running fail, or after `hedge` without an answer. The first `Some` wins
+/// and the others are dropped.
+async fn hedged<T, F, Fut>(sources: Vec<String>, hedge: Duration, fetch: F) -> Option<T>
+where
+    T: Send + 'static,
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Option<T>> + Send + 'static,
+{
+    let mut waiting = sources.into_iter();
+    let mut running = tokio::task::JoinSet::new();
+    running.spawn(fetch(waiting.next()?));
+    loop {
+        tokio::select! {
+            joined = running.join_next() => match joined {
+                Some(Ok(Some(found))) => return Some(found),
+                Some(_) => {
+                    if let Some(next) = waiting.next() {
+                        running.spawn(fetch(next));
+                    } else if running.is_empty() {
                         return None;
                     }
-                    bytes.extend_from_slice(&chunk);
                 }
-                Some(bytes)
-            });
-            if let Some(bytes) = fetched {
-                return Some(bytes);
+                None => return None,
+            },
+            _ = tokio::time::sleep(hedge), if waiting.len() > 0 => {
+                if let Some(next) = waiting.next() {
+                    running.spawn(fetch(next));
+                }
             }
         }
-        eprintln!("pet game library unavailable: {}", file.key());
-        None
     }
 }
 
@@ -218,7 +278,26 @@ pub struct Assets {
     pub libs: Arc<Libs>,
     /// Files the page asked for that could not be served, for the brain.
     pub missing: Missing,
+    /// How loading the page goes, for the loading screen.
+    pub progress: Progress,
 }
+
+/// What an opening game is loading right now, shared with its session.
+#[derive(Default)]
+pub struct LoadState {
+    /// Requests being answered.
+    pub inflight: u32,
+    /// Requests answered (found or not).
+    pub done: u32,
+    /// When the last request started or finished.
+    pub changed: Option<std::time::Instant>,
+    /// Libraries coming over the network: (name, bytes so far, size).
+    pub downloads: Vec<(String, u64, Option<u64>)>,
+    /// Libraries that couldn't be fetched (`name@version`).
+    pub failed: Vec<String>,
+}
+
+pub type Progress = Arc<Mutex<LoadState>>;
 
 /// Paths a game asked for and didn't get, shared with its session.
 pub type Missing = Arc<Mutex<Vec<String>>>;
@@ -230,11 +309,54 @@ impl Assets {
     /// The response body and content type for a request path (from the
     /// game's root). Blocking: call off the UI thread.
     pub fn get(&self, path: &str) -> Option<(Cow<'static, [u8]>, &'static str)> {
+        self.update(|state| state.inflight += 1);
         let found = self.find(path);
         if found.is_none() {
             self.note_missing(path);
         }
+        self.update(|state| {
+            state.inflight = state.inflight.saturating_sub(1);
+            state.done += 1;
+        });
         found
+    }
+
+    fn update(&self, change: impl FnOnce(&mut LoadState)) {
+        if let Ok(mut state) = self.progress.lock() {
+            change(&mut state);
+            state.changed = Some(std::time::Instant::now());
+        }
+    }
+
+    /// A library, with the loading screen told when it has to be downloaded.
+    fn library(&self, file: &LibFile) -> Option<Vec<u8>> {
+        if self.libs.cached(file) {
+            return self.libs.get(file);
+        }
+        let name = file.name.clone();
+        self.update(|state| state.downloads.push((name.clone(), 0, None)));
+        let (progress, shown) = (self.progress.clone(), name.clone());
+        let bytes = self.libs.get_with(
+            file,
+            Arc::new(move |received, total| {
+                if let Ok(mut state) = progress.lock()
+                    && let Some(entry) = state.downloads.iter_mut().find(|entry| entry.0 == shown)
+                {
+                    entry.1 = received;
+                    entry.2 = total;
+                }
+            }),
+        );
+        let spec = format!("{}@{}", file.name, file.version);
+        self.update(|state| {
+            if let Some(at) = state.downloads.iter().position(|entry| entry.0 == name) {
+                state.downloads.remove(at);
+            }
+            if bytes.is_none() && !state.failed.contains(&spec) {
+                state.failed.push(spec);
+            }
+        });
+        bytes
     }
 
     fn note_missing(&self, path: &str) {
@@ -257,7 +379,7 @@ impl Assets {
         }
         if let Some(spec) = raw.strip_prefix(LIB_PREFIX) {
             let file = LibFile::parse(spec)?;
-            let bytes = self.libs.get(&file)?;
+            let bytes = self.library(&file)?;
             return Some((Cow::Owned(bytes), mime(&file.path)));
         }
         let relative = clean_path(raw)?;
@@ -311,7 +433,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("assets")).unwrap();
         std::fs::write(dir.join("assets/a.json"), b"{}").unwrap();
         std::fs::write(dir.join("main.js"), b"1").unwrap();
-        let assets = Assets { page: Arc::from("<p>hi</p>"), folder: Some(dir.clone()), libs: Arc::new(Libs::new(None, None)), missing: Missing::default() };
+        let assets = Assets { page: Arc::from("<p>hi</p>"), folder: Some(dir.clone()), libs: Arc::new(Libs::new(None, None)), missing: Missing::default(), progress: Progress::default() };
         assert_eq!(assets.get("/").unwrap().1, "text/html; charset=utf-8");
         assert_eq!(&*assets.get("/index.html?x=1").unwrap().0, b"<p>hi</p>");
         let (body, kind) = assets.get("/assets/a.json").unwrap();
@@ -326,6 +448,35 @@ mod tests {
             let _ = assets.get(&format!("gone{index}.png"));
         }
         assert_eq!(assets.missing.lock().unwrap().len(), MISSING_MAX);
+        let state = assets.progress.lock().unwrap();
+        assert_eq!((state.inflight, state.done), (0, 18));
+        drop(state);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn slow_sources_get_company() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let fetch = |source: String| async move {
+            match source.as_str() {
+                // Slow: would take far longer than the test waits.
+                "slow" => {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    Some("slow")
+                }
+                "broken" => None,
+                _ => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    Some("fast")
+                }
+            }
+        };
+        let started = std::time::Instant::now();
+        let sources = |list: &[&str]| list.iter().map(|source| source.to_string()).collect::<Vec<_>>();
+        assert_eq!(runtime.block_on(hedged(sources(&["slow", "fast"]), Duration::from_millis(100), fetch)), Some("fast"));
+        assert_eq!(runtime.block_on(hedged(sources(&["broken", "fast"]), Duration::from_secs(20), fetch)), Some("fast"));
+        assert_eq!(runtime.block_on(hedged(sources(&["broken", "broken"]), Duration::from_secs(20), fetch)), None);
+        assert_eq!(runtime.block_on(hedged(Vec::new(), Duration::from_secs(20), fetch)), None);
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }
