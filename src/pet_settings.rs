@@ -1199,7 +1199,7 @@ impl Desktop {
             card(tr("大脑"), None)
                 .child(row(
                     tr("宠物大脑"),
-                    Some(tr("在默认配置档案里有一个属于它的 Hermes 会话：思考、聊天、记住你，快速提问也问它。")),
+                    Some(tr("在专用的 lite-pet 配置档案里有一个属于它的 Hermes 会话：思考、聊天、记住你，快速提问也问它。")),
                     Switch::new("pet-set-brain").small().checked(brain.enabled).on_click(cx.listener(|this, checked: &bool, _, cx| {
                         this.settings.display.pet.brain.enabled = *checked;
                         this.persist(cx);

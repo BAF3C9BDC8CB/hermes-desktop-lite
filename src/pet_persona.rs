@@ -239,7 +239,7 @@ impl Desktop {
             .child(permission(
                 "pet-brain-enabled",
                 tr("给它一个大脑"),
-                tr("宠物会在默认配置档案里拥有自己的 Hermes 会话，能思考、聊天、记住你。"),
+                tr("宠物会在专用的 lite-pet 配置档案里拥有自己的 Hermes 会话，能思考、聊天、记住你。"),
                 brain.enabled,
                 |prefs, on| prefs.enabled = on,
             ))
