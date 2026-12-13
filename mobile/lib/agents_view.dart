@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import 'agent_roster.dart';
 import 'agents.dart';
 import 'appearance.dart' show sessionGroup;
+import 'cron_page.dart' show cronScheduleLabel;
 import 'gateway.dart';
 import 'library_shortcuts.dart';
 import 'mobile_locale.dart';
@@ -873,8 +874,9 @@ class _AgentDetailsState extends State<_AgentDetails> {
                                       ? context.tr('未命名任务')
                                       : routine.title,
                                   subtitle: routine.enabled
-                                      ? routine.schedule
-                                      : '${routine.schedule} · ${context.tr('已暂停')}',
+                                      ? cronScheduleLabel(context, routine.job)
+                                      : '${cronScheduleLabel(context, routine.job)}'
+                                            ' · ${context.tr('已暂停')}',
                                 ),
                             ],
                           ),

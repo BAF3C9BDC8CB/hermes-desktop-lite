@@ -6,7 +6,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:uuid/uuid.dart';
 
 import 'agents.dart';
-import 'cron_page.dart' show cronJobsPath, cronJobTitle, cronScheduleText;
+import 'cron_page.dart' show cronJobsPath, cronJobTitle;
 import 'gateway.dart';
 
 /// One room's log as this client has read it.
@@ -22,9 +22,11 @@ class RoomFeed {
 }
 
 class AgentRoutine {
-  const AgentRoutine(this.title, this.schedule, this.enabled);
+  const AgentRoutine(this.title, this.job, this.enabled);
   final String title;
-  final String schedule;
+
+  /// The gateway's row, for its schedule.
+  final Json job;
   final bool enabled;
 }
 
@@ -501,7 +503,7 @@ class AgentRoster extends ChangeNotifier {
             row['profile'] == name)
           AgentRoutine(
             routineTitle(cronJobTitle(row, '')),
-            cronScheduleText(row),
+            row,
             row['enabled'] != false && row['state'] != 'paused',
           ),
     ];

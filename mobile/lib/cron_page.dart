@@ -4,6 +4,7 @@ import 'dart:io' show HttpException, SocketException;
 import 'package:material_ui/material_ui.dart';
 
 import 'mobile_locale.dart';
+import 'cron_schedule.dart';
 import 'gateway.dart';
 import 'ui_kit.dart';
 
@@ -40,19 +41,14 @@ String _jobTitle(Json job, String fallback) {
   return fallback;
 }
 
-String _scheduleText(Json job) {
-  final schedule = job['schedule'];
-  return (job['schedule_display'] ??
-          (schedule is Json
-              ? schedule['display'] ?? schedule['expr']
-              : schedule) ??
-          '')
-      .toString();
-}
+String _scheduleText(Json job) => rawScheduleText(job);
 
-/// Title and schedule as the routines list shows them, for other pages.
+/// A job's schedule in plain words, in the app's language.
+String cronScheduleLabel(BuildContext context, Json job) =>
+    describeSchedule(job, english: context.strings.locale.languageCode != 'zh');
+
+/// Title as the routines list shows it, for other pages.
 String cronJobTitle(Json job, String fallback) => _jobTitle(job, fallback);
-String cronScheduleText(Json job) => _scheduleText(job);
 
 String _editableSchedule(Json? job) {
   if (job == null) return '';
@@ -336,7 +332,7 @@ Future<CronSheetChoice?> chooseCronJob(
                               job['id'] as String,
                             )),
                           ),
-                          _scheduleText(job),
+                          cronScheduleLabel(context, job),
                         ].where((s) => s.isNotEmpty).join(' · '),
                         trailing: Icon(
                           Icons.chevron_right_rounded,
@@ -653,7 +649,7 @@ class _CronPageState extends State<CronPage> {
                           job['id'] as String,
                         )),
                       ),
-                      _scheduleText(job),
+                      cronScheduleLabel(context, job),
                     ].where((s) => s.isNotEmpty).join(' · '),
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
@@ -957,7 +953,7 @@ class _CronJobPageState extends State<_CronJobPage> {
             title: Text(
               _jobStatus(context, job, DateTime.now(), triggering: triggering),
             ),
-            subtitle: Text(_scheduleText(job)),
+            subtitle: Text(cronScheduleLabel(context, job)),
           ),
           if (nextRun.isNotEmpty) jobField(context.tr('下次执行'), nextRun),
           if (lastRun.isNotEmpty) jobField(context.tr('上次执行'), lastRun),
