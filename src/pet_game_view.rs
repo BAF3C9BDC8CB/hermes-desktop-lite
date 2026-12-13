@@ -52,14 +52,14 @@ const AWAIT_FOR: Duration = Duration::from_secs(150);
 /// small game doesn't flash it).
 const LOADING_SHOW_AFTER: Duration = Duration::from_millis(250);
 /// Loading for this long reads as slow: say so.
-const LOADING_SLOW: Duration = Duration::from_secs(20);
+const LOADING_SLOW: Duration = Duration::from_secs(30);
 /// And this long offers to retry or open what's there.
-const LOADING_STUCK: Duration = Duration::from_secs(40);
+const LOADING_STUCK: Duration = Duration::from_secs(90);
 /// The page is shown under its own cover once parsed; the cover lifts when
 /// the page has loaded and asked for nothing more for this long…
 const LOADING_QUIET: Duration = Duration::from_millis(700);
 /// …or after this long at most.
-const COVER_MAX: Duration = Duration::from_secs(20);
+const COVER_MAX: Duration = Duration::from_secs(90);
 const NOTES_MAX: usize = 12;
 const ERRORS_MAX: usize = 5;
 pub(super) const DEFAULT_ACCENT: u32 = 0x9b7fd6;

@@ -320,7 +320,7 @@ const BRIDGE: &str = r#"(function () {
     coverText.textContent = COVER.text;
     document.documentElement.appendChild(cover);
     // Never stay over the game for good, even if the client stays quiet.
-    coverTimer = setTimeout(uncover, 25000);
+    coverTimer = setTimeout(uncover, 95000);
   }
   window.__petDeliver = function (message) {
     if (message.kind === "loading") {

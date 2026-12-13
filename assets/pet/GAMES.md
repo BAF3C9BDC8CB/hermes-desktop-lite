@@ -145,7 +145,7 @@ scripts):
 
 While the page loads, the client shows a loading screen in the window's colours, and
 keeps a cover over your page until it has loaded and stopped asking for files (Phaser's
-`preload()` included), at most 20 s. Call `pet.ready()` when your title screen is up to
+`preload()` included), at most 90 s. Call `pet.ready()` when your title screen is up to
 lift it at once. Load big art in `preload()`/up front rather than in the middle of a
 round, so the cover hides it.
 
