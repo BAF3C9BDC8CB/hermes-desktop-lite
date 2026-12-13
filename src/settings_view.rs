@@ -104,7 +104,7 @@ pub(super) struct SettingsView {
     #[cfg(windows)]
     _control_subscription: Subscription,
     #[cfg(windows)]
-    pub driver_busy: bool,
+    pub work_setup: crate::device_workspace::dotnet::Setup,
 }
 
 impl SettingsView {
@@ -158,7 +158,7 @@ impl SettingsView {
             #[cfg(windows)]
             _control_subscription: control_subscription,
             #[cfg(windows)]
-            driver_busy: false,
+            work_setup: crate::device_workspace::dotnet::Setup::detect(),
         }
     }
 }
@@ -258,6 +258,10 @@ impl Desktop {
         }
         if page == SettingsPage::Pet {
             self.pet_gallery_opened(cx);
+        }
+        #[cfg(windows)]
+        if page == SettingsPage::ComputerUse && !self.settings_view.work_setup.busy() {
+            self.settings_view.work_setup = crate::device_workspace::dotnet::Setup::detect();
         }
         self.settings_view.page = page;
         if let Some(index) = self.profiles.entries.iter().position(|p| p.name == self.settings_profile()) {
@@ -649,18 +653,6 @@ impl Desktop {
                     },
                     cx,
                 ),
-            ))
-            .child(setting_row(
-                tr("对话背景"),
-                None,
-                Switch::new("conversation-backdrop")
-                    .small()
-                    .checked(display.conversation_backdrop)
-                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                        this.settings.display.conversation_backdrop = *checked;
-                        this.persist(cx);
-                        cx.notify();
-                    })),
             ))
             .child(setting_row(
                 tr("对话时间线"),

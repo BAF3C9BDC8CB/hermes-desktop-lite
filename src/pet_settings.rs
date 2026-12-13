@@ -1,7 +1,4 @@
-//! Settings → Desktop pet. A hero card shows who the pet is and how it is
-//! doing (with the things you do most: chat, edit its persona, make a new
-//! pet), then three tabs keep the rest short: how it behaves on screen,
-//! what its brain may do, and which pet to keep.
+//! Desktop pet settings and collections.
 
 #[path = "pet_settings/household.rs"]
 mod household;
@@ -32,6 +29,10 @@ use super::{
 pub(super) enum PetTab {
     #[default]
     Companion,
+    Moves,
+    Habits,
+    Games,
+    Life,
     Brain,
     Pets,
 }
@@ -188,6 +189,7 @@ impl Desktop {
         let tab = self.pet.gallery.tab;
         let installed = self.pet.gallery.pets.iter().filter(|entry| entry.installed).count();
         let tabs = div()
+            .flex_wrap()
             .mt_4()
             .flex()
             .gap_1()
@@ -197,14 +199,18 @@ impl Desktop {
             .children(
                 [
                     (PetTab::Companion, tr("陪伴"), None),
+                    (PetTab::Moves, tr("动作库"), None),
+                    (PetTab::Games, tr("小游戏"), None),
+                    (PetTab::Life, tr("生活"), None),
                     (PetTab::Brain, tr("大脑"), None),
                     (PetTab::Pets, tr("换宠物"), (installed > 0).then_some(installed)),
                 ]
                 .into_iter()
                 .map(|(which, label, count)| {
-                    let selected = which == tab;
+                    let selected = which == tab || (which == PetTab::Moves && tab == PetTab::Habits);
                     div()
                         .id(("pet-settings-tab", which as usize))
+                        .min_w(px(82.))
                         .flex_1()
                         .h(px(30.))
                         .rounded(px(8.))
@@ -220,6 +226,7 @@ impl Desktop {
                         .children(count.map(|count| div().text_size(px(10.5)).text_color(ink(0x94a3b8)).child(count.to_string())))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.pet.gallery.tab = which;
+                            this.pet.gallery.collection_page = 0;
                             if which == PetTab::Brain {
                                 this.pet_load_brain_models(false, cx);
                             }
@@ -230,6 +237,21 @@ impl Desktop {
         page = page.child(tabs);
         match tab {
             PetTab::Companion => page.children(self.pet_companion_tab(window, cx)),
+            PetTab::Moves | PetTab::Habits => page
+                .child(div().mt_3().flex().child(segments(
+                    "pet-move-view",
+                    [(PetTab::Moves, tr("主宠动作")), (PetTab::Habits, tr("动作习惯"))],
+                    tab,
+                    |this, view, _, cx| {
+                        this.pet.gallery.tab = view;
+                        this.pet.gallery.collection_page = 0;
+                        cx.notify();
+                    },
+                    cx,
+                )))
+                .children(self.pet_moves_tab(cx)),
+            PetTab::Games => page.child(self.pet_games_card(cx)),
+            PetTab::Life => page.children(self.pet_life_tab(cx)),
             PetTab::Brain => page.children(self.pet_brain_tab(cx)),
             PetTab::Pets => page.child(self.pet_gallery_grid(cx)),
         }
@@ -246,9 +268,9 @@ impl Desktop {
             (true, Some(persona)) => persona.name.clone().into(),
             (true, None) => self.pet.meta.name().to_owned().into(),
         };
-        let preview = super::pet_view::sprite_preview(&self.pet, 104.).unwrap_or_else(|| {
+        let preview = super::pet_view::sprite_preview(&self.pet, 76.).unwrap_or_else(|| {
             div()
-                .size(px(104.))
+                .size(px(76.))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -330,7 +352,7 @@ impl Desktop {
             }
             _ => {
                 details = details.child(identity).child(div().text_size(px(12.)).text_color(ink(MUTED)).child(if enabled {
-                    tr("还没有设定。给它起名字、选性格，它就会开始陪伴你。")
+                    tr("可以为它取名、选择性格。")
                 } else {
                     tr("在「换宠物」里选一只，或者生成一只新的。")
                 }));
@@ -364,12 +386,16 @@ impl Desktop {
                     .on_click(cx.listener(|this, _, window, cx| this.pet_open_generator(window, cx))),
             )
             .child(div().flex_1())
-            .children(enabled.then(|| {
-                control("pet-disable", tr("停用宠物")).on_click(cx.listener(|this, _, _, cx| {
-                    this.pet.gallery.busy = Some(String::new());
-                    this.pet_call("pet.disable", json!({}), PetCall::Disable);
-                    cx.notify();
-                }))
+            .children((enabled && self.pet.gallery.tab == PetTab::Pets).then(|| {
+                control("pet-disable", tr("停用网关宠物"))
+                    .tooltip(|window, cx| {
+                        gpui_component::tooltip::Tooltip::new(tr("清除本机选择并停用网关宠物，保留宠物和养成记录。")).build(window, cx)
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.pet.gallery.busy = Some(String::new());
+                        this.pet_call("pet.disable", json!({}), PetCall::Disable);
+                        cx.notify();
+                    }))
             }))
             .child(control("pet-gallery-refresh", tr("刷新")).on_click(cx.listener(|this, _, _, cx| this.pet_gallery_reload(cx))));
         div()
@@ -394,8 +420,8 @@ impl Desktop {
                     .child(
                         div()
                             .flex_none()
-                            .size(px(120.))
-                            .rounded(px(60.))
+                            .size(px(88.))
+                            .rounded(px(44.))
                             .bg(rgb(0xf1f4fa))
                             .flex()
                             .items_center()
@@ -413,8 +439,8 @@ impl Desktop {
         let mut cards = Vec::new();
         let mut look = card(tr("显示"), None)
             .child(row(
-                tr("在 Lite 中显示宠物"),
-                Some(tr("只影响本机。所有标签页共用同一只宠物：造型和动作存在默认配置档案，大脑对话在专用的 lite-pet 配置档案。")),
+                tr("在本机显示宠物"),
+                Some(tr("关闭后暂停本机活动，保留当前宠物。")),
                 Switch::new("pet-show")
                     .small()
                     .checked(prefs.show)
@@ -663,7 +689,16 @@ impl Desktop {
                 )
                 .into_any_element(),
         );
+        cards
+    }
+
+    fn pet_moves_tab(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut cards = Vec::new();
         let soul = self.settings.display.pet.souls.get(&self.pet_slug());
+        if self.pet.gallery.tab == PetTab::Habits {
+            let learned = soul.map(|s| s.learned.as_slice()).unwrap_or_default();
+            return vec![self.pet_habits_card(learned, cx).into_any_element()];
+        }
         // One chip per move, whichever looks it has been drawn for.
         let mut learned = soul.map(|soul| soul.learned.clone()).unwrap_or_default();
         let mut seen = std::collections::HashSet::new();
@@ -815,8 +850,12 @@ impl Desktop {
         if let Some(family) = self.pet_household_card(partner_routines, partner_poses, cx) {
             cards.push(family);
         }
-        cards.push(self.pet_habits_card(&learned, cx).into_any_element());
-        cards.push(self.pet_games_card(cx).into_any_element());
+        cards
+    }
+
+    fn pet_life_tab(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut cards = Vec::new();
+        let soul = self.settings.display.pet.souls.get(&self.pet_slug());
         if let Some(wardrobe) = self.pet_wardrobe_card(cx) {
             cards.push(wardrobe.into_any_element());
         }
@@ -843,6 +882,29 @@ impl Desktop {
         cards
     }
 
+
+    fn collection_page(&self, total: usize, cx: &mut Context<Self>) -> (std::ops::Range<usize>, Option<Div>) {
+        const SIZE: usize = 8;
+        let pages = total.div_ceil(SIZE);
+        let current = self.pet.gallery.collection_page.min(pages.saturating_sub(1));
+        let nav = (pages > 1).then(|| {
+            div().flex().items_center().justify_end().gap_2().py_1()
+                .text_size(px(12.)).text_color(ink(MUTED))
+                .when(current > 0, |bar| bar.child(control("collection-prev", tr("上一页"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.pet.gallery.collection_page = current - 1;
+                        cx.notify();
+                    }))))
+                .child(format!("{} / {}", current + 1, pages))
+                .when(current + 1 < pages, |bar| bar.child(control("collection-next", tr("下一页"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.pet.gallery.collection_page = current + 1;
+                        cx.notify();
+                    }))))
+        });
+        (current * SIZE..total.min((current + 1) * SIZE), nav)
+    }
+
     /// When she does moves by herself: the rules her brain set, each with a
     /// try, an on/off switch and a delete.
     fn pet_habits_card(&self, learned: &[crate::pet_life::LearnedAction], cx: &mut Context<Self>) -> Div {
@@ -853,7 +915,7 @@ impl Desktop {
             .pet
             .souls
             .get(&self.pet_slug())
-            .map(|soul| soul.rules.iter().filter(|rule| !rule.gone).cloned().collect())
+            .map(|soul| soul.rules.iter().filter(|rule| !rule.gone).collect())
             .unwrap_or_default();
         let mut habits = card(tr("动作习惯"), Some(tr("大脑按你的作息定下什么时候自己做动作，聊天时让它改也行").into())).child(row(
             tr("按习惯自己做动作"),
@@ -875,7 +937,10 @@ impl Desktop {
             );
         }
         let routines = self.pet_routine_labels();
-        for (index, rule) in rules.into_iter().enumerate() {
+        let (range, nav) = self.collection_page(rules.len(), cx);
+        habits = habits.children(nav);
+        for index in range {
+            let rule = rules[index];
             let label = learned
                 .iter()
                 .find(|action| action.name == rule.play)
@@ -961,18 +1026,51 @@ impl Desktop {
             )),
             false,
         ));
-        for (index, game) in self.pet.games.catalog.iter().enumerate() {
+        let creator = div().py_2().border_t_1().border_color(rgb(0xf0f3f8)).flex().items_center().gap_2();
+        let creator = if self.pet.games.making.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(15 * 60)) {
+            creator.child(div().text_size(px(11.5)).text_color(ink(MUTED)).child(tr("她正在做新游戏，做好了会来邀请你～")))
+        } else if let Some(idea) = self.pet.games.idea.clone() {
+            creator
+                .child(div().flex_1().child(super::view::text_field(&idea)))
+                .child(primary_small("pet-game-make", tr("让她做")).on_click(cx.listener(|this, _, _, cx| {
+                    this.pet_game_make(cx);
+                    cx.notify();
+                })))
+                .child(control("pet-game-make-cancel", tr("取消")).on_click(cx.listener(|this, _, _, cx| {
+                    this.pet.games.idea = None;
+                    cx.notify();
+                })))
+        } else {
+            creator.child(
+                control("pet-game-new", tr("+ 让她做一个新游戏")).text_color(ink(0x2563eb)).on_click(cx.listener(|this, _, window, cx| {
+                    let idea = cx.new(|cx| {
+                        gpui_component::input::InputState::new(window, cx).placeholder(tr("想玩什么？比如：井字棋、猜谜、记忆翻牌（留空让她自己想）"))
+                    });
+                    idea.update(cx, |input, cx| input.focus(window, cx));
+                    this.pet.games.idea = Some(idea);
+                    cx.notify();
+                })),
+            )
+        };
+        let (range, nav) = self.collection_page(self.pet.games.catalog.len(), cx);
+        games = games.child(creator).children(nav);
+        let mut grid = div().flex().flex_wrap().gap_2().pb_3();
+        for index in range {
+            let game = &self.pet.games.catalog[index];
             let record = soul.and_then(|soul| soul.games.get(&game.id)).cloned().unwrap_or_default();
             let (open_id, remove_id) = (game.id.clone(), game.id.clone());
             let playing = self.pet.games.session.as_ref().is_some_and(|session| session.game.id == game.id);
             let mut line = div()
-                .py_2()
-                .border_t_1()
-                .border_color(rgb(0xf0f3f8))
+                .w(px(310.))
+                .flex_grow(1.)
+                .min_w_0()
+                .p_3()
+                .rounded(px(10.))
+                .border_1()
+                .border_color(rgb(CARD_LINE))
                 .flex()
-                .items_center()
-                .gap_3()
-                .child(div().w(px(28.)).flex_none().text_size(px(22.)).child(game.icon.clone()))
+                .flex_col()
+                .gap_2()
                 .child(
                     div()
                         .flex_1()
@@ -985,6 +1083,7 @@ impl Desktop {
                                 .text_size(px(12.5))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(ink(TITLE))
+                                .child(div().text_size(px(20.)).child(game.icon.clone()))
                                 .child(game.name(english).to_owned())
                                 .when(!game.builtin, |name| {
                                     name.child(
@@ -1007,25 +1106,15 @@ impl Desktop {
                                 .whitespace_nowrap()
                                 .child(format!("{} · {}", game.about(english), record.line(english))),
                         ),
-                )
-                ;
-            let mut buttons = div().w(px(112.)).flex_none().flex().items_center().justify_end().gap_1().child(
-                primary_small(("pet-game-open", index), if playing { tr("在玩") } else { tr("开始") }).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.pet_game_open(&open_id, cx);
-                        cx.notify();
-                    },
-                )),
-            );
-            // Built-ins can't be deleted: an empty slot keeps the column even.
-            buttons = if game.builtin {
-                buttons.child(div().w(px(40.)).flex_none())
-            } else {
-                buttons.child(
+                );
+            let mut buttons = div().flex_none().flex().items_center().justify_end().gap_2();
+            if !game.builtin {
+                buttons = buttons.child(
                     div()
-                        .w(px(40.))
+                        .h(px(26.))
                         .flex_none()
                         .flex()
+                        .items_center()
                         .justify_center()
                         .id(("pet-game-remove", index))
                         .px_2()
@@ -1036,38 +1125,18 @@ impl Desktop {
                         .hover(|style| style.bg(rgb(0xfdecec)).text_color(ink(0xdc2626)))
                         .child(tr("删除"))
                         .on_click(cx.listener(move |this, _, _, cx| this.pet_game_delete(&remove_id, cx))),
-                )
-            };
-            line = line.child(buttons);
-            games = games.child(line);
+                );
+            }
+            let start = primary_small(("pet-game-open", index), if playing { tr("在玩") } else { tr("开始") })
+                .min_w(px(56.))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.pet_game_open(&open_id, cx);
+                    cx.notify();
+                }));
+            line = line.child(buttons.child(start));
+            grid = grid.child(line);
         }
-        let footer = div().py_2().border_t_1().border_color(rgb(0xf0f3f8)).flex().items_center().gap_2();
-        let footer = if self.pet.games.making.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(15 * 60)) {
-            footer.child(div().text_size(px(11.5)).text_color(ink(MUTED)).child(tr("她正在做新游戏，做好了会来邀请你～")))
-        } else if let Some(idea) = self.pet.games.idea.clone() {
-            footer
-                .child(div().flex_1().child(super::view::text_field(&idea)))
-                .child(primary_small("pet-game-make", tr("让她做")).on_click(cx.listener(|this, _, _, cx| {
-                    this.pet_game_make(cx);
-                    cx.notify();
-                })))
-                .child(control("pet-game-make-cancel", tr("取消")).on_click(cx.listener(|this, _, _, cx| {
-                    this.pet.games.idea = None;
-                    cx.notify();
-                })))
-        } else {
-            footer.child(
-                control("pet-game-new", tr("+ 让她做一个新游戏")).text_color(ink(0x2563eb)).on_click(cx.listener(|this, _, window, cx| {
-                    let idea = cx.new(|cx| {
-                        gpui_component::input::InputState::new(window, cx).placeholder(tr("想玩什么？比如：井字棋、猜谜、记忆翻牌（留空让她自己想）"))
-                    });
-                    idea.update(cx, |input, cx| input.focus(window, cx));
-                    this.pet.games.idea = Some(idea);
-                    cx.notify();
-                })),
-            )
-        };
-        games.child(footer)
+        games.child(grid)
     }
 
     /// Send the typed idea to her brain.

@@ -16,8 +16,6 @@ pub(crate) struct Host {
     #[cfg(windows)]
     independent_pointer: bool,
     #[cfg(windows)]
-    pub has_work_runtime: bool,
-    #[cfg(windows)]
     ready: tokio::sync::OnceCell<bool>,
 }
 
@@ -190,8 +188,6 @@ impl Host {
             runtime_dir,
             #[cfg(windows)]
             independent_pointer: _independent_pointer,
-            #[cfg(windows)]
-            has_work_runtime: crate::device_workspace::desktop_runtime(),
             #[cfg(windows)]
             ready: Default::default(),
             #[cfg(windows)]

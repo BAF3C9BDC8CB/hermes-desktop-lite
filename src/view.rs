@@ -34,6 +34,7 @@ use super::{
     },
     rewrite::RewriteKind,
     tool_view::{tool_row, tool_run},
+    transcript_text::{RowText, TranscriptText},
 };
 
 #[path = "agents_view.rs"]
@@ -91,6 +92,13 @@ pub(super) fn control(
     id: impl Into<gpui::ElementId>,
     label: impl Into<SharedString>,
 ) -> gpui::Stateful<Div> {
+    control_base(id, label).hover(|style| style.bg(rgb(SELECTED)).text_color(ink(INK)))
+}
+
+fn control_base(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+) -> gpui::Stateful<Div> {
     div()
         .id(id)
         .flex_none()
@@ -103,7 +111,6 @@ pub(super) fn control(
         .text_size(px(12.))
         .text_color(ink(MUTED))
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(SELECTED)).text_color(ink(INK)))
         .child(label.into())
 }
 
@@ -137,7 +144,7 @@ const FIELD_HEIGHT: f32 = 34.;
 const FIELD_RADIUS: f32 = 8.;
 
 pub(super) fn primary(id: &'static str, label: &'static str, enabled: bool) -> gpui::Stateful<Div> {
-    control(id, label)
+    control_base(id, label)
         .px_3()
         .bg(if enabled {
             crate::theme::primary()
@@ -321,6 +328,16 @@ pub(super) fn icon_button(
     glyph: &'static str,
     label: &'static str,
 ) -> gpui::Stateful<Div> {
+    icon_button_base(id, glyph, label)
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(SELECTED)).text_color(ink(INK)))
+}
+
+fn icon_button_base(
+    id: &'static str,
+    glyph: &'static str,
+    label: &'static str,
+) -> gpui::Stateful<Div> {
     div()
         .id(id)
         .size(px(23.))
@@ -330,8 +347,6 @@ pub(super) fn icon_button(
         .justify_center()
         .rounded(px(4.))
         .text_color(ink(MUTED))
-        .cursor_pointer()
-        .hover(|style| style.bg(rgb(SELECTED)).text_color(ink(INK)))
         .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
         .child(symbol(glyph, 13.))
 }
@@ -463,24 +478,6 @@ fn gateway_illustration(framing: ObjectFit) -> impl IntoElement {
         ))
     });
     gpui::img(ART.clone()).size_full().object_fit(framing)
-}
-
-fn conversation_backdrop(window: &Window) -> Div {
-    static ART: std::sync::LazyLock<std::sync::Arc<gpui::Image>> = std::sync::LazyLock::new(|| {
-        std::sync::Arc::new(gpui::Image::from_bytes(
-            gpui::ImageFormat::Jpeg,
-            include_bytes!("../assets/filler-bg0.jpg").to_vec(),
-        ))
-    });
-    let viewport = window.viewport_size();
-    let side = (viewport.height * 1.6).max(viewport.width);
-    div().absolute().inset_0().overflow_hidden().child(
-        gpui::img(ART.clone())
-            .size(side)
-            .flex_none()
-            .object_fit(ObjectFit::Cover)
-            .opacity(0.025),
-    )
 }
 
 // Reuse transcript layout and paint during pet-only frames. Desktop changes
@@ -805,12 +802,6 @@ impl Render for Desktop {
                             })
                             .flex()
                             .flex_col()
-                            .children(
-                                (showing_chat
-                                    && self.settings.display.conversation_backdrop
-                                    && !self.has_workspace_background())
-                                .then(|| conversation_backdrop(window)),
-                            )
                             .children(self.banner.as_ref().map(|banner| {
                                 div()
                                     .flex_none()
@@ -1600,7 +1591,7 @@ impl Desktop {
             )
     }
 
-    fn transcript(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn transcript(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let session = self
             .selected
             .as_ref()
@@ -1660,7 +1651,9 @@ impl Desktop {
                     },
                 })
             });
+        let text_cache = TranscriptText::bind(&self.list, self.selected.as_deref().unwrap_or_default(), window, cx);
         let transcript = list(self.list.clone(), move |index, window, app| {
+            let row_text = TranscriptText::row(&text_cache, index);
             let data = {
                 let desktop = entity.read(app);
                 let Some(session) = desktop
@@ -1732,6 +1725,7 @@ impl Desktop {
                 };
                 (
                     index,
+                    session.display_row_id(index, &row),
                     row,
                     tools,
                     desktop.expanded.contains(&index),
@@ -1742,7 +1736,7 @@ impl Desktop {
                     generated,
                 )
             };
-            let (index, row, tools, expanded, highlight, rail_target, session, profile, generated) =
+            let (index, message_id, row, tools, expanded, highlight, rail_target, session, profile, generated) =
                 data;
             let is_activity = matches!(&row, Row::Tool(_) | Row::Background(_));
             let available = transcript_image_width(entity.read(app), window);
@@ -1754,7 +1748,10 @@ impl Desktop {
                 .unwrap_or_default();
             let images = TranscriptImages::new(&session, &profile, &cwd, available);
             let weak = entity.downgrade();
-            let row_id = SharedString::from(format!("msg-{revision}-{index}"));
+            let row_id = SharedString::from(match message_id {
+                Some(id) => format!("msg-stored-{session}-{id}"),
+                None => format!("msg-{revision}-{index}"),
+            });
             div()
                 .id(row_id.clone())
                 .w_full()
@@ -1774,6 +1771,7 @@ impl Desktop {
                         })
                         .child(match row {
                             Row::User(text) => message_body(
+                                &row_text,
                                 row_id,
                                 index,
                                 text,
@@ -1832,6 +1830,7 @@ impl Desktop {
                                     },
                                 );
                                 message_body(
+                                    &row_text,
                                     row_id,
                                     index,
                                     answer.body,
@@ -1908,6 +1907,7 @@ impl Desktop {
                                 .child(text)
                                 .into_any_element(),
                             Row::Background(notice) => background_result_row(
+                                &row_text,
                                 row_id,
                                 index,
                                 notice,
@@ -2162,7 +2162,6 @@ impl Desktop {
                             .border_1()
                             .border_color(rgb(0xdce4ef))
                             .bg(rgba(0xffffffbb))
-                            .hover(|button| button.bg(rgb(0xecf3ff)).border_color(rgb(0xc8daf6)))
                             .cursor_pointer()
                             .when(!self.media.is_open(), |button| {
                                 button.tooltip(crate::i18n::format_text!(
@@ -2978,6 +2977,7 @@ fn reaction_badges(
 }
 
 fn message_body(
+    row_text: &RowText<'_>,
     id: SharedString,
     row_index: usize,
     message: Message,
@@ -3045,18 +3045,36 @@ fn message_body(
         .when(editing, |body| body.pr(px(6.)).py(px(5.)))
         .children(inline_editor)
         .children(writing.then(crate::ambience::writing_line))
+        .id("message-body")
         .when(!editing && !visible.is_empty(), |body| {
-            body.child(if user {
-                markdown(
+            if user {
+                let owner = desktop.downgrade();
+                prompt_preview(
+                    body,
+                    row_text,
                     id.clone(),
-                    visible.to_owned().into(),
-                    true,
+                    visible,
+                    highlight,
                     font_size,
                     window,
+                    cx,
+                    move |cx| {
+                        let _ = owner.update(cx, |this, cx| {
+                            let Some(item) = this.visible_item_for(row_index) else { return };
+                            this.list.remeasure_items(item..item + 1);
+                            if this.list.logical_scroll_top().item_ix >= item {
+                                this.jump_message(row_index);
+                            } else {
+                                this.following = false;
+                            }
+                            this.reading_moved(cx);
+                            cx.notify();
+                        });
+                    },
                 )
             } else {
-                reply_body(id.clone(), visible, font_size, images, desktop, window, cx)
-            })
+                body.child(reply_body(row_text, id.clone(), visible, font_size, images, desktop, window, cx))
+            }
         });
     let media = images.strip(message.images(), user, desktop, cx);
     // Assistant source keeps the media directives and Markdown that the transcript projects away.
@@ -3209,6 +3227,7 @@ fn message_body(
 }
 
 fn background_result_row(
+    row_text: &RowText<'_>,
     id: SharedString,
     index: usize,
     notice: crate::background_notice::BackgroundNotice,
@@ -3278,9 +3297,10 @@ fn background_result_row(
                 .read(app)
                 .clone();
             let output = if notice.report.is_empty() {
-                markdown(id.clone(), notice.raw.clone(), true, size, window)
+                transcript_markdown(row_text, id.clone(), notice.raw.clone(), true, size, window, app)
             } else {
                 reply_body(
+                    row_text,
                     id.clone(),
                     &notice.report,
                     size,
@@ -3539,6 +3559,7 @@ fn attachment_action(
 }
 
 fn reply_body(
+    row_text: &RowText<'_>,
     id: SharedString,
     text: &str,
     font_size: gpui::Pixels,
@@ -3595,7 +3616,7 @@ fn reply_body(
                 let caption = prepared.caption.clone();
                 let links = prepared.links.clone();
                 if !caption.trim().is_empty() {
-                    body = body.child(markdown(prose_id, caption, false, font_size, window));
+                    body = body.child(transcript_markdown(row_text, prose_id, caption, false, font_size, window, app));
                 }
                 for link in links.iter() {
                     body = body.child(reply_file(
@@ -3656,6 +3677,104 @@ pub(in crate::app) fn markdown(
     font_size: gpui::Pixels,
     window: &Window,
 ) -> AnyElement {
+    let source = if user { escape_markdown(&text) } else { text };
+    styled_markdown(TextView::markdown(id, source), user, font_size, window)
+}
+
+pub(super) fn prompt_preview(
+    body: gpui::Stateful<Div>,
+    row: &RowText<'_>,
+    id: SharedString,
+    text: &str,
+    highlight: Option<u32>,
+    font_size: gpui::Pixels,
+    window: &Window,
+    cx: &mut gpui::App,
+    on_resize: impl Fn(&mut gpui::App) + 'static,
+) -> gpui::Stateful<Div> {
+    // Clamp the selectable document after wrapping, so width, zoom and hard
+    // breaks all count. Keep the fade inside that height to avoid a second
+    // layout shift when the text view reports overflow after its first paint.
+    let state = row.state(id.clone(), &escape_markdown(text), cx);
+    let search_target = highlight == Some(0xfff2ce);
+    let expanded = row.expanded(&id, cx);
+    let folded = !expanded && !search_target;
+    let view = TextView::new(&state).when(folded, |view| view.max_lines(5));
+    let body = body.child(styled_markdown(view, true, font_size, window));
+    if search_target || (folded && !state.read(cx).is_clamped()) {
+        return body;
+    }
+
+    let toggle = row.toggle(id);
+    let activate = move |event: &gpui::ClickEvent, _: &mut Window, cx: &mut gpui::App| {
+        if let gpui::ClickEvent::Mouse(click) = event
+            && ((click.down.position - click.up.position).magnitude() > 4.
+                || click.down.click_count > 1
+                || click.down.modifiers.shift)
+        {
+            return;
+        }
+        cx.stop_propagation();
+        toggle(cx);
+        on_resize(cx);
+    };
+    if expanded {
+        return body.child(
+            div().flex().justify_center().pt_1().child(
+                div()
+                    .id("prompt-collapse")
+                    .aria_label(tr("收起"))
+                    .cursor_pointer()
+                    .rounded_full()
+                    .px_3()
+                    .h(px(24.))
+                    .flex()
+                    .items_center()
+                    .hover(|button| button.bg(rgb(SELECTED)))
+                    .child(svg_symbol(icons::ARROW_UP, 15., SECONDARY))
+                    .on_click(activate),
+            ),
+        );
+    }
+    let surface = rgb(highlight.unwrap_or(USER_MESSAGE_BACKGROUND));
+    let corners = if highlight.is_none() && (crate::ambience::enabled() || crate::theme::cloud_post()) {
+        crate::ambience::BUBBLE_CORNERS
+    } else {
+        [4.; 4]
+    };
+    // The message actions live outside this hit area. Leave the selectable
+    // text in front of the bubble's click handler for drag selection.
+    body.aria_label(tr("展开全文"))
+        .cursor_pointer()
+        .on_click(activate)
+        .child(
+            div()
+                .absolute().bottom_0().left_0().right_0()
+                .rounded_bl(px(corners[3] - 1.))
+                .rounded_br(px(corners[2] - 1.))
+                .h((font_size * 2.6).max(px(40.)) + gpui::rems(0.5).to_pixels(window.rem_size()))
+                .bg(gpui::linear_gradient(
+                    180.,
+                    gpui::linear_color_stop(surface.alpha(0.), 0.),
+                    gpui::linear_color_stop(surface, 1.),
+                )),
+        )
+}
+
+pub(super) fn transcript_markdown(
+    row: &RowText<'_>,
+    id: SharedString,
+    text: SharedString,
+    user: bool,
+    font_size: gpui::Pixels,
+    window: &Window,
+    cx: &mut gpui::App,
+) -> AnyElement {
+    let source = if user { escape_markdown(&text) } else { text };
+    styled_markdown(row.view(id, source, cx), user, font_size, window)
+}
+
+fn styled_markdown(view: TextView, user: bool, font_size: gpui::Pixels, window: &Window) -> AnyElement {
     let style = TextViewStyle {
         heading_base_font_size: font_size,
         paragraph_gap: gpui::rems(PARAGRAPH_GAP / f32::from(window.rem_size())),
@@ -3663,13 +3782,13 @@ pub(in crate::app) fn markdown(
     };
     if user {
         // Keep the original prompt as literal selectable text.
-        return TextView::markdown(id, escape_markdown(&text))
+        return view
             .style(style)
             .selectable(true)
             .into_any_element();
     }
     let table = crate::theme::table();
-    TextView::markdown(id, text)
+    view
         .when(crate::ambience::effect() == Some(crate::theme::Effect::CloudPost), |text| text.stream_fade(true))
         .style(
             style

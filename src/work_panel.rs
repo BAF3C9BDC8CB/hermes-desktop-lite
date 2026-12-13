@@ -2,7 +2,10 @@
 use super::*;
 use crate::{
     app::settings_view::{segments, setting_row},
-    device_workspace::{Event, Route},
+    device_workspace::{
+        Event, Route,
+        dotnet::{self, Setup},
+    },
     settings::{ScreenMode, WorkPreferences},
 };
 use crate::{
@@ -104,15 +107,28 @@ impl Drop for Workspace {
 }
 
 impl Desktop {
-    pub(super) fn work_route(&self, session: &str, host: &Host) -> Option<Route> {
+    pub(super) fn work_route(
+        &self,
+        session: &str,
+        host: &Host,
+    ) -> Result<Option<Route>, &'static str> {
         if let Some(w) = self.device.work.as_ref().filter(|w| w.owner == session) {
-            return Some(w.route.clone());
+            return Ok(Some(w.route.clone()));
         }
         let mode = self.work_prefs().mode;
-        if mode == ScreenMode::Smart && !host.has_work_runtime {
-            return None;
+        if mode == ScreenMode::Main {
+            return Ok(None);
         }
-        (mode != ScreenMode::Main).then(|| Route::new(host, Uuid::new_v4(), session, mode))
+        if !dotnet::installed() {
+            return if mode == ScreenMode::Smart {
+                Ok(None)
+            } else {
+                Err(
+                    "Work screen requires .NET Desktop Runtime. Use Install runtime in Settings > Gateway connection > Computer use.",
+                )
+            };
+        }
+        Ok(Some(Route::new(host, Uuid::new_v4(), session, mode)))
     }
     pub(super) fn bind_work_screen(
         &mut self,
@@ -577,9 +593,91 @@ impl Desktop {
         }
         cx.notify();
     }
+    fn install_runtime(&mut self, cx: &mut Context<Self>) {
+        if self.settings_view.work_setup.busy() {
+            return;
+        }
+        if dotnet::installed() {
+            self.settings_view.work_setup = Setup::Ready;
+            cx.notify();
+            return;
+        }
+        self.settings_view.work_setup = Setup::Downloading;
+        cx.notify();
+        let download = self.runtime.spawn(dotnet::download());
+        cx.spawn(async move |view, cx| {
+            let result = match download.await {
+                Ok(Ok(package)) => {
+                    let Ok(install) = view.update(cx, |this, cx| {
+                        this.settings_view.work_setup = Setup::Installing;
+                        cx.notify();
+                        this.runtime.spawn(package.install())
+                    }) else {
+                        return;
+                    };
+                    install.await.unwrap_or(Setup::InstallFailed)
+                }
+                _ => Setup::DownloadFailed,
+            };
+            let _ = view.update(cx, |this, cx| {
+                this.settings_view.work_setup = result;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn runtime_preferences(&self, state: Setup, cx: &mut Context<Self>) -> Div {
+        use crate::app::settings_view::panel_progress;
+        let title = tr("工作屏驱动");
+        let description = match state {
+            Setup::Downloading => tr("正在从微软下载 .NET 10 桌面运行时（x64）"),
+            Setup::Installing => tr("正在验证并安装 .NET，请留意 Windows 管理员提示。"),
+            Setup::DownloadFailed => tr("下载失败，请检查网络和磁盘空间，或从微软官网下载。"),
+            Setup::Unverified => tr("安装包校验未通过，已取消安装。"),
+            Setup::Cancelled => tr("已取消安装 .NET 桌面运行时。"),
+            Setup::InstallFailed => tr("未能完成安装，请重试或从微软官网下载 x64 桌面运行时。"),
+            Setup::Restart => tr("请重启 Windows 以完成 .NET 安装。"),
+            _ => tr("需要 .NET 桌面运行时。将从微软下载并安装 .NET 10（x64）。"),
+        };
+        if state.busy() || state == Setup::Restart {
+            let status = match state {
+                Setup::Downloading => tr("下载中"),
+                Setup::Installing => tr("安装中"),
+                _ => tr("等待重启"),
+            };
+            return setting_row(title, Some(description), panel_progress(status));
+        }
+        let actions = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .when(
+                matches!(
+                    state,
+                    Setup::DownloadFailed | Setup::Unverified | Setup::InstallFailed
+                ),
+                |row| {
+                    row.child(
+                        control("runtime-manual", tr("微软官网"))
+                            .on_click(|_, _, cx| cx.open_url(dotnet::DOWNLOAD_PAGE)),
+                    )
+                },
+            )
+            .child(
+                control("runtime-install", tr("安装运行环境"))
+                    .on_click(cx.listener(|this, _, _, cx| this.install_runtime(cx))),
+            );
+        setting_row(title, Some(description), actions)
+    }
+
     pub(in crate::app) fn driver_preferences(&self, cx: &mut Context<Self>) -> Div {
+        let setup = self.settings_view.work_setup;
+        if !setup.ready() {
+            return self.runtime_preferences(setup, cx);
+        }
         let installed = crate::device_workspace::driver_installed();
-        let busy = self.settings_view.driver_busy;
+        let busy = setup.busy();
         let btn = control(
             "work-driver",
             if busy {
@@ -591,7 +689,12 @@ impl Desktop {
             },
         )
         .on_click(cx.listener(move |this, _, _, cx| {
-            if this.settings_view.driver_busy {
+            if this.settings_view.work_setup.busy() {
+                return;
+            }
+            if !dotnet::installed() {
+                this.settings_view.work_setup = Setup::Missing;
+                cx.notify();
                 return;
             }
             if this.device.work.is_some() {
@@ -599,7 +702,7 @@ impl Desktop {
                 cx.notify();
                 return;
             }
-            this.settings_view.driver_busy = true;
+            this.settings_view.work_setup = Setup::Driver;
             cx.notify();
             let job = this
                 .runtime
@@ -607,7 +710,7 @@ impl Desktop {
             cx.spawn(async move |view, cx| {
                 let ok = matches!(job.await, Ok(Ok(())));
                 let _ = view.update(cx, |this, cx| {
-                    this.settings_view.driver_busy = false;
+                    this.settings_view.work_setup = Setup::detect();
                     if !ok {
                         this.banner = Some(
                             tr("驱动操作未完成，请检查管理员授权、已有显示驱动和 .NET 桌面运行时")
@@ -624,7 +727,7 @@ impl Desktop {
             Some(if installed {
                 tr("已安装。日常开关副屏无需管理员权限。")
             } else {
-                tr("首次安装需要管理员权限和 .NET 8 或更高版本的桌面运行时。")
+                tr("运行环境已就绪。首次安装驱动需要管理员权限。")
             }),
             btn,
         )

@@ -62,27 +62,7 @@ impl PreviewStyle {
     }
 }
 
-pub(crate) fn desktop_runtime() -> bool {
-    let Some(base) = std::env::var_os("ProgramW6432").or_else(|| std::env::var_os("ProgramFiles"))
-    else {
-        return false;
-    };
-    PathBuf::from(base)
-        .join("dotnet/shared/Microsoft.WindowsDesktop.App")
-        .read_dir()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .any(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .split('.')
-                .next()
-                .and_then(|s| s.parse::<u32>().ok())
-                .is_some_and(|major| major >= 8)
-        })
-}
+pub(crate) mod dotnet;
 
 pub(crate) fn driver_installed() -> bool {
     use winreg::{RegKey, enums::HKEY_LOCAL_MACHINE};

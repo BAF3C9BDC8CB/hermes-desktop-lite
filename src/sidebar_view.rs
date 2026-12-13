@@ -261,7 +261,6 @@ impl Desktop {
             .px_2()
             .h(px(30.))
             .rounded(px(5.))
-            .hover(|style| style.bg(rgb(SELECTED)))
             .tooltip(crate::i18n::format_text!(
                 "切换配置档案 · {label}",
                 "Switch profile · {label}"

@@ -506,17 +506,14 @@ impl Desktop {
             .memory_text
             .as_ref()
             .and_then(|result| result.as_ref().ok());
-        let copy = icon_button("memory-copy", icons::COPY, tr("复制原文")).size(px(28.));
         let copy = if let Some(text) = content {
             let text = text.clone();
-            copy.on_click(move |_, _, cx| {
+            icon_button("memory-copy", icons::COPY, tr("复制原文")).on_click(move |_, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))
             })
         } else {
-            copy.opacity(0.45)
-                .cursor_default()
-                .hover(|button| button.bg(gpui::transparent_black()))
-        };
+            super::icon_button_base("memory-copy", icons::COPY, tr("复制原文")).opacity(0.45)
+        }.size(px(28.));
         div()
             .flex_1()
             .min_w(px(210.))
@@ -743,18 +740,15 @@ impl Desktop {
         } else {
             tr("档案名称")
         };
-        let submit = primary(
-            "submit-profile-action",
-            if form.busy {
-                tr("正在处理…")
-            } else {
-                submit
-            },
-            can_submit,
-        )
-        .when(form.action == Delete && can_submit, |button| {
-            button.bg(rgb(DANGER)).hover(|s| s.bg(rgb(DANGER)))
-        })
+        let label = if form.busy { tr("正在处理…") } else { submit };
+        let submit = if form.action == Delete && can_submit {
+            super::control_base("submit-profile-action", label)
+                .px_3()
+                .bg(rgb(DANGER))
+                .text_color(ink(super::SURFACE))
+        } else {
+            primary("submit-profile-action", label, can_submit)
+        }
         .on_click(cx.listener(move |this, _, window, cx| {
             if can_submit {
                 this.submit_profile_action(window, cx);

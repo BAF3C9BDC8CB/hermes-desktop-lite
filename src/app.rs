@@ -93,6 +93,8 @@ mod palette;
 use palette::Palette;
 #[path = "timeline.rs"]
 mod timeline;
+#[path = "transcript_text.rs"]
+mod transcript_text;
 use timeline::{TimelineItem, TurnMarker};
 #[path = "turn_rail.rs"]
 mod turn_rail;

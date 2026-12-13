@@ -167,8 +167,7 @@ pub(super) struct PetStage {
     pub pops: usize,
     /// Walking on the desktop is stepped from the pet window's frame
     /// callbacks (vsync) instead of the coarser timer.
-    pub frame_pump: bool,
-    pub pump_beat: Option<Instant>,
+    pump_beat: Option<Instant>,
     pump_gen: u64,
 }
 
@@ -185,6 +184,31 @@ impl Render for PanePet {
 }
 
 impl PetStage {
+    // Both the timer and the overlay callback advance the same motion model.
+    // Only the transition into motion needs to register a new callback chain.
+    fn sync_pump(&mut self, moving: bool, now: Instant) -> Option<u64> {
+        if !moving {
+            self.pump_beat = None;
+            return None;
+        }
+        if self.pump_beat.replace(now).is_some() {
+            return None;
+        }
+        self.pump_gen += 1;
+        Some(self.pump_gen)
+    }
+
+    fn pumping(&self, generation: u64) -> bool {
+        self.pump_gen == generation && self.pump_beat.is_some()
+    }
+
+    pub(super) fn pump_alive(&mut self, now: Instant) -> bool {
+        if self.pump_beat.is_some_and(|beat| now.duration_since(beat) >= Duration::from_millis(150)) {
+            self.pump_beat = None;
+        }
+        self.pump_beat.is_some()
+    }
+
     pub fn drag_active(&self) -> bool {
         self.drag.is_some()
     }
@@ -797,6 +821,7 @@ impl Desktop {
     }
 
     pub(super) fn pet_close_overlay(&mut self, cx: &mut Context<Self>) {
+        self.pet.view.pump_beat = None;
         self.pet_close_companions(cx);
         self.pet_world_reset();
         if let Some(quick) = &self.pet.view.quick
@@ -2952,17 +2977,12 @@ impl Desktop {
     /// frame callbacks (display refresh) rather than the timer: GPUI only
     /// wakes timers on ~31 ms boundaries, which made the stride uneven.
     pub(super) fn pet_sync_frame_pump(&mut self, walking: bool, cx: &mut Context<Self>) {
-        if !walking || self.pet.view.frame_pump || !self.pet_overlay_active() {
-            return;
-        }
+        let moving = walking && self.pet_overlay_active();
+        let Some(generation) = self.pet.view.sync_pump(moving, Instant::now()) else { return };
         let Some(overlay) = &self.pet.view.overlay else { return };
         let handle = overlay.handle;
         let main = self.window_handle;
         let desktop = cx.entity().downgrade();
-        self.pet.view.frame_pump = true;
-        self.pet.view.pump_beat = Some(Instant::now());
-        self.pet.view.pump_gen += 1;
-        let generation = self.pet.view.pump_gen;
         // Registering needs the overlay window, which is free once this
         // update returns.
         App::defer(cx, move |cx| {
@@ -2970,7 +2990,11 @@ impl Desktop {
                 .update(cx, |_, window, _| pet_pump(main, desktop.clone(), generation, window))
                 .is_ok();
             if !started {
-                let _ = desktop.update(cx, |this, _| this.pet.view.frame_pump = false);
+                let _ = desktop.update(cx, |this, _| {
+                    if this.pet.view.pumping(generation) {
+                        this.pet.view.pump_beat = None;
+                    }
+                });
             }
         });
     }
@@ -2982,17 +3006,14 @@ fn pet_pump(main: gpui::AnyWindowHandle, desktop: WeakEntity<Desktop>, generatio
             .update(cx, |_, window, cx| {
                 desktop.update(cx, |this, cx| {
                     // A pump that stalled and was replaced quietly stops.
-                    if this.pet.view.pump_gen != generation {
+                    if !this.pet.view.pumping(generation) {
                         return false;
                     }
-                    this.pet.view.pump_beat = Some(Instant::now());
                     let (_, changed) = this.pet_tick(window, cx);
                     if changed {
                         this.pet_repaint(cx);
                     }
-                    let walking = this.pet.view.roam.target.is_some() && this.pet_overlay_active();
-                    this.pet.view.frame_pump = walking;
-                    walking
+                    this.pet.view.pumping(generation)
                 })
             })
             .ok()
@@ -3002,6 +3023,40 @@ fn pet_pump(main: gpui::AnyWindowHandle, desktop: WeakEntity<Desktop>, generatio
             pet_pump(main, desktop, generation, overlay);
         }
     });
+}
+
+#[cfg(test)]
+mod frame_pump_tests {
+    use super::{Duration, Instant, PetStage};
+
+    #[test]
+    fn desktop_motion_continues_without_a_pane_roam_target_until_rest() {
+        let mut stage = PetStage::default();
+        let now = Instant::now();
+        let generation = stage.sync_pump(true, now).unwrap();
+        for tick in 1..=30 {
+            let at = now + Duration::from_millis(16 * tick);
+            assert!(stage.sync_pump(true, at).is_none());
+            assert!(stage.pumping(generation));
+            assert!(stage.pump_alive(at));
+        }
+        let rest = now + Duration::from_millis(500);
+        assert!(stage.sync_pump(false, rest).is_none());
+        assert!(!stage.pumping(generation));
+        assert!(!stage.pump_alive(rest));
+    }
+
+    #[test]
+    fn timer_recovers_stalled_motion_and_rejects_the_old_callback() {
+        let mut stage = PetStage::default();
+        let now = Instant::now();
+        let old = stage.sync_pump(true, now).unwrap();
+        let wake = now + Duration::from_secs(1);
+        assert!(!stage.pump_alive(wake));
+        let current = stage.sync_pump(true, wake).unwrap();
+        assert!(!stage.pumping(old));
+        assert!(stage.pumping(current));
+    }
 }
 
 /// Files just dropped on the pet: what should it do with them?

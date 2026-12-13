@@ -1162,14 +1162,9 @@ impl Desktop {
                 cx.background_executor().timer(delay).await;
                 let Ok(next) = handle.update(cx, |_, window, cx| {
                     view.update(cx, |this, cx| {
-                        if this.pet.view.frame_pump {
-                            // The pet window steps her while she walks. If its frames
-                            // stopped (screen locked, display asleep), take over again
-                            // instead of waiting on a pump that will never beat.
-                            if this.pet.view.pump_beat.is_some_and(|beat| beat.elapsed() < Duration::from_millis(150)) {
-                                return Duration::from_millis(100);
-                            }
-                            this.pet.view.frame_pump = false;
+                        // Resume timer ticks if the overlay stopped receiving frames.
+                        if this.pet.view.pump_alive(Instant::now()) {
+                            return Duration::from_millis(100);
                         }
                         let (next, mut changed) = this.pet_tick(window, cx);
                         // A slow safety redraw: surfaces dropped by a lock screen or a

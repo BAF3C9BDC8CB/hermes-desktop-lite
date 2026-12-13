@@ -4,7 +4,7 @@ Hermes can use apps you already have open on a virtual display. Keep working on 
 
 ## Setup
 
-1. On Windows x64, make sure the [.NET Desktop Runtime 8 or later](https://dotnet.microsoft.com/download/dotnet/8.0/runtime) is installed.
+1. On Windows x64, open **Settings → Gateway connection → Computer use**. If **Install runtime** appears next to **Work display driver**, select it to download and install the .NET 10 Desktop Runtime from Microsoft. Skip this step if the .NET Desktop Runtime 8 or later is already installed.
 2. Connect to a remote gateway with device support. In **Settings → Gateway connection → Computer use**, choose a device access level. Access includes terminal and file tools, so only allow permanent access for gateways you trust.
 3. Under **Work display driver**, select **Install driver** and confirm the Windows administrator prompt. The screen may flicker while the layout changes. The driver stays installed between tasks.
 4. Choose **Automatic** to prefer the work screen and allow fallback to the main screen. Choose **Work screen only** to block main-screen captures and foreground input.

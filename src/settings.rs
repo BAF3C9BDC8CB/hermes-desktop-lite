@@ -192,7 +192,6 @@ pub struct DisplayPreferences {
     pub terminal_background: Option<BackgroundPreferences>,
     pub wallpaper_history: Vec<PathBuf>,
     pub message_size: u8,
-    pub conversation_backdrop: bool,
     /// Animated theme effects (the winter theme's snow and frost).
     pub motion_effects: bool,
     /// How often the animated theme repaints while the window is active.
@@ -320,7 +319,6 @@ impl Default for DisplayPreferences {
             terminal_background: None,
             wallpaper_history: Vec::new(),
             message_size: 13,
-            conversation_backdrop: true,
             motion_effects: true,
             motion_frame_rate: MotionFrameRate::default(),
             turn_rail: true,

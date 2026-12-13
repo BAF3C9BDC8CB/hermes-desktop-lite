@@ -246,7 +246,7 @@ impl Desktop {
         }
         let host = self.device.host.as_ref()?;
         #[cfg(windows)]
-        if self.work_prefs().mode != crate::settings::ScreenMode::Main && !host.has_work_runtime {
+        if self.work_prefs().mode != crate::settings::ScreenMode::Main && !self.settings_view.work_setup.ready() {
             return Some(tr("工作屏需要 .NET 8 或更高版本的桌面运行时"));
         }
         if host.shell.is_none() {
@@ -555,7 +555,17 @@ impl Desktop {
         let screen = (script.command.contains("cua-driver") && script.command.contains("--socket"))
             || script.command.contains("lite-control");
         #[cfg(windows)]
-        let route = screen.then(||self.work_route(session, &host)).flatten();
+        let route = if screen {
+            match self.work_route(session, &host) {
+                Ok(route) => route,
+                Err(reason) => {
+                    refuse(&out, id, 4403, reason);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         #[cfg(windows)]
         if screen && self.device.stopped.contains(session) {
             refuse(&out, id, 4403, "Computer use was stopped by the user.");

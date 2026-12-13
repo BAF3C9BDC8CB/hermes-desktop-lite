@@ -9,4 +9,6 @@ build-ui-windows = [
     "--config", "profile.dev.package.hermes-desktop-lite.debug=false",
     "--", "-C", "linker=rust-lld", "-C", "linker-flavor=lld-link",
     "-C", "link-arg=/DEBUG:NONE",
+    # Unoptimized UI startup exceeds the default Windows main-thread stack.
+    "-C", "link-arg=/STACK:33554432",
 ]

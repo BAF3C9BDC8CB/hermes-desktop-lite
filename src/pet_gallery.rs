@@ -73,6 +73,7 @@ pub(super) struct Gallery {
     confirm_remove: Option<String>,
     scale: Option<(Entity<SliderState>, Subscription)>,
     save_job: Option<Task<()>>,
+    pub collection_page: usize,
     pub tab: super::pet_settings::PetTab,
     pub brain_models: super::pet_settings::BrainModels,
 }
