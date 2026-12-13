@@ -24,6 +24,14 @@ extension _ChatChrome on _ChatPageState {
   }) {
     compactChrome = compact;
     final empty = widget.id == null && runtime == null && rows.isEmpty && !busy;
+    final bot = widget.botChat ? widget.agents?.agent(widget.profile) : null;
+    final botEmpty =
+        bot != null &&
+        rows.isEmpty &&
+        !busy &&
+        !running &&
+        !opening &&
+        gatewayReady;
     return ConversationCanvas(
       child: LayoutBuilder(
         builder: (context, bounds) => Stack(
@@ -32,7 +40,7 @@ extension _ChatChrome on _ChatPageState {
               child: Center(
                 child: ConstrainedBox(
                   constraints: const BoxConstraints(maxWidth: 720),
-                  child: empty
+                  child: empty || botEmpty
                       ? ValueListenableBuilder<double>(
                           valueListenable: dockHeight,
                           builder: (context, dock, child) => Padding(
@@ -42,10 +50,15 @@ extension _ChatChrome on _ChatPageState {
                             ),
                             child: child,
                           ),
-                          child: _NewChatStart(
-                            recent: widget.recent,
-                            onOpen: widget.onOpen,
-                          ),
+                          child: bot != null
+                              ? _BotChatStart(
+                                  agent: bot,
+                                  roster: widget.agents!,
+                                )
+                              : _NewChatStart(
+                                  recent: widget.recent,
+                                  onOpen: widget.onOpen,
+                                ),
                         )
                       : TranscriptTextSize(
                           size: appearance.messageSize,

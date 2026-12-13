@@ -3051,7 +3051,15 @@ class _SessionsPageState extends State<SessionsPage> {
                           onOpenAgent: openAgent,
                           onOpenRoom: openRoom,
                           onNewAgent: editAgent,
+                          onNewRoom: newRoom,
                           onEditAgent: editAgent,
+                          selected: switch (tabs.active) {
+                            final tab? =>
+                              agentRoster
+                                  .chatOwner(tab.profile, tab.session)
+                                  ?.name,
+                            null => null,
+                          },
                         ),
                       ),
                     if (!agentsOnly && !short && !showSearch && !archived)

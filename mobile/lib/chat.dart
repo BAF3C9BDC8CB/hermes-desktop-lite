@@ -39,6 +39,7 @@ import 'composer_file_drop.dart';
 import 'composer_references.dart';
 import 'agent_roster.dart';
 import 'agents.dart';
+import 'agents_view.dart' show AgentAvatar;
 import 'file_transfer_dialog.dart' show formatTransferSize;
 import 'image_format.dart';
 import 'mobile_clipboard.dart';
@@ -285,7 +286,9 @@ class _ChatPageState extends State<ChatPage> {
       profileReasoning.presentation;
   List<CommandReceipt> commandReceipts = [];
   int commandReceiptRead = 0;
-  String get displayTitle => renamedTitle ?? widget.title;
+  // A Bot Chat keeps the agent's name; its session title is always "Bot Chat".
+  String get displayTitle =>
+      widget.botChat ? widget.title : renamedTitle ?? widget.title;
   void updateSlash(VoidCallback change) => setState(change);
   final rows = <ChatRow>[];
   final historyRows = <Json>[];

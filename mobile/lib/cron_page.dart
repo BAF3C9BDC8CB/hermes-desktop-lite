@@ -50,6 +50,10 @@ String _scheduleText(Json job) {
       .toString();
 }
 
+/// Title and schedule as the routines list shows them, for other pages.
+String cronJobTitle(Json job, String fallback) => _jobTitle(job, fallback);
+String cronScheduleText(Json job) => _scheduleText(job);
+
 String _editableSchedule(Json? job) {
   if (job == null) return '';
   final schedule = job['schedule'];

@@ -7,8 +7,11 @@ import 'package:material_ui/material_ui.dart';
 
 import 'agent_roster.dart';
 import 'agents.dart';
+import 'appearance.dart' show sessionGroup;
 import 'gateway.dart';
+import 'library_shortcuts.dart';
 import 'mobile_locale.dart';
+import 'mobile_themes.dart' show CustomThemeTokens, ThemeColor;
 import 'ui_kit.dart';
 
 /// An agent's picture, else its initial on its colour.
@@ -159,14 +162,20 @@ class AgentsSection extends StatefulWidget {
     required this.onOpenAgent,
     required this.onOpenRoom,
     required this.onNewAgent,
+    required this.onNewRoom,
     required this.onEditAgent,
+    this.selected,
   });
 
   final AgentRoster roster;
   final void Function(Agent agent) onOpenAgent;
   final void Function(Room room) onOpenRoom;
   final VoidCallback onNewAgent;
+  final VoidCallback onNewRoom;
   final void Function(Agent agent) onEditAgent;
+
+  /// The agent whose Bot Chat is the open tab, drawn selected.
+  final String? selected;
 
   @override
   State<AgentsSection> createState() => _AgentsSectionState();
@@ -196,100 +205,176 @@ class _AgentsSectionState extends State<AgentsSection> {
     super.dispose();
   }
 
-  Widget heading(String label, {Widget? trailing}) => Padding(
-    padding: const EdgeInsetsDirectional.fromSTEB(22, 18, 10, 6),
-    child: Row(
-      children: [
-        Expanded(
-          child: Semantics(
-            header: true,
-            child: Text(
-              context.tr(label),
-              style: Theme.of(context).textTheme.titleSmall
-                  ?.copyWith(fontWeight: FontWeight.w700),
-            ),
+  /// Same strong heading as the sessions tab's 置顶, with a quiet count.
+  Widget heading(String label, int count, {Widget? trailing}) {
+    final theme = Theme.of(context);
+    final title = Padding(
+      padding: const EdgeInsetsDirectional.fromSTEB(12, 16, 10, 6),
+      child: Semantics(
+        header: true,
+        child: Text.rich(
+          TextSpan(
+            children: [
+              TextSpan(text: context.tr(label)),
+              if (count > 0)
+                TextSpan(
+                  text: '  $count',
+                  style: TextStyle(
+                    fontWeight: FontWeight.w500,
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
+            ],
+          ),
+          style: theme.textTheme.titleSmall?.copyWith(
+            fontWeight: FontWeight.w700,
           ),
         ),
-        ?trailing,
+      ),
+    );
+    if (trailing == null) return title;
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.end,
+      children: [
+        Expanded(child: title),
+        Padding(
+          padding: const EdgeInsetsDirectional.only(end: 2, bottom: 1),
+          child: trailing,
+        ),
       ],
-    ),
-  );
+    );
+  }
+
+  /// Short time like the conversation list: a clock time today, else a
+  /// month and day.
+  String stamp(double seconds) {
+    if (seconds <= 0) return '';
+    final time = DateTime.fromMillisecondsSinceEpoch((seconds * 1000).round());
+    final local = MaterialLocalizations.of(context);
+    return sessionGroup(time, now: DateTime.now()).label == '今天'
+        ? local.formatTimeOfDay(
+            TimeOfDay.fromDateTime(time),
+            alwaysUse24HourFormat: MediaQuery.alwaysUse24HourFormatOf(context),
+          )
+        : local.formatShortMonthDay(time);
+  }
 
   Widget row({
     required Widget leading,
     required String title,
     String? subtitle,
+    String time = '',
     AgentActivity? activity,
     bool selected = false,
     required VoidCallback onTap,
-    VoidCallback? onMore,
+    VoidCallback? onLongPress,
     bool muted = false,
   }) {
     final c = Theme.of(context).colorScheme;
-    final radius = BorderRadius.circular(12);
-    return Material(
-      color: Colors.transparent,
-      borderRadius: radius,
-      child: InkWell(
+    final radius = BorderRadius.circular(14);
+    final background = selected
+        ? CustomThemeTokens.read(context, ThemeColor.selection) ??
+              c.secondaryContainer
+        : Colors.transparent;
+    final strong = selected || activity == AgentActivity.unread;
+    return Semantics(
+      container: true,
+      selected: selected,
+      child: Material(
+        color: background,
         borderRadius: radius,
-        onTap: onTap,
-        onLongPress: onMore,
-        child: Padding(
-          padding: const EdgeInsetsDirectional.fromSTEB(10, 7, 4, 7),
-          child: Row(
-            children: [
-              Opacity(opacity: muted ? .55 : 1, child: leading),
-              const SizedBox(width: 11),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 15,
-                        fontWeight: activity == AgentActivity.unread
-                            ? FontWeight.w700
-                            : FontWeight.w500,
-                        color: muted ? c.onSurfaceVariant : c.onSurface,
-                        height: 1.3,
-                      ),
-                    ),
-                    if (subtitle != null && subtitle.isNotEmpty)
-                      Text(
-                        subtitle,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          color: c.onSurfaceVariant,
-                          height: 1.3,
+        child: InkWell(
+          borderRadius: radius,
+          onTap: onTap,
+          onLongPress: onLongPress,
+          onSecondaryTap: onLongPress,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 60),
+            child: Padding(
+              padding: const EdgeInsetsDirectional.fromSTEB(10, 8, 12, 8),
+              child: Row(
+                children: [
+                  Opacity(opacity: muted ? .5 : 1, child: leading),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 15,
+                                  fontWeight: strong
+                                      ? FontWeight.w700
+                                      : FontWeight.w500,
+                                  color: muted
+                                      ? c.onSurfaceVariant
+                                      : selected
+                                      ? c.onSecondaryContainer
+                                      : c.onSurface,
+                                  height: 1.3,
+                                ),
+                              ),
+                            ),
+                            if (time.isNotEmpty)
+                              Padding(
+                                padding: const EdgeInsetsDirectional.only(
+                                  start: 10,
+                                ),
+                                child: Text(
+                                  time,
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: c.onSurfaceVariant,
+                                  ),
+                                ),
+                              ),
+                          ],
                         ),
-                      ),
-                  ],
-                ),
-              ),
-              if (activity != null)
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 8),
-                  child: ActivityDot(activity: activity),
-                ),
-              if (onMore != null)
-                IconButton(
-                  tooltip: context.tr('更多'),
-                  onPressed: onMore,
-                  icon: Icon(
-                    Icons.more_horiz_rounded,
-                    size: 20,
-                    color: c.onSurfaceVariant,
+                        if (subtitle != null && subtitle.isNotEmpty)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 3),
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    subtitle,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 12.5,
+                                      color: c.onSurfaceVariant,
+                                      height: 1.3,
+                                    ),
+                                  ),
+                                ),
+                                if (activity != null)
+                                  Padding(
+                                    padding: const EdgeInsetsDirectional.only(
+                                      start: 10,
+                                    ),
+                                    child: ActivityDot(activity: activity),
+                                  ),
+                              ],
+                            ),
+                          )
+                        else if (activity != null)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 4),
+                            child: ActivityDot(activity: activity),
+                          ),
+                      ],
+                    ),
                   ),
-                )
-              else
-                const SizedBox(width: 8),
-            ],
+                ],
+              ),
+            ),
           ),
         ),
       ),
@@ -299,23 +384,120 @@ class _AgentsSectionState extends State<AgentsSection> {
   Widget agentRow(Agent agent) {
     final roster = widget.roster;
     final opening = roster.opening.contains(agent.name);
+    final preview = agent.preview.trim().split('\n').first;
+    void details() => showAgentDetails(
+      context,
+      roster: roster,
+      agent: agent,
+      onOpen: widget.onOpenAgent,
+      onEdit: widget.onEditAgent,
+    );
     return row(
-      leading: AgentAvatar(agent: agent, roster: roster, size: 34),
+      leading: AgentAvatar(agent: agent, roster: roster, size: 40),
       title: agent.title,
       subtitle: opening
           ? context.tr('正在打开…')
-          : agent.preview.trim().isNotEmpty
-          ? agent.preview.trim().split('\n').first
-          : agent.description,
+          : preview.isNotEmpty
+          ? preview
+          : agent.description.isNotEmpty
+          ? agent.description
+          : '@${agentHandle(agent.name, roster.taken)}',
+      time: stamp(agent.lastActive),
       activity: roster.agentActivity(agent),
+      selected: widget.selected == agent.name,
       muted: agent.hidden,
       onTap: () => widget.onOpenAgent(agent),
-      onMore: () => showAgentDetails(
-        context,
-        roster: roster,
-        agent: agent,
-        onOpen: widget.onOpenAgent,
-        onEdit: widget.onEditAgent,
+      onLongPress: details,
+    );
+  }
+
+  Widget roomRow(Room room) {
+    final roster = widget.roster;
+    final names = room.members
+        .map((m) => roster.agent(m.profile)?.title ?? m.label)
+        .join('、');
+    return row(
+      leading: RoomAvatar(room: room, roster: roster, size: 40),
+      title: room.name.isEmpty ? context.tr('群聊') : room.name,
+      subtitle: context.strings.format('{count} 人 · {names}', {
+        'count': room.members.length,
+        'names': names,
+      }),
+      time: stamp(room.updatedAt),
+      activity: roster.roomActivity(room),
+      onTap: () => widget.onOpenRoom(room),
+    );
+  }
+
+  /// A soft card in place of an empty list, with the one thing to do.
+  Widget emptyCard({
+    required IconData icon,
+    required String title,
+    required String detail,
+    required String action,
+    required VoidCallback onTap,
+  }) {
+    final c = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(6, 2, 6, 4),
+      child: Material(
+        color: glassGroupColor(context),
+        borderRadius: BorderRadius.circular(18),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(14, 14, 10, 14),
+            child: Row(
+              children: [
+                Container(
+                  width: 40,
+                  height: 40,
+                  decoration: BoxDecoration(
+                    color: c.primary.withValues(alpha: .1),
+                    shape: BoxShape.circle,
+                  ),
+                  child: Icon(icon, size: 21, color: c.primary),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        context.tr(title),
+                        style: TextStyle(
+                          fontSize: 14.5,
+                          fontWeight: FontWeight.w600,
+                          color: c.onSurface,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        context.tr(detail),
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          color: c.onSurfaceVariant,
+                          height: 1.3,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  context.tr(action),
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w600,
+                    color: c.primary,
+                  ),
+                ),
+                Icon(Icons.chevron_right_rounded, size: 18, color: c.primary),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -328,29 +510,55 @@ class _AgentsSectionState extends State<AgentsSection> {
       final c = Theme.of(context).colorScheme;
       final visible = roster.visible;
       final hidden = roster.hiddenAgents;
+      final groups = roster.groupsCapable == true;
+      final shortcuts = Padding(
+        padding: const EdgeInsets.fromLTRB(6, 6, 6, 2),
+        child: LibraryShortcuts(
+          items: [
+            LibraryShortcut(
+              icon: Icons.person_add_alt_rounded,
+              label: context.tr('新建智能体'),
+              onTap: roster.loaded ? widget.onNewAgent : null,
+            ),
+            LibraryShortcut(
+              icon: Icons.group_add_outlined,
+              label: context.tr('新建群聊'),
+              onTap: roster.loaded && groups ? widget.onNewRoom : null,
+            ),
+          ],
+        ),
+      );
       if (!roster.loaded) {
         return Padding(
-          padding: const EdgeInsets.all(32),
-          child: Center(
-            child: roster.error != null
-                ? Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        roster.error!,
-                        textAlign: TextAlign.center,
-                        style: TextStyle(color: c.onSurfaceVariant),
-                      ),
-                      TextButton(
-                        onPressed: roster.refresh,
-                        child: Text(context.tr('重试')),
-                      ),
-                    ],
-                  )
-                : const SizedBox.square(
-                    dimension: 22,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  ),
+          padding: const EdgeInsets.symmetric(horizontal: 10),
+          child: Column(
+            children: [
+              shortcuts,
+              Padding(
+                padding: const EdgeInsets.all(32),
+                child: Center(
+                  child: roster.error != null
+                      ? Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              roster.error!,
+                              textAlign: TextAlign.center,
+                              style: TextStyle(color: c.onSurfaceVariant),
+                            ),
+                            TextButton(
+                              onPressed: roster.refresh,
+                              child: Text(context.tr('重试')),
+                            ),
+                          ],
+                        )
+                      : const SizedBox.square(
+                          dimension: 22,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
+                ),
+              ),
+            ],
           ),
         );
       }
@@ -359,61 +567,63 @@ class _AgentsSectionState extends State<AgentsSection> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            heading('智能体'),
+            shortcuts,
+            heading(
+              '智能体',
+              visible.length,
+              trailing: hidden.isEmpty
+                  ? null
+                  : TextButton.icon(
+                      onPressed: () => setState(() => showHidden = !showHidden),
+                      style: TextButton.styleFrom(
+                        foregroundColor: c.onSurfaceVariant,
+                        visualDensity: VisualDensity.compact,
+                        textStyle: const TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                      icon: Icon(
+                        showHidden
+                            ? Icons.visibility_rounded
+                            : Icons.visibility_off_outlined,
+                        size: 16,
+                      ),
+                      label: Text(
+                        showHidden
+                            ? context.tr('收起已隐藏')
+                            : context.strings.format('已隐藏 {count}', {
+                                'count': hidden.length,
+                              }),
+                      ),
+                    ),
+            ),
             for (final agent in visible) agentRow(agent),
             if (visible.isEmpty)
-              row(
-                leading: Icon(
-                  Icons.add_circle_outline_rounded,
-                  color: c.onSurfaceVariant,
-                ),
-                title: context.tr('新建智能体'),
+              emptyCard(
+                icon: Icons.smart_toy_outlined,
+                title: '还没有智能体',
+                detail: '每个智能体有自己的名字、性格和 Bot Chat',
+                action: '新建',
                 onTap: widget.onNewAgent,
               ),
-            if (roster.groupsCapable == true) ...[
-              heading('群聊'),
-              for (final room in roster.rooms)
-                row(
-                  leading: RoomAvatar(room: room, roster: roster, size: 34),
-                  title: room.name.isEmpty ? context.tr('群聊') : room.name,
-                  subtitle: room.members.map((m) => m.label).join('、'),
-                  activity: roster.roomActivity(room),
-                  onTap: () => widget.onOpenRoom(room),
-                ),
+            if (groups) ...[
+              heading('群聊', roster.rooms.length),
+              for (final room in roster.rooms) roomRow(room),
               if (roster.rooms.isEmpty)
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 2, 12, 6),
-                  child: Text(
-                    context.tr('还没有群聊。点新建，选 2 到 6 个智能体一起聊。'),
-                    style: TextStyle(fontSize: 13, color: c.onSurfaceVariant),
-                  ),
+                emptyCard(
+                  icon: Icons.forum_outlined,
+                  title: '还没有群聊',
+                  detail: '选 2 到 6 个智能体，一起讨论一件事',
+                  action: '新建',
+                  onTap: widget.onNewRoom,
                 ),
             ],
-            if (hidden.isNotEmpty) ...[
-              Padding(
-                padding: const EdgeInsets.only(top: 10),
-                child: TextButton.icon(
-                  style: TextButton.styleFrom(
-                    alignment: AlignmentDirectional.centerStart,
-                    foregroundColor: c.onSurfaceVariant,
-                  ),
-                  onPressed: () => setState(() => showHidden = !showHidden),
-                  icon: Icon(
-                    showHidden
-                        ? Icons.expand_less_rounded
-                        : Icons.expand_more_rounded,
-                    size: 18,
-                  ),
-                  label: Text(
-                    context.strings.format('已隐藏（{count}）', {
-                      'count': hidden.length,
-                    }),
-                  ),
-                ),
-              ),
-              if (showHidden)
-                for (final agent in hidden) agentRow(agent),
+            if (showHidden && hidden.isNotEmpty) ...[
+              heading('已隐藏', hidden.length),
+              for (final agent in hidden) agentRow(agent),
             ],
+            const SizedBox(height: 12),
           ],
         ),
       );
@@ -477,11 +687,25 @@ class _AgentDetailsState extends State<_AgentDetails> {
 
   Agent get agent => widget.roster.agent(widget.agent.name) ?? widget.agent;
 
-  Future<void> run(Future<void> Function() action, String done) async {
+  /// Runs [action]; with [close] the sheet goes away once it succeeds,
+  /// so the change shows in the list behind it.
+  Future<void> run(
+    Future<void> Function() action,
+    String done, {
+    bool close = false,
+  }) async {
     setState(() => busy = true);
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    final text = context.tr(done);
     try {
       await action();
-      if (mounted) _flash(context, done);
+      if (!mounted) return;
+      if (close) {
+        Navigator.of(context).pop();
+        messenger?.showSnackBar(SnackBar(content: Text(text)));
+      } else {
+        _flash(context, done);
+      }
     } catch (e) {
       if (mounted) _flash(context, _errorText(e));
     } finally {
@@ -568,6 +792,7 @@ class _AgentDetailsState extends State<_AgentDetails> {
                           : () => run(
                               () => widget.roster.duplicate(agent),
                               '已复制智能体',
+                              close: true,
                             ),
                     ),
                   ),
@@ -587,6 +812,7 @@ class _AgentDetailsState extends State<_AgentDetails> {
                         : () => run(
                             () => widget.roster.setHidden(agent, !agent.hidden),
                             agent.hidden ? '已显示' : '已隐藏',
+                            close: true,
                           ),
                   ),
                 ],
@@ -817,153 +1043,404 @@ class _AgentFormPageState extends State<AgentFormPage> {
     final hasPicture =
         avatar != null || (editing?.hasAvatar == true && !clearAvatar);
     return Scaffold(
-      appBar: AppBar(
-        title: Text(context.tr(editing == null ? '新建智能体' : '编辑资料')),
-        actions: [
-          Padding(
-            padding: const EdgeInsets.only(right: 8),
-            child: FilledButton(
-              onPressed: busy ? null : save,
-              child: busy
-                  ? const SizedBox.square(
-                      dimension: 16,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : Text(context.tr(editing == null ? '创建' : '保存')),
-            ),
-          ),
-        ],
+      appBar: _FormBar(
+        title: context.tr(editing == null ? '新建智能体' : '编辑资料'),
+        action: context.tr(editing == null ? '创建' : '保存'),
+        busy: busy,
+        onPressed: busy ? null : save,
       ),
       body: SafeArea(
+        top: false,
         child: ListView(
-          padding: const EdgeInsets.fromLTRB(18, 8, 18, 32),
+          padding: const EdgeInsets.fromLTRB(14, 6, 14, 28),
           children: [
             Center(
               child: Column(
                 children: [
-                  preview,
-                  const SizedBox(height: 6),
-                  Row(
-                    mainAxisSize: MainAxisSize.min,
+                  Stack(
+                    clipBehavior: Clip.none,
                     children: [
-                      TextButton(
-                        onPressed: busy ? null : pickAvatar,
-                        child: Text(context.tr('选择头像')),
+                      InkWell(
+                        customBorder: const CircleBorder(),
+                        onTap: busy ? null : pickAvatar,
+                        child: preview,
                       ),
-                      if (hasPicture)
-                        TextButton(
-                          onPressed: busy
-                              ? null
-                              : () => setState(() {
-                                  avatar = null;
-                                  clearAvatar = true;
-                                }),
-                          child: Text(context.tr('移除头像')),
+                      Positioned(
+                        right: -2,
+                        bottom: -2,
+                        child: Material(
+                          color: c.onSurface,
+                          shape: CircleBorder(
+                            side: BorderSide(color: c.surface, width: 2.5),
+                          ),
+                          child: InkWell(
+                            customBorder: const CircleBorder(),
+                            onTap: busy ? null : pickAvatar,
+                            child: Padding(
+                              padding: const EdgeInsets.all(6),
+                              child: Icon(
+                                Icons.photo_camera_outlined,
+                                size: 15,
+                                color: c.surface,
+                              ),
+                            ),
+                          ),
                         ),
+                      ),
                     ],
+                  ),
+                  const SizedBox(height: 8),
+                  SizedBox(
+                    height: 32,
+                    child: hasPicture
+                        ? TextButton(
+                            onPressed: busy
+                                ? null
+                                : () => setState(() {
+                                    avatar = null;
+                                    clearAvatar = true;
+                                  }),
+                            child: Text(context.tr('移除头像')),
+                          )
+                        : Center(
+                            child: Text(
+                              context.tr('点头像换一张图片'),
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                color: c.onSurfaceVariant,
+                              ),
+                            ),
+                          ),
                   ),
                 ],
               ),
             ),
-            const SizedBox(height: 12),
-            if (editing == null) ...[
-              TextField(
-                controller: name,
-                enabled: !busy,
-                autocorrect: false,
-                onChanged: (_) => setState(() {}),
-                decoration: InputDecoration(
-                  labelText: context.tr('配置档案名'),
-                  helperText: context.tr('小写字母、数字、- 和 _，创建后不能改'),
-                ),
-              ),
-              const SizedBox(height: 14),
-            ],
-            TextField(
-              controller: title,
-              enabled: !busy,
-              onChanged: (_) => setState(() {}),
-              decoration: InputDecoration(
-                labelText: context.tr('显示名称'),
-                hintText: editing?.name ?? context.tr('例如：研究助手'),
-              ),
-            ),
             const SizedBox(height: 14),
-            TextField(
-              controller: about,
-              enabled: !busy,
-              minLines: 2,
-              maxLines: 5,
-              decoration: InputDecoration(
-                labelText: context.tr('简介'),
-                hintText: context.tr('它负责什么，别人什么时候该找它'),
-              ),
-            ),
-            const SizedBox(height: 18),
-            Text(
-              context.tr('颜色'),
-              style: Theme.of(context).textTheme.labelLarge,
-            ),
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 10,
-              runSpacing: 10,
+            _FormCard(
+              title: context.tr('资料'),
               children: [
-                for (final swatch in agentColors)
-                  Semantics(
-                    button: true,
-                    selected: color == swatch,
-                    label: agentColorText(swatch),
-                    child: InkWell(
-                      customBorder: const CircleBorder(),
-                      onTap: busy
-                          ? null
-                          : () => setState(
-                              () => color = color == swatch ? null : swatch,
-                            ),
-                      child: Container(
-                        width: 34,
-                        height: 34,
-                        decoration: BoxDecoration(
-                          color: Color(0xff000000 | swatch),
-                          shape: BoxShape.circle,
-                          border: Border.all(
-                            color: color == swatch
-                                ? c.onSurface
-                                : Colors.transparent,
-                            width: 2.5,
-                          ),
-                        ),
-                        child: color == swatch
-                            ? const Icon(
-                                Icons.check_rounded,
-                                size: 18,
-                                color: Colors.white,
-                              )
-                            : null,
-                      ),
-                    ),
+                if (editing == null)
+                  _FormField(
+                    label: context.tr('配置档案名'),
+                    controller: name,
+                    enabled: !busy,
+                    hint: 'researcher',
+                    helper: context.tr('小写字母、数字、- 和 _，创建后不能改'),
+                    onChanged: (_) => setState(() {}),
                   ),
+                _FormField(
+                  label: context.tr('显示名称'),
+                  controller: title,
+                  enabled: !busy,
+                  hint: editing?.name ?? context.tr('例如：研究助手'),
+                  onChanged: (_) => setState(() {}),
+                ),
+                _FormField(
+                  label: context.tr('简介'),
+                  controller: about,
+                  enabled: !busy,
+                  minLines: 2,
+                  maxLines: 5,
+                  hint: context.tr('它负责什么，别人什么时候该找它'),
+                ),
               ],
             ),
-            if (editing == null) ...[
-              const SizedBox(height: 14),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                value: cloneDefault,
-                onChanged: busy
-                    ? null
-                    : (on) => setState(() => cloneDefault = on),
-                title: Text(context.tr('沿用默认档案的模型和设置')),
+            SettingsGroup(
+              title: context.tr('颜色'),
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
+                  child: Wrap(
+                    spacing: 12,
+                    runSpacing: 12,
+                    children: [
+                      for (final swatch in agentColors)
+                        Semantics(
+                          button: true,
+                          selected: color == swatch,
+                          label: agentColorText(swatch),
+                          child: InkWell(
+                            customBorder: const CircleBorder(),
+                            onTap: busy
+                                ? null
+                                : () => setState(
+                                    () =>
+                                        color = color == swatch ? null : swatch,
+                                  ),
+                            child: AnimatedContainer(
+                              duration: const Duration(milliseconds: 140),
+                              width: 32,
+                              height: 32,
+                              decoration: BoxDecoration(
+                                color: Color(0xff000000 | swatch),
+                                shape: BoxShape.circle,
+                                boxShadow: [
+                                  if (color == swatch)
+                                    BoxShadow(
+                                      color: Color(0xff000000 | swatch)
+                                          .withValues(alpha: .45),
+                                      spreadRadius: 3,
+                                    ),
+                                ],
+                                border: Border.all(
+                                  color: color == swatch
+                                      ? c.surface
+                                      : Colors.transparent,
+                                  width: 2.5,
+                                ),
+                              ),
+                              child: color == swatch
+                                  ? const Icon(
+                                      Icons.check_rounded,
+                                      size: 16,
+                                      color: Colors.white,
+                                    )
+                                  : null,
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+            if (editing == null)
+              SettingsGroup(
+                title: context.tr('模型'),
+                children: [
+                  SwitchListTile(
+                    value: cloneDefault,
+                    onChanged: busy
+                        ? null
+                        : (on) => setState(() => cloneDefault = on),
+                    title: Text(context.tr('沿用默认档案的模型和设置')),
+                  ),
+                ],
               ),
-            ],
-            if (error != null)
-              Padding(
-                padding: const EdgeInsets.only(top: 14),
-                child: Text(error!, style: TextStyle(color: c.error)),
-              ),
+            if (error != null) _FormError(text: error!),
           ],
         ),
+      ),
+    );
+  }
+}
+
+/// A settings-style card whose dividers line up with its text fields.
+class _FormCard extends StatelessWidget {
+  const _FormCard({required this.title, required this.children});
+  final String title;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final c = theme.colorScheme;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 22),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            child: Text(
+              title,
+              style: theme.textTheme.labelMedium?.copyWith(
+                color: c.onSurfaceVariant,
+                fontWeight: FontWeight.w600,
+                letterSpacing: .2,
+              ),
+            ),
+          ),
+          Material(
+            color: c.surface,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(24),
+              side: BorderSide(color: c.outlineVariant, width: .8),
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: Column(
+              children: [
+                for (final (index, child) in children.indexed) ...[
+                  if (index > 0)
+                    Divider(
+                      height: 1,
+                      indent: 16,
+                      endIndent: 16,
+                      color: c.outlineVariant,
+                    ),
+                  child,
+                ],
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// The floating bar of a form page: close, title, and one action pill.
+class _FormBar extends StatelessWidget implements PreferredSizeWidget {
+  const _FormBar({
+    required this.title,
+    required this.action,
+    required this.onPressed,
+    this.busy = false,
+  });
+
+  final String title, action;
+  final VoidCallback? onPressed;
+  final bool busy;
+
+  @override
+  Size get preferredSize => const Size.fromHeight(72);
+
+  @override
+  Widget build(BuildContext context) {
+    final c = Theme.of(context).colorScheme;
+    final enabled = onPressed != null;
+    return SafeArea(
+      bottom: false,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(14, 14, 14, 10),
+        child: Row(
+          children: [
+            GlassIconButton(
+              icon: Icons.close_rounded,
+              tooltip: MaterialLocalizations.of(context).closeButtonTooltip,
+              onPressed: () => Navigator.of(context).maybePop(),
+            ),
+            Expanded(
+              child: Text(
+                title,
+                textAlign: TextAlign.center,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(context).textTheme.titleMedium
+                    ?.copyWith(fontWeight: FontWeight.w700),
+              ),
+            ),
+            SizedBox(
+              height: 40,
+              child: FilledButton(
+                onPressed: onPressed,
+                style: FilledButton.styleFrom(
+                  backgroundColor: c.onSurface,
+                  foregroundColor: c.surface,
+                  disabledBackgroundColor: c.onSurface.withValues(alpha: .1),
+                  disabledForegroundColor: c.onSurface.withValues(alpha: .38),
+                  padding: const EdgeInsets.symmetric(horizontal: 18),
+                  shape: const StadiumBorder(),
+                  textStyle: const TextStyle(fontWeight: FontWeight.w600),
+                ),
+                child: busy
+                    ? SizedBox.square(
+                        dimension: 16,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: enabled ? c.surface : c.onSurfaceVariant,
+                        ),
+                      )
+                    : Text(action),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// A labelled, borderless text field inside a settings card.
+class _FormField extends StatelessWidget {
+  const _FormField({
+    required this.label,
+    required this.controller,
+    this.hint,
+    this.helper,
+    this.enabled = true,
+    this.minLines = 1,
+    this.maxLines = 1,
+    this.onChanged,
+  });
+
+  final String label;
+  final TextEditingController controller;
+  final String? hint, helper;
+  final bool enabled;
+  final int minLines, maxLines;
+  final ValueChanged<String>? onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 10),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            label,
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w600,
+              color: c.onSurfaceVariant,
+            ),
+          ),
+          TextField(
+            controller: controller,
+            enabled: enabled,
+            autocorrect: false,
+            minLines: minLines,
+            maxLines: maxLines,
+            onChanged: onChanged,
+            style: const TextStyle(fontSize: 16, height: 1.4),
+            decoration: InputDecoration(
+              border: InputBorder.none,
+              enabledBorder: InputBorder.none,
+              focusedBorder: InputBorder.none,
+              disabledBorder: InputBorder.none,
+              filled: false,
+              isDense: true,
+              contentPadding: const EdgeInsets.only(top: 6, bottom: 2),
+              hintText: hint,
+              hintStyle: TextStyle(
+                color: c.onSurfaceVariant.withValues(alpha: .6),
+              ),
+            ),
+          ),
+          if (helper != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                helper!,
+                style: TextStyle(fontSize: 12, color: c.onSurfaceVariant),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _FormError extends StatelessWidget {
+  const _FormError({required this.text});
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(4, 0, 4, 12),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(Icons.error_outline_rounded, size: 18, color: c.error),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(text, style: TextStyle(color: c.error, fontSize: 13.5)),
+          ),
+        ],
       ),
     );
   }
@@ -1090,90 +1567,168 @@ class _RoomMembersPageState extends State<RoomMembersPage> {
         picked.length <= maxRoomMembers &&
         !unchanged;
     return Scaffold(
-      appBar: AppBar(
-        title: Text(context.tr(widget.room == null ? '新建群聊' : '管理成员')),
-        actions: [
-          Padding(
-            padding: const EdgeInsets.only(right: 8),
-            child: FilledButton(
-              onPressed: ready ? save : null,
-              child: busy
-                  ? const SizedBox.square(
-                      dimension: 16,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : Text(context.tr(widget.room == null ? '创建' : '保存')),
-            ),
-          ),
-        ],
+      appBar: _FormBar(
+        title: context.tr(widget.room == null ? '新建群聊' : '管理成员'),
+        action: context.tr(widget.room == null ? '创建' : '保存'),
+        busy: busy,
+        onPressed: ready ? save : null,
       ),
       body: SafeArea(
+        top: false,
         child: ListView(
-          padding: const EdgeInsets.fromLTRB(14, 8, 14, 32),
+          padding: const EdgeInsets.fromLTRB(14, 6, 14, 28),
           children: [
-            if (widget.room == null) ...[
-              TextField(
-                controller: name,
-                enabled: !busy,
-                decoration: InputDecoration(
-                  labelText: context.tr('群聊名称'),
-                  hintText: context.tr('不填就用成员名字'),
-                ),
-              ),
-              const SizedBox(height: 16),
-            ],
-            Padding(
-              padding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
-              child: Text(
-                context.strings.format('选 2 到 6 个成员 · 已选 {count} 个', {
-                  'count': picked.length,
-                }),
-                style: TextStyle(color: c.onSurfaceVariant),
-              ),
-            ),
-            if (choices.isEmpty)
-              Padding(
-                padding: const EdgeInsets.all(12),
-                child: Text(
-                  context.tr('网关没有可以加入群聊的智能体'),
-                  style: TextStyle(color: c.onSurfaceVariant),
-                ),
-              )
-            else
-              GlassGroup(
+            if (widget.room == null)
+              SettingsGroup(
+                title: context.tr('群聊'),
                 children: [
+                  _FormField(
+                    label: context.tr('群聊名称'),
+                    controller: name,
+                    enabled: !busy,
+                    hint: context.tr('不填就用成员名字'),
+                  ),
+                ],
+              ),
+            SettingsGroup(
+              title: context.strings.format('成员 · 已选 {count}/{max}', {
+                'count': picked.length,
+                'max': maxRoomMembers,
+              }),
+              children: [
+                if (choices.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Text(
+                      context.tr('网关没有可以加入群聊的智能体'),
+                      style: TextStyle(color: c.onSurfaceVariant),
+                    ),
+                  )
+                else
                   for (final (id, agent, label) in choices)
-                    CheckboxListTile(
-                      value: picked.contains(id),
-                      onChanged: busy || locked(id) ? null : (_) => toggle(id),
-                      secondary: agent != null
+                    _MemberChoice(
+                      label: label,
+                      detail: agent?.description ?? '',
+                      leading: agent != null
                           ? AgentAvatar(
                               agent: agent,
                               roster: widget.roster,
-                              size: 32,
+                              size: 34,
                             )
-                          : const Icon(Icons.person_outline_rounded),
-                      title: Text(
+                          : CircleAvatar(
+                              radius: 17,
+                              backgroundColor: c.surfaceContainerHighest,
+                              child: Icon(
+                                Icons.person_outline_rounded,
+                                size: 18,
+                                color: c.onSurfaceVariant,
+                              ),
+                            ),
+                      picked: picked.contains(id),
+                      locked: locked(id),
+                      onTap: busy || locked(id) ? null : () => toggle(id),
+                    ),
+              ],
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+              child: Text(
+                context.tr('选 2 到 6 个智能体。@ 一个成员只让它回复，@all 让大家轮流讨论。'),
+                style: TextStyle(fontSize: 12.5, color: c.onSurfaceVariant),
+              ),
+            ),
+            if (error != null) _FormError(text: error!),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// One agent in the member picker, with a round check on the right.
+class _MemberChoice extends StatelessWidget {
+  const _MemberChoice({
+    required this.label,
+    required this.detail,
+    required this.leading,
+    required this.picked,
+    required this.locked,
+    required this.onTap,
+  });
+
+  final String label, detail;
+  final Widget leading;
+  final bool picked, locked;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = Theme.of(context).colorScheme;
+    return Semantics(
+      checked: picked,
+      button: true,
+      child: InkWell(
+        onTap: onTap,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 60),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            child: Row(
+              children: [
+                leading,
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
                         label,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 15,
+                          fontWeight: picked
+                              ? FontWeight.w600
+                              : FontWeight.w500,
+                          color: c.onSurface,
+                        ),
                       ),
-                      subtitle: agent == null || agent.description.isEmpty
-                          ? null
-                          : Text(
-                              agent.description,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
+                      if (detail.isNotEmpty || locked)
+                        Text(
+                          locked ? context.tr('不能移出这个群') : detail,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            color: c.onSurfaceVariant,
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 10),
+                AnimatedContainer(
+                  duration: const Duration(milliseconds: 140),
+                  width: 24,
+                  height: 24,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: picked
+                        ? (locked ? c.onSurfaceVariant : c.onSurface)
+                        : Colors.transparent,
+                    border: Border.all(
+                      color: picked ? Colors.transparent : c.outline,
+                      width: 1.6,
                     ),
-                ],
-              ),
-            if (error != null)
-              Padding(
-                padding: const EdgeInsets.only(top: 14),
-                child: Text(error!, style: TextStyle(color: c.error)),
-              ),
-          ],
+                  ),
+                  child: picked
+                      ? Icon(Icons.check_rounded, size: 16, color: c.surface)
+                      : null,
+                ),
+              ],
+            ),
+          ),
         ),
       ),
     );

@@ -6,6 +6,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:uuid/uuid.dart';
 
 import 'agents.dart';
+import 'cron_page.dart' show cronJobsPath, cronJobTitle, cronScheduleText;
 import 'gateway.dart';
 
 /// One room's log as this client has read it.
@@ -190,7 +191,9 @@ class AgentRoster extends ChangeNotifier {
 
   Future<void> _refreshRooms(Set<String>? only) async {
     if (gateway.link != GatewayLink.online) return;
-    if (_capabilityConnection != gateway.connectionRevision) {
+    // Seatable profiles change as agents come and go, so a full refresh
+    // reads them again; event-driven room refreshes reuse the last answer.
+    if (only == null || _capabilityConnection != gateway.connectionRevision) {
       try {
         final caps = await gateway.call('groups.capabilities', {});
         final methods = (caps['methods'] as List? ?? const [])
@@ -490,21 +493,15 @@ class AgentRoster extends ChangeNotifier {
   }
 
   Future<List<AgentRoutine>> routines(String name) async {
-    final response = await gateway.api(
-      'api/cron/jobs',
-      query: {'profile': name},
-    );
-    final rows = response['jobs'] is List
-        ? response['jobs'] as List
-        : response['items'] is List
-        ? response['items'] as List
-        : const [];
+    final rows = await gateway.apiRows(cronJobsPath, query: {'profile': name});
     return [
       for (final row in rows)
-        if (row is Map)
+        if (row['profile'] == null ||
+            row['profile'] == '' ||
+            row['profile'] == name)
           AgentRoutine(
-            routineTitle('${row['name'] ?? row['title'] ?? ''}'),
-            '${row['schedule_display'] ?? row['schedule'] ?? ''}',
+            routineTitle(cronJobTitle(row, '')),
+            cronScheduleText(row),
             row['enabled'] != false && row['state'] != 'paused',
           ),
     ];
@@ -592,7 +589,9 @@ class AgentRoster extends ChangeNotifier {
   List<Json> memberCandidates(Room room) {
     final additions = [
       for (final agent in agents)
+        // Same rule as @ completion: the hidden pet brain is no member.
         if (canSeat(agent.name) &&
+            !(agent.hidden && agent.name == petBrainProfile) &&
             !room.members.any(
               (m) =>
                   m.memberId.toLowerCase() == agent.name.toLowerCase() ||
