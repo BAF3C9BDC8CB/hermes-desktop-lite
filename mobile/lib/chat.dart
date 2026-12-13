@@ -37,6 +37,8 @@ import 'composer_attachments.dart';
 import 'mobile_photo_picker.dart';
 import 'composer_file_drop.dart';
 import 'composer_references.dart';
+import 'agent_roster.dart';
+import 'agents.dart';
 import 'file_transfer_dialog.dart' show formatTransferSize;
 import 'image_format.dart';
 import 'mobile_clipboard.dart';
@@ -85,6 +87,7 @@ import 'workspace_files.dart';
 import 'workspace_view.dart';
 
 part 'chat_slash.dart';
+part 'chat_agents.dart';
 part 'chat_shell.dart';
 part 'chat_reading.dart';
 part 'chat_reconnect.dart';
@@ -108,6 +111,8 @@ class ChatPage extends StatefulWidget {
     required this.id,
     required this.title,
     this.titleColor,
+    this.agents,
+    this.botChat = false,
     required this.onLibrary,
     this.unreadConversations = 0,
     required this.onNew,
@@ -198,6 +203,11 @@ class ChatPage extends StatefulWidget {
   final String profile, title;
   final String? profileLabel;
   final SessionTitleColor? titleColor;
+
+  /// The agent roster, for `@agent` tags; [botChat] marks an agent's
+  /// one continuous Bot Chat.
+  final AgentRoster? agents;
+  final bool botChat;
   final String? id, cwd;
   @override
   State<ChatPage> createState() => _ChatPageState();
@@ -755,6 +765,14 @@ class _ChatPageState extends State<ChatPage> {
         photoDraftTarget != null;
     composerRestore = restoreComposer();
     draft.addListener(draftChanged);
+    references.agents = (word) => switch (widget.agents) {
+      final AgentRoster roster => agentCompletions(
+        word,
+        roster.agents,
+        widget.profile,
+      ),
+      null => const [],
+    };
     restoreDraftModel();
     readingLifecycle = AppLifecycleListener(
       onInactive: () {
@@ -2206,7 +2224,7 @@ class _ChatPageState extends State<ChatPage> {
   }
 
   Future<void> send() async {
-    final original = draft.text;
+    var original = draft.text;
     var caption = original.trim();
     final selectedPictures = List<XFile>.of(pictures);
     final selectedFiles = List<XFile>.of(files);
@@ -2252,6 +2270,15 @@ class _ChatPageState extends State<ChatPage> {
       return;
     }
     String? commandDisplay;
+    if (widget.botChat &&
+        selectedPictures.isEmpty &&
+        selectedFiles.isEmpty &&
+        parseSlashInput(caption)?.name == 'new') {
+      // A Bot Chat is one continuous conversation: compact it instead.
+      draft.clear();
+      showBotChatCompactNotice();
+      original = caption = '/compress';
+    }
     if (selectedPictures.isEmpty &&
         selectedFiles.isEmpty &&
         caption.startsWith('/')) {
@@ -2362,7 +2389,13 @@ class _ChatPageState extends State<ChatPage> {
       control?.throwIfCancelled();
       final prepared = await prepareOutbound(
         session,
-        caption,
+        commandDisplay == null && !caption.startsWith('/')
+            ? withMentionNote(
+                caption,
+                widget.agents?.agents ?? const [],
+                widget.profile,
+              )
+            : caption,
         copies,
         copiedPictures,
         submissionId: retained.id,

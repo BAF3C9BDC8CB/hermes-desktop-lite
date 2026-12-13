@@ -22,6 +22,10 @@ import 'gateway.dart';
 import 'profiles.dart';
 import 'profile_manager.dart';
 import 'cron_page.dart';
+import 'agent_roster.dart';
+import 'agents.dart';
+import 'agents_view.dart';
+import 'group_chat.dart';
 import 'library_shortcuts.dart';
 import 'session_export.dart';
 import 'session_branch.dart';
@@ -777,6 +781,11 @@ class _SessionsPageState extends State<SessionsPage> {
   String query = '';
   bool archived = false;
   bool searching = false;
+
+  /// The sidebar shows agents and group chats instead of conversations.
+  bool agentsTab = false;
+  late final AgentRoster agentRoster = AgentRoster.forGateway(widget.gateway);
+  String agentChatsKey = '';
   final archiveLists = <bool, ({List<Json> rows, int nextOffset, bool more})>{};
   bool mutating = false;
   Timer? debounce;
@@ -810,6 +819,7 @@ class _SessionsPageState extends State<SessionsPage> {
   bool shareReviewing = false;
   @override
   void dispose() {
+    agentRoster.removeListener(agentsChanged);
     layoutPreferences.removeListener(updateDockVisibility);
     if (IncomingShares.supported) {
       IncomingShares.shared.removeListener(reviewSharedContent);
@@ -854,6 +864,7 @@ class _SessionsPageState extends State<SessionsPage> {
     }
     MobileNotifications.shared.opened.addListener(openNotification);
     tabRestore = restoreTabs();
+    agentRoster.addListener(agentsChanged);
     connectionLifecycle = AppLifecycleListener(
       onResume: () {
         updateWakeVisibility();
@@ -928,8 +939,12 @@ class _SessionsPageState extends State<SessionsPage> {
       if (event['payload']?['resumed'] == true) {
         unawaited(load(refreshProfiles: true, retain: true));
       }
+      if (event['payload']?['state'] == 'online' && !agentRoster.loaded) {
+        unawaited(agentRoster.refresh());
+      }
     });
     load();
+    unawaited(agentRoster.refresh());
   }
 
   Future<void> resumeGateway() async {
@@ -2451,7 +2466,13 @@ class _SessionsPageState extends State<SessionsPage> {
     profileLabel: profileLabel(tab.profile),
     id: tab.session,
     cwd: tab.row?['cwd'] as String?,
-    title: tab.row == null ? 'Hermes Lite' : tab.title ?? context.tr('未命名会话'),
+    agents: agentRoster,
+    botChat: agentRoster.chatOwner(tab.profile, tab.session) != null,
+    title: switch (agentRoster.chatOwner(tab.profile, tab.session)) {
+      final Agent agent => agent.title,
+      null =>
+        tab.row == null ? 'Hermes Lite' : tab.title ?? context.tr('未命名会话'),
+    },
     titleColor: tabTitleColor(tab),
     reloadRequest: tabReloads[tab.id] ?? 0,
     openTabs: visible,
@@ -2851,6 +2872,148 @@ class _SessionsPageState extends State<SessionsPage> {
     setState(() => searching = false);
   }
 
+  /// Rebuild only when a Bot Chat's id or name changes; the roster itself
+  /// notifies far more often than that.
+  void agentsChanged() {
+    final key = [
+      for (final agent in agentRoster.agents)
+        '${agent.name}\u0000${agent.chat}\u0000${agent.chatTip}\u0000${agent.title}',
+    ].join('\n');
+    if (key == agentChatsKey || !mounted) return;
+    setState(() => agentChatsKey = key);
+  }
+
+  Future<void> openAgent(Agent agent) async {
+    try {
+      final id = await agentRoster.botChat(agent.name);
+      if (!mounted) return;
+      if (!profiles.containsKey(agent.name)) {
+        await load(refreshProfiles: true, retain: true);
+        if (!mounted) return;
+      }
+      if (!profiles.containsKey(agent.name)) {
+        throw GatewayError('找不到这个智能体的配置档案');
+      }
+      agentRoster.activeAgent = agent.name;
+      agentRoster.markAgentSeen(agent.name);
+      selectTab(
+        tabs.activate(agent.name, {
+          'id': id,
+          'profile': agent.name,
+          'title': botChatTitle,
+        }),
+      );
+    } catch (e) {
+      if (mounted) {
+        showSessionMenuFeedback(e is GatewayError ? e.message : '$e');
+      }
+    }
+  }
+
+  Future<void> openRoom(Room room) async {
+    shell.currentState?.closeDrawer();
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => GroupChatPage(roster: agentRoster, roomId: room.id),
+      ),
+    );
+  }
+
+  Future<void> editAgent([Agent? agent]) async {
+    final saved = await Navigator.of(context).push<bool>(
+      MaterialPageRoute(
+        builder: (_) => AgentFormPage(roster: agentRoster, editing: agent),
+      ),
+    );
+    if (saved == true && agent == null && mounted) {
+      unawaited(load(refreshProfiles: true, retain: true));
+    }
+  }
+
+  Future<void> newRoom() async {
+    final id = await Navigator.of(context).push<String>(
+      MaterialPageRoute(builder: (_) => RoomMembersPage(roster: agentRoster)),
+    );
+    if (id == null || !mounted) return;
+    if (agentRoster.room(id) case final room?) await openRoom(room);
+  }
+
+  Future<void> newAgentOrRoom(Rect anchor) async {
+    final choice = await showGlassMenu<bool>(
+      context,
+      anchor: anchor,
+      width: 220,
+      items: [
+        GlassMenuItem(
+          value: false,
+          icon: Icons.smart_toy_outlined,
+          label: context.tr('新建智能体'),
+        ),
+        GlassMenuItem(
+          value: true,
+          icon: Icons.groups_2_outlined,
+          label: context.tr('新建群聊'),
+          enabled: agentRoster.groupsCapable == true,
+        ),
+      ],
+    );
+    if (!mounted || choice == null) return;
+    if (choice) {
+      await newRoom();
+    } else {
+      await editAgent();
+    }
+  }
+
+  /// 会话 | 智能体, under the profile pill.
+  Widget librarySections(BuildContext context) {
+    final c = Theme.of(context).colorScheme;
+    Widget segment(String label, bool agents) {
+      final selected = agentsTab == agents;
+      return Expanded(
+        child: Semantics(
+          button: true,
+          selected: selected,
+          child: Material(
+            color: selected ? c.surface : Colors.transparent,
+            elevation: selected ? 1 : 0,
+            shadowColor: Colors.black.withValues(alpha: .2),
+            borderRadius: BorderRadius.circular(10),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(10),
+              onTap: () => setState(() => agentsTab = agents),
+              child: SizedBox(
+                height: 34,
+                child: Center(
+                  child: Text(
+                    context.tr(label),
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                      color: selected ? c.onSurface : c.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 6, 16, 2),
+      child: Container(
+        padding: const EdgeInsets.all(3),
+        decoration: BoxDecoration(
+          color: c.onSurface.withValues(alpha: .05),
+          borderRadius: BorderRadius.circular(13),
+        ),
+        child: Row(children: [segment('会话', false), segment('智能体', true)]),
+      ),
+    );
+  }
+
   /// The sidebar reads as one sheet of frosted glass: profile at the top,
   /// four large destinations, then the conversations as plain rows. New
   /// chat, search and settings float at the bottom within thumb reach.
@@ -2860,6 +3023,7 @@ class _SessionsPageState extends State<SessionsPage> {
     final (:pins, :sessions) = libraryRows;
     final keyboard = MediaQuery.viewInsetsOf(context).bottom > 0;
     final showSearch = searching || query.isNotEmpty;
+    final agentsOnly = agentsTab && !showSearch && !archived;
     return Center(
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 680),
@@ -2878,7 +3042,19 @@ class _SessionsPageState extends State<SessionsPage> {
                           ? libraryFindBar(context)
                           : libraryProfileBar(context),
                     ),
-                    if (!short && !showSearch && !archived)
+                    if (!showSearch && !archived)
+                      SliverToBoxAdapter(child: librarySections(context)),
+                    if (agentsTab && !showSearch && !archived)
+                      SliverToBoxAdapter(
+                        child: AgentsSection(
+                          roster: agentRoster,
+                          onOpenAgent: openAgent,
+                          onOpenRoom: openRoom,
+                          onNewAgent: editAgent,
+                          onEditAgent: editAgent,
+                        ),
+                      ),
+                    if (!agentsOnly && !short && !showSearch && !archived)
                       SliverPadding(
                         padding: const EdgeInsets.fromLTRB(16, 6, 16, 6),
                         sliver: SliverToBoxAdapter(
@@ -2935,7 +3111,7 @@ class _SessionsPageState extends State<SessionsPage> {
                           ),
                         ),
                       ),
-                    if (pins.isNotEmpty) ...[
+                    if (!agentsOnly && pins.isNotEmpty) ...[
                       SliverToBoxAdapter(
                         child: libraryHeading(context, '置顶', strong: true),
                       ),
@@ -2968,14 +3144,14 @@ class _SessionsPageState extends State<SessionsPage> {
                         ),
                       ),
                     ],
-                    if (!archived && sessions.isNotEmpty)
+                    if (!agentsOnly && !archived && sessions.isNotEmpty)
                       SliverToBoxAdapter(
                         child: libraryHeading(context, '会话', strong: true),
                       ),
                     SliverPadding(
                       padding: const EdgeInsets.symmetric(horizontal: 10),
                       sliver: SliverList.builder(
-                        itemCount: sessions.length,
+                        itemCount: agentsOnly ? 0 : sessions.length,
                         itemBuilder: (context, index) {
                           final entry = sessions[index];
                           return Column(
@@ -2995,7 +3171,8 @@ class _SessionsPageState extends State<SessionsPage> {
                         },
                       ),
                     ),
-                    SliverToBoxAdapter(child: libraryFooter(context)),
+                    if (!agentsOnly)
+                      SliverToBoxAdapter(child: libraryFooter(context)),
                     // Room to scroll the last rows above the floating bar.
                     const SliverToBoxAdapter(child: SizedBox(height: 92)),
                   ],
@@ -3013,22 +3190,30 @@ class _SessionsPageState extends State<SessionsPage> {
                     padding: const EdgeInsets.only(bottom: 12),
                     child: Row(
                       children: [
-                        FilledButton.icon(
-                          onPressed: profile.isEmpty ? null : () => open(),
-                          style: FilledButton.styleFrom(
-                            backgroundColor: c.onSurface,
-                            foregroundColor: c.surface,
-                            minimumSize: const Size(0, 52),
-                            padding: const EdgeInsets.symmetric(horizontal: 22),
-                            elevation: 4,
-                            shadowColor: Colors.black.withValues(alpha: .3),
-                          ),
-                          icon: const Icon(Icons.edit_square, size: 20),
-                          label: Text(
-                            context.tr('新建'),
-                            style: const TextStyle(
-                              fontSize: 16,
-                              fontWeight: FontWeight.w600,
+                        Builder(
+                          builder: (anchor) => FilledButton.icon(
+                            onPressed: agentsOnly
+                                ? () => newAgentOrRoom(globalRectOf(anchor))
+                                : profile.isEmpty
+                                ? null
+                                : () => open(),
+                            style: FilledButton.styleFrom(
+                              backgroundColor: c.onSurface,
+                              foregroundColor: c.surface,
+                              minimumSize: const Size(0, 52),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 22,
+                              ),
+                              elevation: 4,
+                              shadowColor: Colors.black.withValues(alpha: .3),
+                            ),
+                            icon: const Icon(Icons.edit_square, size: 20),
+                            label: Text(
+                              context.tr('新建'),
+                              style: const TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w600,
+                              ),
                             ),
                           ),
                         ),
@@ -3043,8 +3228,10 @@ class _SessionsPageState extends State<SessionsPage> {
                                 const SizedBox(width: 4),
                                 IconButton(
                                   tooltip: context.tr('搜索当前档案的会话'),
-                                  onPressed: () =>
-                                      setState(() => searching = true),
+                                  onPressed: () => setState(() {
+                                    agentsTab = false;
+                                    searching = true;
+                                  }),
                                   icon: const Icon(Icons.search_rounded),
                                 ),
                                 IconButton(

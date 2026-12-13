@@ -540,7 +540,12 @@ extension _ChatSlash on _ChatPageState {
     }
     switch (name) {
       case 'new':
-        widget.onNew();
+        if (widget.botChat) {
+          showBotChatCompactNotice();
+          unawaited(compactBotChat());
+        } else {
+          widget.onNew();
+        }
       case 'resume':
         draft.clear();
         await openQuickAccess(query: arg);

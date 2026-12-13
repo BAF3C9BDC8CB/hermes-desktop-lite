@@ -28,10 +28,13 @@ enum ReferenceKind {
 }
 
 class _ReferenceChoice {
-  const _ReferenceChoice(this.kind, this.token, {this.path});
+  const _ReferenceChoice(this.kind, this.token, {this.path, this.agent});
   final ReferenceKind kind;
   final String token;
   final String? path;
+
+  /// Set for an `@agent` tag: who it names.
+  final String? agent;
 }
 
 class ComposerReferences extends ChangeNotifier {
@@ -41,6 +44,9 @@ class ComposerReferences extends ChangeNotifier {
   }
 
   final Gateway gateway;
+
+  /// `@agent` completions for a word, from the agent roster.
+  List<({String tag, String title})> Function(String word)? agents;
   final TextEditingController draft;
   final FocusNode focus;
   final scroll = ScrollController();
@@ -91,12 +97,14 @@ class ComposerReferences extends ChangeNotifier {
     _delay?.cancel();
     _selected = 0;
     if (scroll.hasClients) scroll.jumpTo(0);
-    _rows = _prefixes(token.word);
+    _rows = [..._agentRows(token.word), ..._prefixes(token.word)];
     _failed = false;
     _loading = false;
     final cached = _cache[lookup];
     if (cached != null && DateTime.now().isBefore(cached.expiry)) {
-      if (cached.rows.isNotEmpty) _rows = cached.rows;
+      if (cached.rows.isNotEmpty) {
+        _rows = [..._agentRows(token.word), ...cached.rows];
+      }
     } else if (token.word != '@') {
       _loading = true;
       _delay = Timer(const Duration(milliseconds: 110), () => _read(lookup));
@@ -120,7 +128,7 @@ class ComposerReferences extends ChangeNotifier {
       );
       if (_cache.length > 20) _cache.remove(_cache.keys.first);
       if (rows.isNotEmpty) {
-        _rows = rows;
+        _rows = [..._agentRows(lookup.word), ...rows];
         _selected = 0;
       }
     } catch (_) {
@@ -203,6 +211,15 @@ class ComposerReferences extends ChangeNotifier {
     ].take(30).toList();
   }
 
+  List<_ReferenceChoice> _agentRows(String word) => [
+    for (final row
+        in agents?.call(word) ?? const <({String tag, String title})>[])
+      _ReferenceChoice(ReferenceKind.file, row.tag, agent: row.title),
+  ];
+
+  bool get _onlyAgents =>
+      _rows.isNotEmpty && _rows.every((choice) => choice.agent != null);
+
   void insertPrefix(ReferenceKind kind) {
     final value = draft.value;
     final selection = value.selection.isValid
@@ -242,13 +259,14 @@ class ComposerReferences extends ChangeNotifier {
     final value = draft.value;
     final followingSpace =
         token.end < value.text.length && _space.hasMatch(value.text[token.end]);
-    final suffix = choice.path == null || followingSpace ? '' : ' ';
+    final complete = choice.path != null || choice.agent != null;
+    final suffix = !complete || followingSpace ? '' : ' ';
     _insert(
       value,
       TextRange(start: token.start, end: token.end),
       '${choice.token}$suffix',
     );
-    if (choice.path != null) dismiss();
+    if (complete) dismiss();
     focus.requestFocus();
   }
 
@@ -411,7 +429,7 @@ class ReferenceSuggestions extends StatelessWidget {
                   children: [
                     Expanded(
                       child: Text(
-                        context.tr('工作区引用'),
+                        context.tr(references._onlyAgents ? '智能体' : '工作区引用'),
                         style: theme.textTheme.labelMedium,
                       ),
                     ),
@@ -455,9 +473,16 @@ class ReferenceSuggestions extends StatelessWidget {
                         ),
                         dense: true,
                         visualDensity: VisualDensity.compact,
-                        leading: Icon(choice.kind.icon, size: 18),
+                        leading: Icon(
+                          choice.agent != null
+                              ? Icons.smart_toy_outlined
+                              : choice.kind.icon,
+                          size: 18,
+                        ),
                         title: Text(
-                          choice.path ?? context.tr(choice.kind.label),
+                          choice.agent ??
+                              choice.path ??
+                              context.tr(choice.kind.label),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                         ),

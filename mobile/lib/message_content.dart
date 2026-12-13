@@ -5,6 +5,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import 'mobile_locale.dart';
 import 'gateway.dart';
+import 'agents.dart' show stripMentionNote;
 import 'attachment_view.dart';
 import 'document_outline.dart';
 import 'media_gallery.dart';
@@ -78,7 +79,7 @@ String displayedUserMessageBody(String body) => projectUserMessage(body).body;
 
 ({String body, List<String> filePaths}) projectUserMessage(String raw) {
   final paths = <String, String>{};
-  var caption = raw;
+  var caption = stripMentionNote(raw) ?? raw;
   for (
     var note = _leadingVisionNote(caption);
     note != null;
