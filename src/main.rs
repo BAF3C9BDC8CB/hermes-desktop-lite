@@ -14,6 +14,8 @@ mod device_runtime;
 #[cfg(windows)]
 mod device_workspace;
 #[cfg(windows)]
+mod local_events;
+#[cfg(windows)]
 mod device_indicator;
 #[cfg(windows)]
 mod device_panel;
@@ -122,6 +124,8 @@ const CARET_BLINK_SECS: u64 = 5;
 fn main() -> Result<()> {
     #[cfg(windows)]
     match std::env::args_os().nth(1).as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("--lite-event") => return local_events::cli(),
+        Some("--device-screenshot-args") => return device_screenshot::convert_request(),
         Some("--device-screenshot-result") => {
             return device_screenshot::forward(&std::env::args().nth(2).unwrap_or_default());
         }
@@ -141,6 +145,8 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
     let handle = runtime.handle().clone();
+    #[cfg(windows)]
+    handle.spawn(device_workspace::close_idle_display());
     gpui_platform::application()
         .with_assets(icons::Icons)
         .run(move |cx| {

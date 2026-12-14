@@ -118,7 +118,7 @@ internal static class Messages
         Check(t.Current.ScreenBounds.Contains(a), "offscreen", "Target pixel outside the current display");
         return a;
     }
-    static nint Recipient(Target t, Point p)
+    internal static nint Recipient(Target t, Point p)
     {
         var child = WindowFromPoint(p);
         Check(child != 0 && Pid(child) == t.Id && GetAncestor(child, 2) == t.H && Win.IsWindowEnabled(child),
@@ -219,28 +219,40 @@ internal static class Stroke
         }
         Check(g.Figures.Count == 1, "invalid_path", "Expected a single stroke");
         var fig = g.Figures[0];
-        var output = new List<Point>();
-        var last = fig.StartPoint;
-        Point Pixel(System.Windows.Point p) => new((int)Math.Round(p.X), (int)Math.Round(p.Y));
-        output.Add(Pixel(last));
-        void Line(System.Windows.Point p)
-        {
-            int count = Math.Max(1, (int)Math.Ceiling((p - last).Length / 6));
-            Check(count + output.Count <= 450, "stroke_limit", "Use a shorter stroke");
-            for (int j = 1; j <= count; j++) output.Add(Pixel(last + (p - last) * ((double)j / count)));
-            last = p;
-        }
+        var vertices = new List<System.Windows.Point> { fig.StartPoint };
         foreach (var segment in fig.Segments)
         {
             switch (segment)
             {
-                case PolyLineSegment poly: foreach (var p in poly.Points) Line(p); break;
-                case LineSegment line: Line(line.Point); break;
+                case PolyLineSegment poly: vertices.AddRange(poly.Points); break;
+                case LineSegment line: vertices.Add(line.Point); break;
                 default: throw new Problem("invalid_path", "Unsupported curve");
             }
         }
-        if (fig.IsClosed) Line(fig.StartPoint);
-        Check(output.Distinct().Skip(1).Any(), "invalid_path", "Empty stroke");
-        return output;
+        if (fig.IsClosed) vertices.Add(fig.StartPoint);
+
+        // Keep all corners and curve endpoints, including the closing edge.
+        // Coarsen only the interpolated points before asking for a shorter stroke.
+        const int budget = 768;
+        Point Pixel(System.Windows.Point p) => new((int)Math.Round(p.X), (int)Math.Round(p.Y));
+        foreach (int spacing in new[] { 6, 8, 10, 12 })
+        {
+            var output = new List<Point> { Pixel(fig.StartPoint) };
+            for (int i = 1; i < vertices.Count && output.Count <= budget; i++)
+            {
+                var from = vertices[i - 1];
+                var delta = vertices[i] - from;
+                int count = Math.Max(1, (int)Math.Ceiling(delta.Length / spacing));
+                for (int j = 1; j <= count && output.Count <= budget; j++)
+                {
+                    var point = Pixel(from + delta * ((double)j / count));
+                    if (output[^1] != point) output.Add(point);
+                }
+            }
+            if (output.Count > budget) continue;
+            Check(output.Count >= 2, "invalid_path", "Empty stroke");
+            return output;
+        }
+        throw new Problem("stroke_limit", "Too many samples for one gesture. Split at a curve endpoint and start the next path there.");
     }
 }

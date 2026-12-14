@@ -62,6 +62,10 @@ try{
     $initial=Get-Content -LiteralPath $state -Raw -Encoding utf8 | ConvertFrom-Json
     $hwnd=$initial.window
     Assert-Bridge ($initial.pid -eq $sample.Id) 'isolated target'
+    $check=(Run-Local diagnose).diagnostic
+    Assert-Bridge ($check.state -and $check.paths.Count -le 16 -and !(Run-Local status).running -and $closed.WaitOne(0)) 'diagnosis is bounded and leaves idle workspace closed'
+    $viaPipe=([char]0xFEFF + '{"command":"diagnose"}') | & $tool request | ConvertFrom-Json
+    Assert-Bridge ($viaPipe.ok -and $viaPipe.diagnostic.state -eq $check.state) 'accept UTF-8 BOM in piped requests'
     $available=Run-Local windows --app LiteControlFixture --titles
     Assert-Bridge ($available.windows.window -contains $hwnd -and !(Run-Local status).running -and $closed.WaitOne(0)) 'listing choices does not start a workspace'
     $blocked=Run-Driver get_desktop_state @{}
@@ -71,7 +75,7 @@ try{
     $blocked=Run-Driver click @{pid=$sample.Id;window_id=$hwnd;x=110;y=140}
     Assert-Bridge ($blocked.isError -and $blocked.code -eq 'stale_observation') 'missing capture refusal'
     $status=Run-Local status --session other
-    Assert-Bridge ($status.running -and $status.version -eq '2.0.10') 'Lite-owned session binding'
+    Assert-Bridge ($status.running -and $status.version -eq '2.0.15') 'Lite-owned session binding'
     $null=Run-Local pause
     $blocked=Run-Driver get_window_state @{pid=$sample.Id;window_id=$hwnd}
     Assert-Bridge ($blocked.isError -and $blocked.code -eq 'paused') 'paused device'
@@ -89,6 +93,12 @@ try{
         $env:LITE_CONTROL_BIN=''
     }
     $shot=Join-Path $env:TEMP "hermes-cua-shot-$($id.Substring(0,12)).png"
+    if (!$Virtual) {
+        # Older gateways pass the declared Bash temp path inside the driver's JSON.
+        $legacy=Run-Driver get_window_state @{pid=$sample.Id;window_id=$hwnd;tree_format='elements';screenshot_out_file=(Get-BashPath $shot)}
+        Assert-Bridge (!$legacy.isError -and ($legacy.screenshot_png_b64 -or (Test-Path -LiteralPath $shot))) 'Bash temp destination reaches native screenshot driver'
+        if (Test-Path -LiteralPath $shot) { Remove-Item -LiteralPath $shot }
+    }
     $body=@{pid=$sample.Id;window_id=$hwnd;tree_format='elements';screenshot_out_file=$shot.Replace('\','/')}
     $obs=Run-Driver get_window_state $body
     # A system-DPI window may finish moving after the first read. A stale
@@ -128,8 +138,16 @@ try{
     if($Virtual){
         $status=Run-Local status
         Assert-Bridge (!$closed.WaitOne(0)) 'work display marked active'
+        $check=(Run-Local diagnose).diagnostic
+        Assert-Bridge ($check.state -eq 'active' -and !$check.can_restart -and !$closed.WaitOne(0)) 'diagnosis keeps the active display online and blocks restart'
         $screen=$status.displays|Where-Object owned_virtual
         Assert-Bridge ($screen.id -and $status.route -eq 'work' -and $status.windows[0].display -eq $screen.id) 'automatic handoff before capture'
+        $desk=Run-Driver get_desktop_state @{screenshot_out_file=$shot.Replace('\','/')}
+        Assert-Bridge ($desk.scope -eq 'virtual' -and $desk.screenshot_width -eq $screen.bounds.width -and $desk.screenshot_height -eq $screen.bounds.height -and ($desk.screenshot_png_b64 -or (Test-Path -LiteralPath $shot))) 'desktop capture stays on the owned work screen'
+        if(Test-Path -LiteralPath $shot){Remove-Item -LiteralPath $shot}
+        $vision=Run-Driver get_window_state @{pid=$sample.Id;window_id=$hwnd;max_elements=1;max_depth=1;screenshot_out_file=$shot.Replace('\','/')}
+        Assert-Bridge (!$vision.isError -and !$vision.elements.Count -and ($vision.screenshot_png_b64 -or (Test-Path -LiteralPath $shot))) 'vision screenshot without accessibility walk'
+        if(Test-Path -LiteralPath $shot){Remove-Item -LiteralPath $shot}
         $tap=Run-Driver click @{pid=$sample.Id;window_id=$hwnd;x=[int]($obs.screenshot_width*0.87);y=[int]($obs.screenshot_height*0.84);delivery_mode='background'}
         Start-Sleep -Milliseconds 350
         $hit=Get-Content -LiteralPath $state -Raw -Encoding utf8|ConvertFrom-Json

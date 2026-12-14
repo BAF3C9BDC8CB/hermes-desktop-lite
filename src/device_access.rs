@@ -18,6 +18,9 @@ use uuid::Uuid;
 #[cfg(windows)]
 #[path = "work_panel.rs"]
 mod work_panel;
+#[cfg(windows)]
+#[path = "event_channels.rs"]
+pub(super) mod event_channels;
 
 type Sender = mpsc::UnboundedSender<Outgoing>;
 struct Grant {
@@ -336,6 +339,10 @@ impl Desktop {
             self.settings.device_id = Uuid::new_v4().to_string();
         }
         self.persist(cx);
+        #[cfg(windows)]
+        if mode == DeviceMode::Off {
+            self.events.revoke_all();
+        }
         self.device_connected(true);
         cx.notify();
     }
@@ -564,7 +571,9 @@ impl Desktop {
                 }
             }
         } else {
-            None
+            // A script can invoke the helper indirectly. Inherit only the current
+            // owner's already-live binding, without opening a screen for a terminal.
+            self.device.work.as_ref().and_then(|w| w.inherited_route(session))
         };
         #[cfg(windows)]
         if screen && self.device.stopped.contains(session) {
@@ -609,8 +618,12 @@ impl Desktop {
             },
         );
         let epoch = self.device.epoch;
+        #[cfg(windows)]
+        let endpoint = self.event_endpoint(session, field(p,"profile"), cx);
         let job = self.runtime.spawn(device_exec::run(
             host, script,
+            #[cfg(windows)]
+            endpoint,
             #[cfg(windows)]
             route,
             stop,

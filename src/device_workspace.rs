@@ -72,22 +72,60 @@ pub(crate) fn driver_installed() -> bool {
         .is_ok_and(|id| !id.is_empty())
 }
 
-pub(crate) async fn manage_driver(remove: bool) -> Result<()> {
+pub(crate) async fn close_idle_display() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CMONITORS};
+    // Windows 10 sometimes reattaches an empty virtual monitor at login.
+    // The helper verifies ownership, layout, windows and the worker mutex.
+    if driver_installed() && unsafe { GetSystemMetrics(SM_CMONITORS) } > 1 && dotnet::installed() {
+        let _ = driver_command("--close-idle-display").await;
+    }
+}
+
+async fn driver_command(action: &str) -> Result<std::process::Output> {
     let dir = crate::device_runtime::directory()
         .ok_or_else(|| anyhow::anyhow!("No local runtime directory"))?;
     let exe = dir.join("lite-control.exe");
     tokio::task::spawn_blocking(move || crate::device_runtime::prepare(&dir)).await??;
-    let result = Command::new(exe)
-        .arg(if remove {
-            "driver-uninstall"
-        } else {
-            "driver-install"
-        })
+    let output = Command::new(exe)
+        .arg(action)
         .creation_flags(0x0800_0000)
         .env("DOTNET_DISABLE_GUI_ERRORS", "1")
         .stdin(Stdio::null())
-        .output()
-        .await?;
+        .kill_on_drop(true)
+        .output();
+    let timeout = if action == "diagnose" { 15 } else { 180 };
+    Ok(tokio::time::timeout(Duration::from_secs(timeout), output).await??)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DisplayAction {
+    Diagnose,
+    Restart,
+    Repair,
+}
+
+pub(crate) async fn display_report(action: DisplayAction) -> Result<Value> {
+    let result = driver_command(match action {
+        DisplayAction::Diagnose => "diagnose",
+        DisplayAction::Restart => "driver-restart",
+        DisplayAction::Repair => "driver-repair",
+    })
+    .await?;
+    let mut reply: Value = serde_json::from_slice(&result.stdout)?;
+    ensure!(
+        result.status.success() && reply["ok"] == true && reply["diagnostic"]["state"].is_string(),
+        "Display check failed"
+    );
+    Ok(reply["diagnostic"].take())
+}
+
+pub(crate) async fn manage_driver(remove: bool) -> Result<()> {
+    let result = driver_command(if remove {
+        "driver-uninstall"
+    } else {
+        "driver-install"
+    })
+    .await?;
     ensure!(
         result.status.success() && driver_installed() != remove,
         "Work display operation failed"

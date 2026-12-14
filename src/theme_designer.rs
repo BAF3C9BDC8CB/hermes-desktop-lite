@@ -10,12 +10,11 @@ use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 use anyhow::{Context as _, Result, ensure};
 use gpui::{AnyElement, App, Context, Entity, RenderImage, SharedString, Window, div, prelude::*, px};
-use reqwest::Method;
-use serde_json::json;
+use super::bundled_skill::{self,Outcome};
 
 use super::{Desktop, background_view::theme_thumbnail, remote_refs::scoped_path, view::control};
 use crate::{
-    gateway::{Gateway, is_not_found, missing_skill_api},
+    gateway::Gateway,
     i18n::text as tr,
     media::render_encoded_image,
     seasons::Shape,
@@ -26,7 +25,7 @@ use crate::{
 
 pub(super) const SKILL: &str = "lite-theme-designer";
 const TEMPLATE: &str = include_str!("../assets/theme-designer/SKILL.md");
-const CONTENT_API: &str = "api/skills/content";
+
 const FENCE: &str = "hermes-theme";
 const BACKGROUNDS: [&str; 4] = ["background.jpg", "background.jpeg", "background.png", "background.webp"];
 
@@ -79,28 +78,16 @@ pub(super) fn skill_markdown() -> String {
     TEMPLATE.replace("{{SHAPES}}", &shapes).replace("{{EXAMPLES}}", &examples)
 }
 
-/// Installs or updates the skill on the gateway; false when the gateway has
-/// no skill API and the skill must travel in the message.
-async fn ensure_skill(gateway: &Gateway, profile: &str, content: &str) -> Result<bool> {
-    let mut scope = Vec::new();
-    if !profile.is_empty() {
-        scope.push(("profile", profile.to_owned()));
+// Examples depend on the bundled shape and preset catalog. Remember exact generated
+// revisions locally so edits to even one example don't get overwritten on upgrade.
+async fn ensure_skill(gateway:&Gateway,profile:&str,content:&str)->Result<Outcome>{
+    let cache=dirs::data_local_dir().map(|dir|dir.join("HermesDesktopLite/skill-revisions").join(SKILL));
+    if let Some(dir)=&cache && std::fs::create_dir_all(dir).is_ok(){
+        let _=std::fs::write(dir.join(bundled_skill::digest(content)),b"");
     }
-    let mut query = scope.clone();
-    query.push(("name", SKILL.to_owned()));
-    let (method, path) = match gateway.api(Method::GET, CONTENT_API, &query, None).await {
-        Ok(value) if value["content"].as_str().map(str::trim) == Some(content.trim()) => return Ok(true),
-        Ok(_) => (Method::PUT, CONTENT_API),
-        Err(error) if missing_skill_api(&error) => return Ok(false),
-        Err(error) if is_not_found(&error) => (Method::POST, "api/skills"),
-        Err(error) => return Err(error),
-    };
-    let body = json!({"name": SKILL, "content": content, "profile": profile});
-    match gateway.api(method, path, &scope, Some(body)).await {
-        Ok(_) => Ok(true),
-        Err(error) if missing_skill_api(&error) => Ok(false),
-        Err(error) => Err(error),
-    }
+    bundled_skill::ensure_skill(gateway,profile,SKILL,content,|old|{
+        cache.as_ref().is_some_and(|dir|dir.join(bundled_skill::digest(old)).is_file())
+    }).await
 }
 
 /// The folders named in `text`'s `hermes-theme` fences, and the text
@@ -211,7 +198,13 @@ impl Desktop {
                 // The design still starts with the skill sent inline; the
                 // banner says why it is not installed.
                 let installed = match outcome {
-                    Ok(installed) => installed,
+                    Ok(Outcome::Disabled) => {
+                        desktop.banner = Some(tr("主题设计技能已禁用").into());
+                        cx.notify();
+                        return;
+                    }
+                    Ok(Outcome::Unavailable) => false,
+                    Ok(Outcome::Customized | Outcome::Preserved | Outcome::Ready) => true,
                     Err(error) => {
                         desktop.banner = Some(format!("{}: {error:#}", tr("主题设计技能安装失败")).into());
                         false

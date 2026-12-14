@@ -13,7 +13,7 @@ internal static class Bridge
     {
         try
         {
-            using var input = JsonDocument.Parse(Console.In.ReadToEnd());
+            using var input = Wire.ReadConsoleJson();
             var a = input.RootElement;
             string Text(JsonElement obj, string key) => obj.ValueKind == JsonValueKind.Object && obj.TryGetProperty(key, out var v) ? v.ToString() : "";
             a.TryGetProperty("target", out var exact);
@@ -34,12 +34,40 @@ internal static class Bridge
             var r = result.RootElement;
             if (r.GetProperty("ok").GetBoolean())
             {
-                if (r.TryGetProperty("reframe", out var flag) && flag.GetBoolean()) Console.Write("reframe");
+                if (r.TryGetProperty("work_screen", out var screen) && screen.GetBoolean()) Console.Write("work-screen");
+                else if (r.TryGetProperty("reframe", out var flag) && flag.GetBoolean()) Console.Write("reframe");
                 return 0;
             }
             return Refuse(Text(r, "code"), Text(r, "error"));
         }
         catch (Exception ex) { return Refuse("work_screen_unavailable", ex.Message); }
+    }
+    internal static async Task<int> Desktop()
+    {
+        try
+        {
+            using var input = Wire.ReadConsoleJson();
+            var req = new Request("desktop", new() { ["session"] = Label ?? throw new Problem("missing_session", "No Lite session") });
+            using var reply = JsonDocument.Parse(await Program.Client(req));
+            var data = reply.RootElement;
+            if (!data.GetProperty("ok").GetBoolean()) return Refuse(data.GetProperty("code").ToString(), data.GetProperty("error").ToString());
+            int width = data.GetProperty("width").GetInt32(), height = data.GetProperty("height").GetInt32();
+            string? path = null;
+            var png = data.GetProperty("png");
+            if (input.RootElement.TryGetProperty("screenshot_out_file", out var name) && name.ValueKind == JsonValueKind.String)
+            {
+                path = Path.GetFullPath(name.GetString()!);
+                Check(!path.StartsWith(@"\\") && !path[2..].Contains(':') && path.EndsWith(".png", StringComparison.OrdinalIgnoreCase),
+                    "invalid_output", "Choose a local PNG file.");
+                using var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                file.Write(png.GetBytesFromBase64());
+            }
+            Console.WriteLine(Wire.Encode(new { ok = true, screen_width = width, screen_height = height,
+                screenshot_width = width, screenshot_height = height, screenshot_file_path = path,
+                screenshot_png_b64 = path == null ? png.GetString() : null, scope = "virtual", coordinate_space = "display_physical_px" }));
+            return 0;
+        }
+        catch (Exception e) { return Refuse("work_screen_capture_failed", e.Message); }
     }
     internal static int Refuse(string code, string detail)
     {
@@ -90,6 +118,8 @@ internal sealed partial class Engine
         bool front = q.Need("front") == "1" || tool is "bring_to_front" or "focus_app" or "activate_app";
         bool exact = int.TryParse(q.Need("pid"), out var pid) && pid > 0;
         nint.TryParse(q.Need("window"), out var h);
+        if (tool == "get_desktop_state" && work != null && routeMode != "main")
+            return new { ok = true, work_screen = true };
         if (strict && (front || q.Need("desktop") == "1" || tool == "get_desktop_state"))
             throw new Problem("work_screen_only", "Use a window-scoped background action on the work display.");
         if (!exact || h == 0 || q.Need("desktop") == "1")
@@ -136,7 +166,7 @@ internal sealed partial class Engine
             {
                 // A display can become available during a long turn. Retry on
                 // a fresh capture, never between observation and input.
-                retryDisplayAfter = Environment.TickCount64 + 5000;
+                retryDisplayAfter = Environment.TickCount64 + (displayFailure == null ? 5000 : 30000);
                 fallback = error is Problem p ? p.Code : "display_unavailable";
             }
         }
@@ -158,6 +188,7 @@ internal sealed partial class Engine
         }
         else
         {
+            if (strict && eligible && displayFailure != null) throw displayFailure;
             Check(!strict && !targets.ContainsKey(h), "work_screen_only",
                 "Work display unavailable or window not moveable. Check the work display and recapture an available window.");
             routeMode = "main";

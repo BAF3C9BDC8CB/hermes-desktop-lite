@@ -22,6 +22,12 @@ for ((i=0; i+1<$#; i++)); do
     fi
 done
 result=
+if [[ $1 == call && ( $2 == get_window_state || $2 == get_desktop_state || $2 == screenshot ) ]]; then
+    if [[ $2 == get_window_state || $3 =~ \"screenshot_out_file\"[[:space:]]*:[[:space:]]*\"/[a-zA-Z]/ ]]; then
+        args[2]=$(printf '%s' "$3" | "$HERMES_LITE_CUA_HELPER" --device-screenshot-args "$2") || exit $?
+        set -- "$1" "$2" "${args[2]}" "${@:4}"
+    fi
+fi
 # Keep the driver's command line and JSON envelope unchanged for the gateway.
 if [[ $1 == call && -n ${LITE_CONTROL_BIN:-} ]]; then
     case $2 in
@@ -43,6 +49,11 @@ if [[ $1 == call && $2 == double_click && $3 == *'"button"'* ]]; then
     args[2]=$(printf '%s' "$3" | "$HERMES_LITE_CUA_HELPER" --device-double-click-args) || exit $?
 fi
 if [[ $1 == call && ( $2 == get_window_state || $2 == get_desktop_state ) ]]; then
+    if [[ $result == work-screen && $2 == get_desktop_state ]]; then
+        set -o pipefail
+        printf '%s' "$3" | "$LITE_CONTROL_BIN" --lite-screen | "$HERMES_LITE_CUA_HELPER" --device-screenshot-result "$3"
+        exit $?
+    fi
     # The driver canonicalizes the PNG name to \\?\C:\...; Hermes subsequently
     # reads that file with Bash utilities. Convert only that JSON string.
     if [[ $result == reframe && -x $HERMES_LITE_CUA_HELPER ]]; then

@@ -9,10 +9,11 @@ $pin = 'ca6a6434ea8469ce08417bf1f639240d7a30352b'
 if ((git -C $source rev-parse HEAD) -ne $pin) { throw "Expected Cua Driver 0.52.0 at $pin" }
 $strokePatch = Join-Path $PSScriptRoot 'cua-stroke.patch'
 git -C $source apply --reverse --check --quiet $strokePatch
-$patches = if ($LASTEXITCODE -ne 0) {
-    @('cua-shared-pointer.patch', 'cua-windows-drag.patch', 'cua-stroke.patch')
+$patches = @()
+if ($LASTEXITCODE -ne 0) {
+    $patches = @('cua-shared-pointer.patch', 'cua-windows-drag.patch', 'cua-stroke.patch')
 }
-foreach ($name in $patches) {
+foreach ($name in ($patches + 'cua-double-click.patch')) {
     $patch = Join-Path $PSScriptRoot $name
     git -C $source apply --reverse --check --quiet $patch
     if ($LASTEXITCODE -ne 0) {

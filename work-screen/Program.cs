@@ -18,14 +18,42 @@ internal static class Program
         if (args is ["--manage-display", var p, var operation] && int.TryParse(p, out int parent))
             return VirtualDisplay.Admin(parent, operation);
         if (args is ["--worker"]) return Worker.Run();
-        Console.InputEncoding = new UTF8Encoding(false);
-        Console.OutputEncoding = new UTF8Encoding(false);
+        // Console code pages are shared with sibling programs in the same shell.
+        if (Console.IsOutputRedirected)
+            Console.SetOut(new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true });
         try
         {
             if (args.Length == 0 || args[0] is "help" or "--help") { Console.WriteLine(Wire.Encode(Request.Help())); return 0; }
+            if (args is ["--window-probe", var host] && int.TryParse(host, out int hostId))
+                return Task.Run(() => WindowProbe.Run(hostId)).GetAwaiter().GetResult();
             if (args is ["--lite-watch", var label, var view]) return Watcher.Run(label, view == "preview");
             if (args is ["--lite-frame", var original]) return WorkFrame.Forward(original).GetAwaiter().GetResult();
             if (args is ["--lite-gate", var tool]) return Bridge.CheckCall(tool).GetAwaiter().GetResult();
+            if (args is ["--lite-screen"]) return Bridge.Desktop().GetAwaiter().GetResult();
+            if (args is ["--close-idle-display"] && Bridge.Label == null)
+                return Worker.CloseIdleDisplay();
+            if (args is ["driver-restart"] or ["driver-repair"])
+            {
+                bool repair = args[0] == "driver-repair";
+                Problem.Check(Bridge.Label == null, "local_only", "Use Lite settings to manage the driver.");
+                Problem.Check(!Worker.Running(), "workspace_busy", "Close the work screen first.");
+                var before = Topology.Diagnose();
+                Problem.Check(repair ? before.CanRepair : before.CanRestart, "restart_unavailable", "Check the work display in Lite settings.");
+                VirtualDisplay.Manage(repair ? "repair" : "restart").GetAwaiter().GetResult();
+                var report = Topology.Diagnose();
+                for (int i = 0; i < 25 && report.State is not ("active" or "ready"); i++)
+                {
+                    Thread.Sleep(400);
+                    report = Topology.Diagnose();
+                }
+                if (report.State == "active" && report.Instance is string restarted && !Worker.Running())
+                {
+                    Topology.Hide(restarted).GetAwaiter().GetResult();
+                    report = Topology.Diagnose();
+                }
+                Console.WriteLine(Wire.Encode(new { ok = true, diagnostic = report }));
+                return 0;
+            }
             if (args is ["driver-install"] or ["driver-uninstall"])
             {
                 Problem.Check(Bridge.Label == null, "local_only", "Use Lite settings to change drivers.");
@@ -33,7 +61,7 @@ internal static class Program
                 bool remove = args[0] == "driver-uninstall";
                 if (remove && VirtualDisplay.Instance is string old) Topology.Hide(old).GetAwaiter().GetResult();
                 bool fresh = VirtualDisplay.Instance == null;
-                VirtualDisplay.Manage(remove).GetAwaiter().GetResult();
+                VirtualDisplay.Manage(remove ? "remove" : "install").GetAwaiter().GetResult();
                 if (!remove && fresh && VirtualDisplay.Instance is string installed)
                 {
                     Thread.Sleep(1100);
@@ -54,6 +82,11 @@ internal static class Program
                     throw new Problem("work_screen_only", "Move the window to the virtual display first");
             }
             request.Validate();
+            if (request.Command == "diagnose")
+            {
+                Console.WriteLine(Wire.Encode(new { ok = true, diagnostic = Topology.Diagnose() }));
+                return 0;
+            }
             if (request.Command == "capture") request.Options["output"] = Path.GetFullPath(request.Need("output"));
             string response = Client(request).GetAwaiter().GetResult();
             using var doc = JsonDocument.Parse(response);
@@ -126,7 +159,7 @@ internal static class Program
         try
         {
             await Wire.Write(pipe, packet, timeout.Token);
-            return await Wire.Read(pipe, (request.Command == "frame" ? 32 : 2) * 1024 * 1024, timeout.Token);
+            return await Wire.Read(pipe, (request.Command is "frame" or "desktop" ? 32 : 2) * 1024 * 1024, timeout.Token);
         }
         catch (Exception e) when (e is IOException or OperationCanceledException)
         {
@@ -140,6 +173,12 @@ internal static class Worker
     internal static readonly string PipeName = $"HermesLiteControl-v2-{Process.GetCurrentProcess().SessionId}-{WindowsIdentity.GetCurrent().User!.Value}";
     private static string MutexName => @"Local\" + PipeName;
     internal static string PauseName(string session) => MutexName + "-pause-" + session;
+    internal static int CloseIdleDisplay()
+    {
+        using var singleton = new Mutex(false, MutexName, out bool first);
+        if (first) Topology.CloseIdleDisplay().GetAwaiter().GetResult();
+        return 0;
+    }
     internal static bool Running()
     {
         if (!Mutex.TryOpenExisting(MutexName, out var mutex)) return false;

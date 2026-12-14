@@ -105,6 +105,10 @@ pub(super) struct SettingsView {
     _control_subscription: Subscription,
     #[cfg(windows)]
     pub work_setup: crate::device_workspace::dotnet::Setup,
+    #[cfg(windows)]
+    pub display_report: Option<serde_json::Value>,
+    #[cfg(windows)]
+    pub display_checking: bool,
 }
 
 impl SettingsView {
@@ -159,6 +163,10 @@ impl SettingsView {
             _control_subscription: control_subscription,
             #[cfg(windows)]
             work_setup: crate::device_workspace::dotnet::Setup::detect(),
+            #[cfg(windows)]
+            display_report: None,
+            #[cfg(windows)]
+            display_checking: false,
         }
     }
 }
@@ -261,6 +269,7 @@ impl Desktop {
         }
         #[cfg(windows)]
         if page == SettingsPage::ComputerUse && !self.settings_view.work_setup.busy() {
+            self.settings_view.display_report = None;
             self.settings_view.work_setup = crate::device_workspace::dotnet::Setup::detect();
         }
         self.settings_view.page = page;

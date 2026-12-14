@@ -147,6 +147,7 @@ async fn collect(
 pub(crate) async fn run(
     host: std::sync::Arc<Host>,
     script: Script,
+    #[cfg(windows)] endpoint: Option<String>,
     #[cfg(windows)] route: Option<crate::device_workspace::Route>,
     mut cancel: oneshot::Receiver<()>,
 ) -> Result<Value> {
@@ -163,7 +164,13 @@ pub(crate) async fn run(
     let mut cmd = Command::new(shell);
     host.environment(&mut cmd);
     #[cfg(windows)]
+    if let Some(id) = endpoint {
+        cmd.env(crate::local_events::ENV, id);
+        cmd.env("HERMES_LITE_EVENT_CLIENT", std::env::current_exe()?);
+    }
+    #[cfg(windows)]
     if let Some(route) = route {
+        cmd.env("HERMES_LITE_SCOPED_CONTROL", &route.exe);
         route.configure(&mut cmd);
     }
     // Stage the shell before attaching its process tree. No requested code runs before the gate opens.
@@ -182,6 +189,11 @@ if [ -n "${LITE_CONTROL_BIN:-}" ]; then
     export -f lite-control
 fi
 # The gateway can source an older terminal snapshot in its command.
+if [ -n "${HERMES_LITE_EVENT_ENDPOINT:-}" ]; then
+    function lite-event { "$HERMES_LITE_EVENT_CLIENT" --lite-event "$@"; }
+    export -f lite-event
+fi
+readonly HERMES_LITE_EVENT_CLIENT HERMES_LITE_EVENT_ENDPOINT HERMES_LITE_SCOPED_CONTROL
 # This execution's binding must survive it, including a change back to main mode.
 if [ -n "${HERMES_LITE_CUA_SHIM:-}" ]; then
     readonly LITE_CONTROL_SESSION LITE_CONTROL_SCOPED LITE_CONTROL_PARENT LITE_CONTROL_BIN LITE_CONTROL_MODE

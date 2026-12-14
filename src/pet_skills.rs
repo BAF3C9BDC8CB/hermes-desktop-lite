@@ -1,19 +1,13 @@
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Result, ensure};
+use super::bundled_skill::{self, Outcome};
+use anyhow::Result;
 use gpui::Context;
-use reqwest::Method;
-use serde_json::json;
 
 use super::Desktop;
-use crate::{
-    gateway::{Gateway, is_not_found, missing_skill_api},
-    pet::BRAIN_PROFILE,
-    pet_games, pet_mind,
-};
+use crate::{gateway::Gateway, pet::BRAIN_PROFILE, pet_games, pet_mind};
 
 const RETRY: Duration = Duration::from_secs(60);
-const CONTENT_API: &str = "api/skills/content";
 
 #[derive(Clone, Copy)]
 pub(super) enum PetSkill {
@@ -34,6 +28,7 @@ impl PetSkill {
 enum Status {
     Installed,
     UseAttachment,
+    Preserved,
 }
 
 #[derive(Default)]
@@ -80,7 +75,9 @@ impl SkillSync {
         paths: &std::collections::BTreeMap<String, String>,
     ) {
         use crate::session::Row;
-        if self.evolution.status != Some(Status::UseAttachment) && self.games.status != Some(Status::UseAttachment) {
+        if self.evolution.status != Some(Status::UseAttachment)
+            && self.games.status != Some(Status::UseAttachment)
+        {
             return;
         }
         // A skill_view receipt can confirm a release even on a gateway whose
@@ -154,69 +151,63 @@ fn version(content: &str) -> Option<(u32, u32, u32)> {
 }
 
 /// `content` is the bundled skill with the pets' folder spelled out.
-async fn ensure_installed(gateway: &Gateway, skill: PetSkill, content: &str) -> Result<Status> {
+async fn ensure_installed(
+    gateway: &Gateway,
+    skill: PetSkill,
+    content: &str,
+    root: &str,
+) -> Result<Status> {
     let (name, bundled) = skill.definition();
-    let release = version(bundled).context("Bundled skill is missing its release version")?;
-    let query = [("name", name.to_owned()), ("profile", BRAIN_PROFILE.to_owned())];
-    let installed = gateway.api(Method::GET, CONTENT_API, &query, None).await;
-    let (method, path) = match installed {
-        Ok(value) => {
-            let content = value["content"].as_str().context("Missing skill content")?;
-            if version(content).is_some_and(|installed| installed >= release) {
-                return Ok(Status::Installed);
-            }
-            (Method::PUT, CONTENT_API)
-        }
-        Err(error) if missing_skill_api(&error) => return Ok(Status::UseAttachment),
-        Err(error) if is_not_found(&error) => (Method::POST, "api/skills"),
-        Err(error) => return Err(error),
-    };
-    let written = gateway
-        .api(
-            method,
-            path,
-            &[("profile", BRAIN_PROFILE.to_owned())],
-            Some(json!({
-                "name": name,
-                "content": content,
-                "profile": BRAIN_PROFILE,
-            })),
-        )
-        .await;
-    if written.as_ref().is_err_and(missing_skill_api) {
-        return Ok(Status::UseAttachment);
-    }
-    // A concurrent create may have won. On an update, preserve the write error.
-    if path == CONTENT_API {
-        written?;
-    }
-    // Another Lite can create the skill between our read and write.
-    let confirmed = gateway.api(Method::GET, CONTENT_API, &query, None).await?;
-    ensure!(
-        confirmed["content"]
-            .as_str()
-            .and_then(version)
-            .is_some_and(|installed| installed >= release),
-        "Pet skill installation not confirmed"
-    );
-    Ok(Status::Installed)
+    let state = bundled_skill::ensure_skill(gateway, BRAIN_PROFILE, name, content, |raw| {
+        let old = raw
+            .replace(root, "$HERMES_HOME/pets")
+            .replace("~/.hermes/pets", "$HERMES_HOME/pets");
+        let hashes: &[&str] = match skill {
+            PetSkill::Games => &[
+                "e6109a72f767fb5b38c12189b494c182cbc28c6340e542f9ae52cd35688094c8",
+                "157d7f165b5b11e364c5b95038a059bced6a2d72efaedd53c5f948870df87114",
+                "a36a12725928825c713b9623484fdd68ec98d31fef35a274abc0eee670412b10",
+            ],
+            PetSkill::Evolution => &[
+                "3d036cbd24b7c11c5cef56ca3dd7b4c33cec1f6b0879ec8fdad37fed089940c3",
+                "700f7c8e4c3c2f016efd4b2053a3a7e4a546f49a92fe4c19de8671640e053ade",
+                "6396acedb5deda73967db4d7affe0fc046f9572d77511797e2ba9cb45318243e",
+            ],
+        };
+        bundled_skill::normalized(&old) == bundled_skill::normalized(bundled)
+            || hashes.contains(&bundled_skill::digest(&old).as_str())
+    })
+    .await?;
+    Ok(match state {
+        Outcome::Unavailable => Status::UseAttachment,
+        Outcome::Ready | Outcome::Customized | Outcome::Preserved => Status::Installed,
+        Outcome::Disabled => Status::Preserved,
+    })
 }
 
 impl Desktop {
     pub(super) fn pet_check_skill(&mut self, skill: PetSkill, cx: &mut Context<Self>) {
         let brain_home = self.pet.brain_home.path.clone();
         let content = self.pet_paths(skill.definition().1);
+        let root = self.pet_pets_root();
         let check = self.pet.skills.check(skill);
-        if check.status == Some(Status::Installed)
-            || check.checking
-            || check.started.is_some_and(|at| at.elapsed() < RETRY)
+        if check.checking
+            || check.started.is_some_and(|at| {
+                at.elapsed()
+                    < if check.status == Some(Status::Installed) {
+                        Duration::from_secs(900)
+                    } else {
+                        RETRY
+                    }
+            })
         {
             return;
         }
-        let Some(gateway) = self.gateway.clone() else { return };
+        let Some(gateway) = self.gateway.clone() else {
+            return;
+        };
         check.started = Some(Instant::now());
         check.checking = true;
-        let legacy = check.status == Some(Status::UseAttachment);
         let (name, bundled) = skill.definition();
         let path = check
             .installed_path
@@ -224,8 +215,9 @@ impl Desktop {
             .or_else(|| Some(format!("{}/skills/{name}/SKILL.md", brain_home?)));
         let epoch = self.pet.connection_epoch;
         let job = self.runtime.spawn(async move {
-            if !legacy && ensure_installed(&gateway, skill, &content).await? == Status::Installed {
-                return Ok(Status::Installed);
+            let status = ensure_installed(&gateway, skill, &content, &root).await?;
+            if status != Status::UseAttachment {
+                return Ok(status);
             }
             if let Some(path) = path
                 && let Ok(Some(content)) = gateway.read_text(&path, BRAIN_PROFILE).await
@@ -242,7 +234,7 @@ impl Desktop {
                 if this.pet.connection_epoch == epoch {
                     let check = this.pet.skills.check(skill);
                     check.checking = false;
-                    if check.status != Some(Status::Installed) && status.is_some() {
+                    if status.is_some() {
                         check.status = status;
                     }
                 }

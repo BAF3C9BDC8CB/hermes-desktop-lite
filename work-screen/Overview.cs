@@ -66,7 +66,7 @@ internal sealed partial class Engine
     async Task<object> DisplayAction(Request q)
     {
         if (q.Command == "observe") return Describe(ObserveDisplay(), null);
-        if (q.Command == "capture") return Capture(q, null);
+        if (q.Command == "capture") return await Capture(q, null);
         var view = overview ?? throw new Problem("stale_observation", "Observe the work display first.");
         Check(q.Need("revision") == view.Revision, "stale_observation", "Observe the work display again.");
         overview = null;

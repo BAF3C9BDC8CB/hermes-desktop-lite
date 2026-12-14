@@ -2,6 +2,8 @@
 
 #[path = "pet_settings/household.rs"]
 mod household;
+#[path = "pet_settings/build.rs"]
+mod build;
 
 use crate::i18n::text as tr;
 
@@ -1027,8 +1029,8 @@ impl Desktop {
             false,
         ));
         let creator = div().py_2().border_t_1().border_color(rgb(0xf0f3f8)).flex().items_center().gap_2();
-        let creator = if self.pet.games.making.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(15 * 60)) {
-            creator.child(div().text_size(px(11.5)).text_color(ink(MUTED)).child(tr("她正在做新游戏，做好了会来邀请你～")))
+        let creator = if let Some(job) = self.pet_game_build() {
+            creator.child(self.pet_build_controls(job, cx))
         } else if let Some(idea) = self.pet.games.idea.clone() {
             creator
                 .child(div().flex_1().child(super::view::text_field(&idea)))
@@ -1139,22 +1141,6 @@ impl Desktop {
         games.child(grid)
     }
 
-    /// Send the typed idea to her brain.
-    fn pet_game_make(&mut self, cx: &mut Context<Self>) {
-        let idea = self.pet.games.idea.as_ref().map(|input| input.read(cx).value().to_string()).unwrap_or_default();
-        let known: Vec<String> = self.pet.games.catalog.iter().map(|game| game.id.clone()).collect();
-        let text = crate::pet_games::make_request(&idea, &self.pet_slug(), &known, is_english());
-        if self.pet_brain_tell(text, Vec::new(), cx) {
-            self.pet.games.idea = None;
-            self.pet.games.making = Some(std::time::Instant::now());
-            self.pet.games.sync.soon();
-            self.pet_say(tr("好！我去做个新游戏～").to_owned(), None, super::pet_controller::BubbleKind::Info);
-        } else {
-            self.pet_say(tr("我现在有点忙，等会儿再让我做吧").to_owned(), None, super::pet_controller::BubbleKind::Info);
-        }
-        self.pet_repaint(cx);
-    }
-
     /// The owner changed a habit here: it spreads to the other devices, and
     /// the brain hears about it in its next report.
     fn pet_edit_habit(&mut self, id: &str, change: impl FnOnce(&mut crate::pet_rules::MoveRule), cx: &mut Context<Self>) {
@@ -1187,6 +1173,7 @@ impl Desktop {
                 parts.push(format_text!("模型 {model}", "Model {model}"));
             }
             parts.push(match last {
+                _ if brain.report_secs == 0 => tr("自动汇报已关闭").to_owned(),
                 Some(last) => format_text!("上次汇报 {last}", "Last report {last}"),
                 None => tr("本次启动还没汇报").to_owned(),
             });
@@ -1199,7 +1186,7 @@ impl Desktop {
             card(tr("大脑"), None)
                 .child(row(
                     tr("宠物大脑"),
-                    Some(tr("在专用的 lite-pet 配置档案里有一个属于它的 Hermes 会话：思考、聊天、记住你，快速提问也问它。")),
+                    Some(tr("它有自己的会话，可以和你聊天、记住你的喜好，回答快速提问。")),
                     Switch::new("pet-set-brain").small().checked(brain.enabled).on_click(cx.listener(|this, checked: &bool, _, cx| {
                         this.settings.display.pet.brain.enabled = *checked;
                         this.persist(cx);
@@ -1220,7 +1207,7 @@ impl Desktop {
                             bar.child(control("pet-open-brain", tr("打开会话")).on_click(cx.listener(|this, _, window, cx| {
                                 this.pet_open_brain(window, cx);
                             })))
-                            .child(control("pet-reset-brain", tr("重置")).on_click(cx.listener(|this, _, _, cx| this.pet_reset_brain(cx))))
+                            .child(control("pet-reset-brain", tr("重置")).on_click(cx.listener(|this, _, window, cx| this.pet_confirm_brain_reset(window, cx))))
                         }),
                 )
                 .child(
@@ -1268,7 +1255,7 @@ impl Desktop {
                 })))
         };
         cards.push(
-            card(tr("它能感知"), Some(tr("全部只在这台电脑上收集，按间隔汇总后发给它").into()))
+            card(tr("它能感知"), Some(if brain.report_secs == 0 { tr("自动汇报已关闭") } else { tr("全部只在这台电脑上收集，按间隔汇总后发给它") }.into()))
                 .child(
                     div()
                         .py_3()
@@ -1284,23 +1271,27 @@ impl Desktop {
         );
         let now = chrono::Utc::now().timestamp();
         let evolved = soul.map_or(0, |soul| soul.evolutions_this_month(now));
-        let mut rhythm = card(tr("节奏"), Some(tr("间隔越长越省模型调用").into())).child(row(
-            tr("汇报间隔"),
-            Some(tr("两次给它发消息之间至少隔多久；主人回来、出错等紧急的事会提前。")),
-            segments(
-                "pet-set-cooldown",
-                [(60u32, tr("1 分钟")), (120, tr("2 分钟")), (300, tr("5 分钟")), (900, tr("15 分钟"))],
-                brain.report_secs,
-                |this, secs, _, cx| {
-                    this.settings.display.pet.brain.report_secs = secs;
-                    this.persist(cx);
-                    cx.notify();
-                },
-                cx,
-            ),
-            false,
-        ));
-        if brain.screenshot {
+        let mut rhythm = card(tr("节奏"), None).child(
+            div().py_3().flex().flex_wrap().items_center().justify_between().gap_2()
+                .child(div().text_size(px(12.5)).text_color(ink(TITLE)).child(tr("自动汇报")))
+                .child(segments(
+                    "pet-set-cooldown",
+                    [(0u32, tr("关闭")), (60, tr("1 分钟")), (120, tr("2 分钟")), (300, tr("5 分钟")),
+                     (900, tr("15 分钟")), (1800, tr("30 分钟")), (3600, tr("60 分钟"))],
+                    brain.report_secs,
+                    |this, secs, _, _| {
+                        this.settings.display.pet.brain.report_secs = secs;
+                        if secs == 0 { this.pet.brain.discard_reports(); }
+                    },
+                    cx,
+                ))
+                .child(div().w_full().text_size(px(11.)).text_color(ink(MUTED)).child(if brain.report_secs == 0 {
+                    tr("已暂停感知汇报和截屏，仍可聊天、教动作和制作游戏。")
+                } else {
+                    tr("有新动态时才汇报，紧急事件可提前。长任务结束后等待 2 分钟。")
+                })),
+        );
+        if brain.screenshot && brain.report_secs != 0 {
             rhythm = rhythm.child(row(
                 tr("看屏幕的频率"),
                 Some(tr("切到新窗口一会儿后看一眼，同一窗口待久了偶尔随机瞄一下；画面没变化就不发。每次汇报最多带 3 张。")),

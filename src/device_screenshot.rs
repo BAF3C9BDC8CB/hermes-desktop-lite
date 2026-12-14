@@ -10,6 +10,82 @@ use std::{
 // Leave room in device.exec's 1 MiB tail buffer for the enclosing shell's output.
 const INLINE_BUDGET: usize = 768 * 1024;
 
+// Older gateways put the device's Bash path inside JSON, where MSYS cannot
+// convert it. Current gateways send a basename relative to the shell cwd.
+fn native_destination(request: &mut Value) {
+    if let Some(path) = request["screenshot_out_file"].as_str()
+        && matches!(path.as_bytes(), [b'/', b'a'..=b'z' | b'A'..=b'Z', b'/', ..])
+    {
+        request["screenshot_out_file"] =
+            Value::String(format!("{}:{}", path[1..2].to_ascii_uppercase(), &path[2..]));
+    }
+}
+
+fn prepare_capture(request: &mut Value, tool: &str) {
+    native_destination(request);
+    // Hermes vision uses a shallow, one-element read whose tree is discarded.
+    // Explicit AX/SOM and snapshot queries keep the original driver contract.
+    if tool == "get_window_state"
+        && request.is_object()
+        && request["include_screenshot"] != false
+        && request.get("include_accessibility_tree").is_none()
+        && request.get("tree_format").is_none()
+        && request.get("query").is_none()
+        && request.get("since").is_none()
+        && request["max_elements"] == 1
+        && request["max_depth"] == 1
+    {
+        request["include_accessibility_tree"] = Value::Bool(false);
+    }
+}
+
+pub(crate) fn convert_request() -> Result<()> {
+    let mut request: Value = serde_json::from_reader(io::stdin().lock())?;
+    prepare_capture(&mut request, &std::env::args().nth(2).unwrap_or_default());
+    serde_json::to_writer(io::stdout().lock(), &request)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn vision_skips_tree_without_overriding_explicit_ax_or_som() {
+        let mut request = serde_json::json!({"max_elements":1,"max_depth":1,"pid":45,"window_id":66});
+        for (key,value) in [
+            ("tree_format", serde_json::json!("elements")),
+            ("include_accessibility_tree",Value::Bool(true)),
+            ("include_screenshot",Value::Bool(false)),
+            ("query",serde_json::json!("button")),
+        ] {
+            let mut explicit=request.clone();
+            explicit[key]=value;
+            let original=explicit.clone();
+            prepare_capture(&mut explicit,"get_window_state");
+            assert_eq!(explicit,original);
+        }
+        prepare_capture(&mut request,"get_window_state");
+        assert_eq!(request["include_accessibility_tree"],false);
+        assert_eq!(request["window_id"],66);
+    }
+    #[test]
+    fn bash_temp_and_native_screenshot_round_trip() {
+        use crate::device_host::shell_path;
+        let native = "D:/测试 User/Temp/shot.png";
+        let shell = shell_path(Path::new(r"\\?\D:\测试 User\Temp\shot.png"));
+        assert_eq!(shell, "/d/测试 User/Temp/shot.png");
+        let mut args = serde_json::json!({"screenshot_out_file":shell,"session":"x"});
+        native_destination(&mut args);
+        assert_eq!(args,serde_json::json!({"screenshot_out_file":native,"session":"x"}));
+        assert_eq!(shell_path(Path::new(r"\\server\share\tmp")), "//server/share/tmp");
+        for path in ["shot.png",native,"//server/share/shot.png","/tmp/shot.png"] {
+            let mut args = serde_json::json!({"screenshot_out_file":path});
+            native_destination(&mut args);
+            assert_eq!(args["screenshot_out_file"],path);
+        }
+    }
+}
+
 pub(crate) fn forward(request: &str) -> Result<()> {
     let mut bytes = Vec::new();
     let mut input = io::stdin().lock();

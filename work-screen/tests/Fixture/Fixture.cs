@@ -9,6 +9,7 @@ internal sealed class Fixture : Form
     readonly Button button = new() { AccessibleName = "TestButton", Text = "Count" };
     readonly System.Windows.Forms.Timer timer = new() { Interval = 65 };
     readonly StringBuilder posted = new();
+    int penDown, penUp, penMoves;
     int downs, ups, moves, clicks, wheel, changes;
     int minY = int.MaxValue, maxY, lastX, lastY;
     bool dirty = true;
@@ -42,6 +43,13 @@ internal sealed class Fixture : Form
         timer.Tick += (_, _) =>
         {
             if (File.Exists(Path.Combine(folder, "close")) || DateTime.UtcNow > timeout) { Close(); return; }
+            var freeze = Path.Combine(folder, "freeze");
+            if (File.Exists(freeze))
+            {
+                File.Delete(freeze);
+                Thread.Sleep(8000);
+                File.WriteAllText(Path.Combine(folder, "responsive"), "ready");
+            }
             var placement = Path.Combine(folder, "placement");
             if (File.Exists(placement))
             {
@@ -69,6 +77,7 @@ internal sealed class Fixture : Form
                 placement = WindowState.ToString(),
                 edit = edit.Text,
                 posted = posted.ToString(),
+                penDown, penUp, penMoves,
                 changes,
                 downs,
                 ups,
@@ -101,6 +110,14 @@ internal sealed class Fixture : Form
     protected override void WndProc(ref Message m)
     {
         if (m.Msg is 0x21 or 0x24B) { m.Result = 3; return; }
+        if (m.Msg is 0x245 or 0x246 or 0x247)
+        {
+            if (m.Msg == 0x246) penDown++;
+            if (m.Msg == 0x247) penUp++;
+            if (m.Msg == 0x245) penMoves++;
+            dirty = true;
+            return;
+        }
         if (m.Msg == 0x102) { posted.Append((char)(int)m.WParam); dirty = true; return; }
         if (m.Msg is 0x201 or 0x202 or 0x200 or 0x20a)
         {

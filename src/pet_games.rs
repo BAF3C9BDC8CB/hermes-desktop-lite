@@ -506,18 +506,66 @@ pub fn skill_brief(slug: &str, english: bool, install: bool) -> String {
     }
 }
 
-/// The owner asks for a new game (Settings → games).
-pub fn make_request(idea: &str, slug: &str, known: &[String], english: bool) -> String {
-    let known = known.join(", ");
-    if english {
-        let idea = if idea.trim().is_empty() { "anything you think would be fun to play together".to_owned() } else { idea.trim().to_owned() };
-        format!(
-            "Your owner wants you to make a new mini game: {idea}. Make it now with the pet-games skill, in $HERMES_HOME/pets/{slug}/games/<new id>/ (games you already have: {known}). When it's ready, invite your owner with the game field in your <pet> block."
-        )
-    } else {
-        let idea = if idea.trim().is_empty() { "你觉得好玩、适合一起玩的都行".to_owned() } else { idea.trim().to_owned() };
-        format!(
-            "主人想让你做一个新的小游戏：{idea}。请现在按 pet-games 技能做好，放在 $HERMES_HOME/pets/{slug}/games/<新的 id>/（已有的游戏：{known}）。做好后在 <pet> 块里用 game 字段邀请主人来玩。"
-        )
+/// A requested build needs an explicit manifest for its assigned slot.
+/// Legacy games outside this workflow may infer their id from the directory.
+pub fn valid_delivery(manifest: &str, page: &str, id: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(manifest.trim_start_matches('\u{feff}')) else {
+        return false;
+    };
+    value["id"].as_str() == Some(id)
+        && ["name", "name_en"].iter().any(|key| !line(&value,key,16).is_empty())
+        && page.trim_start_matches('\u{feff}').trim_start().starts_with('<')
+}
+
+/// The requested folder is also the correlation key for child events and sync.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct GameBuild {
+    pub id: String,
+    pub session: String,
+    pub started: i64,
+    pub agent: Option<String>,
+}
+
+impl GameBuild {
+    pub fn matches(&self, id: &str, goal: &str) -> bool {
+        self.agent.as_deref() == Some(id) || goal.trim_start().starts_with(&format!("[{}]", self.id))
+    }
+
+    pub fn request(&self, idea: &str, slug: &str, english: bool) -> String {
+        let id = &self.id;
+        let destination = format!("$HERMES_HOME/pets/{slug}/games/{id}/");
+        let idea = idea.trim();
+        if english {
+            let idea = if idea.is_empty() { "surprise me with an original game" } else { idea };
+            format!("Make a new game: {idea}\nUse delegate_task now for one background developer. Start its goal with [{id}] exactly. Pass the full brief, pet-games skill (including the actual skill path or contents), output directory {destination} and required manifest id {id}. Have the child implement and playtest offline in Lite, keep the package under 20 MiB, and publish game.json last. Respect the configured delegation model. Once dispatched, briefly acknowledge and end this turn without polling or inviting. If delegation fails, report the failure, do not start a duplicate. On completion verify the manifest, index.html and assets, then invite with game={id} in your <pet> block only on success.")
+        } else {
+            let idea = if idea.is_empty() { "设计一款适合一起玩的原创游戏" } else { idea };
+            format!("主人想让你制作新游戏：{idea}\n请立即通过 delegate_task 派一名后台游戏开发子代理，goal 必须以 [{id}] 开头。将完整需求、pet-games 技能实际路径或全文、成品目录 {destination} 和清单 id {id} 都交给它。使用已配置的委派模型。请它实现游戏并离线试玩，游戏包小于 20 MiB，最后写入 game.json。派出后简短回应并结束本轮，无需轮询或提前邀请。派发失败请说明原因，勿重复创建。收到完成通知后核实清单、index.html 和资源，确认成功后才在 <pet> 块用 game 字段邀请主人试玩 {id}。")
+        }
+    }
+}
+
+#[cfg(test)]
+mod build_tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_or_unrelated_packages_are_not_deliveries() {
+        let manifest = r#"{"id":"game-a","name":"Tide"}"#;
+        assert!(!valid_delivery(manifest, "", "game-a"));
+        assert!(!valid_delivery(manifest, "<canvas>", "game-b"));
+        assert!(!valid_delivery("{}", "<canvas>", "game-a"));
+        assert!(valid_delivery(manifest, "<!DOCTYPE html><canvas>", "game-a"));
+    }
+
+    #[test]
+    fn only_the_requested_game_or_its_known_worker_matches() {
+        let mut job = GameBuild { id: "game-abc".into(), session: "pet".into(), started: 0, agent: None };
+        assert!(job.matches("worker", "[game-abc] design"));
+        assert!(!job.matches("other", "[game-abcd] design"));
+        assert!(!job.matches("other", "review [game-abc]"));
+        job.agent = Some("worker".into());
+        assert!(job.matches("worker", ""));
+        assert!(!job.matches("other", ""));
     }
 }

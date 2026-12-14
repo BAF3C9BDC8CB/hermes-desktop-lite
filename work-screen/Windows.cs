@@ -59,6 +59,17 @@ internal static class Win
     }
     internal static object Box(Rectangle r) => new { x = r.X, y = r.Y, width = r.Width, height = r.Height };
     internal static string DisplayId(Screen screen) => screen.DeviceName.Replace(@"\\.\", "", StringComparison.Ordinal);
+    internal static bool EmptyDisplay(Screen screen)
+    {
+        // Skip shell surfaces but leave even a small user window alone.
+        return EnumWindows((h, _) =>
+        {
+            if (!IsWindowVisible(h) || Screen.FromHandle(h).DeviceName != screen.DeviceName) return true;
+            if (Class(h) is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd" or "PerryShadowWnd")
+                return true;
+            return DwmGetWindowAttribute(h, 14, out var cloaked, 4) == 0 && cloaked != 0;
+        }, 0);
+    }
     internal static bool Usable(nint h)
     {
         if (GetPropW(h, "HermesLite.WorkPreview") != 0) return false;
@@ -157,7 +168,10 @@ internal record Layout(Rectangle Bounds, Rectangle Client, Size Logical, uint Dp
 internal sealed class Target : IDisposable
 {
     readonly Process owner;
-    readonly string marker = "ScreenLab-" + Guid.NewGuid().ToString("N");
+    readonly string marker;
+    readonly bool ownsMarker;
+    internal string Marker => marker;
+    internal WindowProbe? Probe;
     readonly Rectangle original;
     readonly Win.Placement placement;
     readonly bool minimized, maximized;
@@ -169,8 +183,10 @@ internal sealed class Target : IDisposable
     internal string? Revision { get; private set; }
     internal long Generation { get; private set; }
     internal readonly Dictionary<int, Field> Fields = [];
-    internal Target(int pid, nint h)
+    internal Target(int pid, nint h, string? existingMarker = null)
     {
+        ownsMarker = existingMarker == null;
+        marker = existingMarker ?? "ScreenLab-" + Guid.NewGuid().ToString("N");
         Check(Pid(h) == pid && pid > 0 && pid != Environment.ProcessId && Win.Usable(h),
             "invalid_target", "Expected an existing visible top-level window and matching PID");
         H = h; Id = pid; owner = Process.GetProcessById(pid);
@@ -183,7 +199,8 @@ internal sealed class Target : IDisposable
             placement = Win.SavedPlacement(h);
             minimized = IsIconic(h);
             maximized = IsZoomed(h);
-            Check(Pid(h) == pid && Win.SetPropW(h, marker, 1), "target_denied", "Cannot bind target at this integrity level");
+            Check(Pid(h) == pid && (ownsMarker ? Win.SetPropW(h, marker, 1) : Win.GetPropW(h, marker) == 1),
+                "target_denied", "Cannot bind target at this integrity level");
         }
         catch { owner.Dispose(); throw; }
     }
@@ -209,7 +226,7 @@ internal sealed class Target : IDisposable
         generation = Generation,
         foreground = GetForegroundWindow() == H
     };
-    internal void Invalidate() { Generation++; Revision = null; Fields.Clear(); }
+    internal void Invalidate() { Generation++; Revision = null; Fields.Clear(); Probe?.Dispose(); Probe = null; }
     internal bool Refresh()
     {
         Valid();
@@ -318,5 +335,5 @@ internal sealed class Target : IDisposable
         Check(!Live || Bounds(H) == dest, "restore_failed", "Check window placement");
         Moved = false;
     }
-    public void Dispose() { if (Live) Win.RemovePropW(H, marker); owner.Dispose(); }
+    public void Dispose() { Invalidate(); if (ownsMarker && Live) Win.RemovePropW(H, marker); owner.Dispose(); }
 }

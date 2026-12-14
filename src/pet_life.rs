@@ -453,6 +453,8 @@ pub struct PetSoul {
     pub behaviors: crate::pet_behavior::Catalog,
     /// The habits as the brain last heard them, so changes are passed on.
     pub rules_told: String,
+    /// A request made on this device, kept across reconnects.
+    pub game_build: Option<crate::pet_games::GameBuild>,
     /// Games played on this device, by game id (with each game's own saved record).
     pub games: std::collections::BTreeMap<String, crate::pet_games::GameStats>,
     /// The games she can invite to, as the brain last heard them.
@@ -722,7 +724,7 @@ impl Default for BrainPrefs {
             window: true,
             screenshot: true,
             evolve: true,
-            report_secs: 300,
+            report_secs: 900,
             glance_pace: GlancePace::Normal,
             evolve_cap: 0,
         }

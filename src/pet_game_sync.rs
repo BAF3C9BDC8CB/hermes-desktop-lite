@@ -308,12 +308,19 @@ impl Desktop {
         remote.retain(|game| fetched.present.contains(&game.id) && !fetched.gone.contains(&game.id));
         for (folder, manifest, page, files, stamp) in fetched.changed {
             let Some(mut game) = Game::parse(&manifest, Arc::from(page.as_str()), &folder, false) else { continue };
+            if self.pet_game_build().is_some_and(|job| job.id == game.id || job.id == folder)
+                && (game.id != folder || !pet_games::valid_delivery(&manifest, &page, &folder)) {
+                continue;
+            }
             game.stamp = stamp;
             if let Some(dir) = &dir {
                 let target = dir.join(&game.id);
                 match store_folder(&target, &manifest, &page, &files, &game.stamp) {
                     Ok(()) => game.folder = Some(target),
-                    Err(error) => eprintln!("pet game {} not cached: {error:#}", game.id),
+                    Err(error) => {
+                        eprintln!("pet game {} not cached: {error:#}", game.id);
+                        continue;
+                    }
                 }
             }
             remote.retain(|known| known.id != game.id);
@@ -329,9 +336,6 @@ impl Desktop {
                     let _ = std::fs::remove_dir_all(entry.path());
                 }
             }
-        }
-        if remote.iter().any(|game| self.pet.games.making.is_some() && !self.pet.games.remote.iter().any(|known| known.id == game.id)) {
-            self.pet.games.making = None;
         }
         self.pet.games.remote = remote;
         self.pet_games_rebuild();

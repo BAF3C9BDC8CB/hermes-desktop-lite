@@ -200,6 +200,13 @@ impl Desktop {
                 panel.notice = None;
             }
             Ok(Reply::Toggled) => {
+                #[cfg(windows)]
+                if key=="lite-desktop-control" {
+                    self.device.skills.invalidate(&panel.profile);
+                }
+                if panel.profile==crate::pet::BRAIN_PROFILE && matches!(key.as_str(),"pet-evolution"|"pet-games") {
+                    self.pet.skills=Default::default();
+                }
                 if let Action::Toggle(enabled) = action
                     && let Some(row) = panel.rows.iter_mut().flatten().find(|row| row.name == key)
                 {

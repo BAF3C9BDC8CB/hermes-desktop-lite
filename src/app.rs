@@ -178,6 +178,8 @@ mod gateway_panel;
 use gateway_panel::GatewayPanel;
 #[path = "device_access.rs"]
 mod device_access;
+#[path = "bundled_skill.rs"]
+mod bundled_skill;
 #[cfg(windows)]
 #[path = "work_skill.rs"]
 mod work_skill;
@@ -270,6 +272,10 @@ enum Call {
     GatewayInference,
     VoiceWake(voice_wake::Request),
     WakeFeed(tokio::sync::oneshot::Sender<bool>),
+    #[cfg(windows)]
+    LocalEvent(String, String),
+    #[cfg(windows)]
+    EventCorrection(String, Vec<String>, u64),
     SetVoiceEngine(String, crate::voice::VoiceEngine),
     Rewrite(String, String),
     SlashSuggestions(Lookup),
@@ -376,6 +382,8 @@ pub struct Desktop {
     login_url: Option<String>,
     gateway_panel: GatewayPanel,
     device: device_access::DeviceAccess,
+    #[cfg(windows)]
+    events: device_access::event_channels::Channels,
     sidebar_open: bool,
     pane_resize: Option<PaneResize>,
     #[cfg(target_os = "linux")]
@@ -559,6 +567,8 @@ impl Desktop {
             gateway: None,
             connection: None,
             device: Default::default(),
+            #[cfg(windows)]
+            events: Default::default(),
             voice: Default::default(),
             voice_wake: Default::default(),
             out: None,
@@ -768,6 +778,10 @@ impl Desktop {
     }
 
     fn restart(&mut self, gateway: Gateway, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        if self.gateway.as_ref().is_some_and(|old| !old.uses_same_connection(&gateway)) {
+            self.events = Default::default();
+        }
         self.agents.screens = Default::default();
         self.device_connected(false);
         self.pet_prepare_connection(cx);
@@ -1521,6 +1535,19 @@ impl Desktop {
         let id = self.request_id;
         let mut frame = json!({"jsonrpc":"2.0","id":id,"method":method});
         frame["params"] = params;
+        #[cfg(windows)]
+        if let Call::Create { profile, .. } = &action
+            && let Some(mut ready) = self.device.skills.pending(profile)
+        {
+            // Reserve the pending slot immediately so a second Send cannot create a duplicate.
+            let out = out.clone();
+            self.pending.insert(id, action);
+            self.runtime.spawn(async move {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), ready.changed()).await;
+                let _ = out.send(Outgoing { message: frame, attachment });
+            });
+            return true;
+        }
         if out
             .send(Outgoing {
                 message: frame,
@@ -1654,6 +1681,10 @@ impl Desktop {
                     })
                     .map(|(key, _)| key.clone())
                     .collect();
+                #[cfg(windows)]
+                let event_keys = self.reconnect_events(cx);
+                #[cfg(windows)]
+                keys.extend(event_keys.iter().cloned());
                 if let Some(workspace) = self.workspace() {
                     keys.extend(workspace.followups.keys().cloned());
                     keys.sort();
@@ -1668,6 +1699,11 @@ impl Desktop {
                     self.prefetch_history(&key, cx);
                 }
                 for key in keys {
+                    #[cfg(windows)]
+                    if event_keys.contains(&key) {
+                        self.attach(&key, true);
+                        continue;
+                    }
                     self.attach(&key, false);
                 }
             }
@@ -1827,6 +1863,10 @@ impl Desktop {
             Call::GatewayInference => self.finish_gateway_inference(None),
             Call::VoiceWake(request) => self.voice_wake_lost(request),
             Call::WakeFeed(ack) => { let _ = ack.send(false); }
+            #[cfg(windows)]
+            Call::LocalEvent(sid, batch) => self.events.receipt(&sid,&batch,false),
+            #[cfg(windows)]
+            Call::EventCorrection(sid, ids, _) => self.events.corrected(&sid,&ids,busy_input::Correction::Unknown),
             Call::SetVoiceEngine(profile, _) => self.voice_engine_lost(&profile),
             Call::AttachFile(key, job, staged, cancel) => {
                 if cancel.is_cancelled() {
@@ -2194,6 +2234,32 @@ impl Desktop {
             Call::Screen(request) => self.screen_response(request, response, error, cx),
             Call::VoiceWake(request) => self.voice_wake_result(request, response, error, cx),
             Call::WakeFeed(ack) => { let _ = ack.send(error.is_none() && response["fed"] == true); }
+            #[cfg(windows)]
+            Call::EventCorrection(sid,ids,generation) => {
+                let result = if response["execution_generation"].as_u64().is_some_and(|g|g!=generation) {
+                    busy_input::Correction::Unknown
+                } else {
+                    busy_input::correction_result(response,error)
+                };
+                self.events.corrected(&sid,&ids,result);
+                if result == busy_input::Correction::Delivered {
+                    let key = self.aliases.get(&sid).cloned().unwrap_or_else(|| sid.clone());
+                    if let Some(session) = self.sessions.get_mut(&key)
+                        && session.runtime == sid && session.running && session.generation == generation
+                        && let Some(text) = response["text"].as_str()
+                    {
+                        session.accept_correction(text);
+                        self.attach(&key, true);
+                    }
+                }
+                cx.notify();
+            }
+            #[cfg(windows)]
+            Call::LocalEvent(sid, batch) => {
+                let accepted = error.is_none() && response["ref"]["session_id"] == sid
+                    && response["admission_id"].is_string() && response["status"].is_string();
+                self.events.receipt(&sid,&batch,accepted);
+            }
             Call::SetVoiceEngine(profile, engine) => self.voice_engine_saved(&profile, engine, error, cx),
             Call::CronInbox(request) => self.finish_inbox_request(request, response, error, cx),
             Call::WorkStatus(request) => self.finish_work(request, response, error),
@@ -2477,6 +2543,8 @@ impl Desktop {
         session.replace_snapshot(response, self.canonical, keep);
         if old_runtime != session.runtime && !old_runtime.is_empty() {
             #[cfg(windows)]
+            self.events.remove(&old_runtime);
+            #[cfg(windows)]
             self.device.end_screen_session(&old_runtime, "");
             self.aliases.remove(&old_runtime);
         }
@@ -2656,6 +2724,8 @@ impl Desktop {
                 },
             );
             self.persist(cx);
+            #[cfg(windows)]
+            self.sync_profile_skill(&profile, cx);
             self.create_chat(draft, request, profile, launch, false);
             cx.notify();
             return;

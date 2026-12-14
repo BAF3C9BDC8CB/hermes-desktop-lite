@@ -152,6 +152,12 @@ impl Desktop {
                 (left.name != serving, &left.name).cmp(&(right.name != serving, &right.name))
             });
             let _ = view.update_in(cx, |this, window, cx| {
+                #[cfg(windows)]
+                for old in &this.profiles.entries {
+                    if !entries.iter().any(|p|p.name == old.name && p.path == old.path && p.skill_count == old.skill_count) {
+                        this.device.skills.invalidate(&old.name);
+                    }
+                }
                 this.profiles.entries = entries;
                 let serving_changed = this.profiles.serving != serving;
                 this.terminals.resolve_serving_profile(&serving);
@@ -432,6 +438,10 @@ impl Desktop {
     ) {
         let serving = self.profiles.serving.clone();
         let owns = |profile: &str| profile == old || (profile.is_empty() && old == serving);
+        #[cfg(windows)]
+        self.device.skills.invalidate(old);
+        #[cfg(windows)]
+        self.events.forget(old);
         let sessions: std::collections::HashSet<_> = self
             .sessions
             .iter()

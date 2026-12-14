@@ -6,6 +6,9 @@
 //! normal session: the owner can open it, chat with the pet, switch its
 //! model, or see exactly what it was told.
 
+#[path = "pet_brain/reports.rs"]
+mod reports;
+
 use crate::i18n::text as tr;
 
 use std::{
@@ -79,6 +82,9 @@ pub(super) struct Brain {
     urgent: bool,
     dropped: usize,
     last_sent: Option<Instant>,
+    last_report: Option<Instant>,
+    report_after: Option<Instant>,
+    capture_generation: u64,
     creating: Option<String>,
     waiting: Option<Waiting>,
     /// The owner is talking to the pet in its conversation right now.
@@ -134,10 +140,6 @@ pub(super) struct Brain {
 }
 
 impl Brain {
-    pub(super) fn last_report(&self) -> Option<Instant> {
-        self.last_sent
-    }
-
     pub(super) fn thinking(&self) -> bool {
         self.waiting.is_some()
     }
@@ -156,10 +158,12 @@ impl Brain {
         self.teaching.clear();
         self.waiting = None;
         self.owner_turn = false;
-        self.inbox.clear();
+        self.discard_reports();
+        self.last_report = None;
+        self.last_sent = None;
+        self.report_after = None;
         self.asking = false;
         self.game_asking = false;
-        self.persona_dirty = false;
     }
 }
 
@@ -260,36 +264,6 @@ impl Desktop {
             && prefs.souls.get(&self.pet_slug()).is_some_and(|soul| soul.persona.is_some())
     }
 
-    /// Something the pet noticed. Urgent notes are reported sooner.
-    pub(super) fn pet_brain_note(&mut self, text: String, urgent: bool) {
-        if self.pet_brain_inbox(text) {
-            self.pet.brain.noteworthy = true;
-            self.pet.brain.urgent |= urgent;
-        }
-    }
-
-    /// Background noticed in passing (a window switch, a song): it rides
-    /// along with the next report and never earns one quickly by itself.
-    pub(super) fn pet_brain_aside(&mut self, text: String) {
-        self.pet_brain_inbox(text);
-    }
-
-    fn pet_brain_inbox(&mut self, text: String) -> bool {
-        if !self.pet_brain_ready() {
-            return false;
-        }
-        let brain = &mut self.pet.brain;
-        if brain.inbox.last().is_some_and(|(_, last)| *last == text) {
-            return false;
-        }
-        brain.inbox.push((now_label(), text));
-        if brain.inbox.len() > INBOX_CAP {
-            brain.inbox.remove(0);
-            brain.dropped += 1;
-        }
-        true
-    }
-
     fn pet_brain_spoke(&mut self) {
         let soul = self.pet_soul();
         soul.last_said = Some(unix_now());
@@ -298,6 +272,7 @@ impl Desktop {
     }
 
     pub(super) fn pet_brain_persona_changed(&mut self) {
+        if self.settings.display.pet.brain.report_secs == 0 { return; }
         self.pet.brain.persona_dirty = true;
         self.pet.brain.urgent = true;
     }
@@ -321,6 +296,10 @@ impl Desktop {
     }
 
     pub(super) fn pet_brain_offline(&mut self) {
+        if let Some(key) = self.pet_brain_key().map(str::to_owned)
+            && let Some(s) = self.sessions.get_mut(&key) {
+            s.activity.agents_read = false;
+        }
         let brain = &mut self.pet.brain;
         brain.creating = None;
         brain.waiting = None;
@@ -344,7 +323,9 @@ impl Desktop {
         if !self.pet_brain_ready() {
             return;
         }
-        self.pet_brain_senses(cx);
+        if self.settings.display.pet.brain.report_secs != 0 {
+            self.pet_brain_senses(cx);
+        }
         // Skills and conversations go to the brain's own profile: wait for it.
         if !self.pet_brain_home_ready(cx) {
             return;
@@ -370,7 +351,8 @@ impl Desktop {
             return;
         }
         let session = &self.sessions[&key];
-        if session.running || session.submitting || session.loading {
+        if session.running || session.submitting || session.loading || session.uncertain
+            || !session.prompts.is_empty() || !session.queued.is_empty() {
             return;
         }
         let born = self.settings.display.pet.souls.get(&self.pet_slug()).is_some_and(|soul| soul.brain_born);
@@ -378,7 +360,6 @@ impl Desktop {
             self.pet_brain_birth(&key, cx);
             return;
         }
-        if !session.queued.is_empty() { return; }
         let games_attachment = self.pet.skills.needs_attachment(PetSkill::Games);
         let evolution_attachment = evolve && self.pet.skills.needs_attachment(PetSkill::Evolution);
         let send_skill = games_attachment || evolution_attachment;
@@ -389,6 +370,9 @@ impl Desktop {
             }
         }
         if self.pet_household_request(cx) { return; }
+        if !self.pet.brain.reports_allowed(self.settings.display.pet.brain.report_secs, Instant::now()) {
+            return;
+        }
         let level_up = self.pet_brain_level_up();
         let plan = self.pet_routines_needing_habits();
         let family_changed = self.pet_family_brief() != self.pet_soul().household_told;
@@ -573,7 +557,7 @@ impl Desktop {
         Some(path)
     }
 
-    fn pet_games_skill_file(&self) -> Option<PathBuf> {
+    pub(super) fn pet_games_skill_file(&self) -> Option<PathBuf> {
         let dir = std::env::temp_dir().join("hermes-pet-skill");
         std::fs::create_dir_all(&dir).ok()?;
         let path = dir.join("pet-games-SKILL.md");
@@ -838,6 +822,7 @@ impl Desktop {
         }
         if games_skill.is_some() { self.pet.skills.sent_attachment(PetSkill::Games); }
         self.pet_brain_send(key, text, files, cx);
+        self.pet.brain.last_report = self.pet.brain.last_sent;
         self.pet.brain.planning_habits = !plan.is_empty();
     }
 
@@ -1015,7 +1000,9 @@ impl Desktop {
         if let Some(feel) = reply.feel.clone() {
             self.pet_feel(feel);
         }
-        if let Some(invite) = reply.game.clone() {
+        if let Some(invite) = reply.game.clone()
+            && !self.pet_game_build().is_some_and(|job| job.id == invite.game)
+        {
             self.pet_game_invite(invite, true);
         }
     }
@@ -1082,8 +1069,11 @@ impl Desktop {
         }
         // A turn drawing several moves gets a few more minutes per extra move.
         let limit = REPLY_TIMEOUT + Duration::from_secs(180) * brain.teaching.len().saturating_sub(1) as u32;
+        if session.uncertain || session.loading || !session.prompts.is_empty() {
+            return;
+        }
         if brain.waiting.as_ref().is_some_and(|waiting| waiting.since.elapsed() > limit || failed) {
-            brain.waiting = None;
+            brain.finish_turn(Instant::now());
             brain.owner_turn = false;
             brain.asking = false;
             // A drawing that errored or never answered counts as a failure.
@@ -1099,6 +1089,9 @@ impl Desktop {
         if self.pet_brain_key() != Some(key) {
             return;
         }
+        if self.pet_game_build().is_some() {
+            self.pet.games.sync.soon();
+        }
         // Whatever was being drawn is finished (learned) or failed.
         let reply = pet_mind::parse_reply(string(payload,"text"),unix_now());
         let look = self.pet_look();
@@ -1111,7 +1104,7 @@ impl Desktop {
             .or_else(|| payload["submission_id"].as_str())
             .is_some_and(is_question_id) || started_as_question;
         let game_asked = std::mem::take(&mut self.pet.brain.game_asking);
-        self.pet.brain.waiting = None;
+        self.pet.brain.finish_turn(Instant::now());
         if let Some(session) = self.sessions.get(key) {
             self.pet.skills.confirm_attachments(session, &reply.skill_paths);
         }
@@ -1280,6 +1273,7 @@ impl Desktop {
         }
         let (low, high) = pace.peek_minutes();
         brain.next_peek = Some(now + Duration::from_secs(60 * low + (brain.rng.next() * (60 * (high - low)) as f64) as u64));
+        let generation = brain.capture_generation;
         brain.glancing = true;
         brain.glanced_focus = Some(describe.clone());
         let caption = format!("{} · {describe}", now_label());
@@ -1298,6 +1292,11 @@ impl Desktop {
                 brain.glancing = false;
                 brain.last_glance = Some(Instant::now());
                 let Ok((path, fingerprint)) = shot else { return };
+                if generation != brain.capture_generation || !this.settings.display.pet.brain.screenshot
+                    || this.settings.display.pet.brain.report_secs == 0 {
+                    let _ = std::fs::remove_file(path);
+                    return;
+                }
                 if brain.last_fingerprint.is_some_and(|last| pet_senses::difference(last, fingerprint) <= SAME_SCREEN_BITS) {
                     // Nothing new to see.
                     let _ = std::fs::remove_file(path);
@@ -1548,6 +1547,11 @@ impl Desktop {
         soul.brain_born = false;
         self.pet.brain.waiting = None;
         self.pet.brain.owner_turn = false;
+        self.pet.brain.discard_reports();
+        self.pet.brain.last_report = None;
+        self.pet.brain.last_sent = None;
+        self.pet.brain.report_after = None;
+        self.pet_soul().game_build = None;
         self.persist(cx);
         cx.notify();
     }

@@ -59,12 +59,101 @@ impl BusyInputMode {
         }
     }
 
-    pub(super) fn correction(self) -> Option<&'static str> {
+    pub(super) fn correction(
+        self,
+        session: &crate::session::Session,
+        runtime: &str,
+        generation: u64,
+    ) -> Option<&'static str> {
+        if !session.running
+            || !session.prompts.is_empty()
+            || session.runtime != runtime
+            || session.generation != generation
+        {
+            return None;
+        }
         match self {
             Self::Interrupt => Some("session.redirect"),
             Self::Queue => None,
             Self::Steer => Some("session.steer"),
         }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn correction_is_bound_to_the_running_generation() {
+        let mut s = crate::session::Session::default();
+        s.runtime = "chat-a".into();
+        s.generation = 9;
+        s.running = true;
+        for (pref, method) in [
+            ("interrupt", Some("session.redirect")),
+            ("steer", Some("session.steer")),
+            ("queue", None),
+        ] {
+            let mode = BusyInputMode::from_config(pref);
+            assert_eq!(mode.correction(&s, "chat-a", 9), method);
+            assert_eq!(mode.correction(&s, "chat-b", 9), None);
+            assert_eq!(mode.correction(&s, "chat-a", 8), None);
+        }
+        s.running = false;
+        assert_eq!(BusyInputMode::Interrupt.correction(&s, "chat-a", 9), None);
+    }
+    #[test]
+    fn ambiguous_reply_is_not_a_refusal() {
+        for status in ["redirected", "queued", "steered"] {
+            assert_eq!(
+                correction_result(&json!({"status":status}), None),
+                Correction::Delivered
+            );
+        }
+        assert_eq!(
+            correction_result(&json!({"status":"rejected"}), None),
+            Correction::Unknown
+        );
+        assert_eq!(
+            correction_result(&json!({"status":"rejected","delivered":false}), None),
+            Correction::NotDelivered
+        );
+        assert_eq!(
+            correction_result(
+                &json!({}),
+                Some(&json!({"data":{"reason":"stale_generation"}}))
+            ),
+            Correction::NotDelivered
+        );
+        assert_eq!(
+            correction_result(&json!({}), Some(&json!({"message":"timeout"}))),
+            Correction::Unknown
+        );
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Correction {
+    Delivered,
+    NotDelivered,
+    Unknown,
+}
+
+pub(super) fn correction_result(
+    response: &serde_json::Value,
+    error: Option<&serde_json::Value>,
+) -> Correction {
+    if let Some(err) = error {
+        return match err["data"]["reason"].as_str() {
+            Some("execution_not_ready" | "unsupported_control" | "stale_generation") => {
+                Correction::NotDelivered
+            }
+            _ => Correction::Unknown,
+        };
+    }
+    match response["status"].as_str() {
+        Some("rejected") if response["delivered"] == false => Correction::NotDelivered,
+        Some("redirected" | "queued" | "steered") => Correction::Delivered,
+        _ => Correction::Unknown,
     }
 }
 
@@ -76,7 +165,7 @@ pub(super) struct BusyInput {
     open: bool,
 }
 
-async fn load_mode(gateway: &Gateway, profile: String) -> Result<BusyInputMode> {
+pub(super) async fn load_mode(gateway: &Gateway, profile: String) -> Result<BusyInputMode> {
     let config = gateway
         .api(Method::GET, "api/config", &[("profile", profile)], None)
         .await?;

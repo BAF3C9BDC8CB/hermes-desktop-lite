@@ -56,16 +56,10 @@ impl Desktop {
             return;
         };
         session.submitting = false;
-        let method = mode.correction();
         if !session.attached || session.loading || session.uncertain {
             return;
         }
-        if let Some(method) = method.filter(|_| {
-            session.running
-                && session.prompts.is_empty()
-                && session.runtime == runtime
-                && session.generation == generation
-        }) {
+        if let Some(method) = mode.correction(session, &runtime, generation) {
             let params = json!({"session_id": runtime, "profile": session.profile,
                 "execution_generation": generation, "text": prepared.text});
             session.submitting = true;
@@ -105,24 +99,14 @@ impl Desktop {
             return;
         };
         session.submitting = false;
-        let refused = error.is_some_and(|err| {
-            matches!(
-                err["data"]["reason"].as_str(),
-                Some("execution_not_ready" | "unsupported_control" | "stale_generation")
-            )
-        }) || error.is_none()
-            && response["status"] == "rejected"
-            && response["delivered"] == false;
-        if refused {
+        use super::busy_input::{Correction, correction_result};
+        let result = correction_result(response, error);
+        if result == Correction::NotDelivered {
             prepared.legacy = false;
             prepared.queued = true;
             self.submit(key, prepared, cx);
-        } else if error.is_none()
-            && (response["voice_stopped"] == true
-                || matches!(
-                    response["status"].as_str(),
-                    Some("redirected" | "queued" | "steered")
-                ))
+        } else if result == Correction::Delivered
+            || (error.is_none() && response["voice_stopped"] == true)
         {
             if session.running && response["voice_stopped"] != true {
                 session.accept_correction(&prepared.text);

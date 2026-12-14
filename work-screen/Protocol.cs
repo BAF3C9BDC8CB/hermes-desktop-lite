@@ -7,6 +7,7 @@ namespace LiteControl;
 internal sealed class Problem(string code, string message) : Exception(message)
 {
     internal string Code { get; } = code;
+    internal object? Diagnostic { get; init; }
     internal static void Check(bool ok, string code, string message)
     {
         if (!ok) throw new Problem(code, message);
@@ -16,15 +17,17 @@ internal sealed class Problem(string code, string message) : Exception(message)
 internal sealed record Request(string Command, Dictionary<string, string> Options)
 {
     internal const int Limit = 32768;
-    internal const string Version = "2.0.10";
+    internal const string Version = "2.0.15";
     static readonly Dictionary<string, string> Grammar = new()
     {
         ["gate"] = "tool pid window strict front desktop",
+        ["desktop"] = "",
         ["frame"] = "pid window x y w h width height",
         ["takeback"] = "",
         ["return-all"] = "",
         ["peek"] = "",
         ["status"] = "",
+        ["diagnose"] = "",
         ["displays"] = "",
         ["windows"] = "app titles",
         ["start"] = "virtual",
@@ -42,8 +45,8 @@ internal sealed record Request(string Command, Dictionary<string, string> Option
         ["scroll"] = "window display revision x y steps",
         ["type"] = "window revision field text via",
         ["invoke"] = "window revision field",
-        ["click"] = "window display revision x y",
-        ["drag"] = "window revision path",
+        ["click"] = "window display revision x y via",
+        ["drag"] = "window revision path via",
     };
     static readonly string[] Flags = ["titles", "virtual", "labels"];
     internal string Session => Options.GetValueOrDefault("session", "local");
@@ -83,7 +86,7 @@ internal sealed record Request(string Command, Dictionary<string, string> Option
     {
         if (args.Length == 1 && args[0] == "request")
         {
-            using var obj = JsonDocument.Parse(Console.In.ReadToEnd());
+            using var obj = Wire.ReadConsoleJson();
             var values = new Dictionary<string, string>();
             foreach (var p in obj.RootElement.EnumerateObject())
             {
@@ -109,7 +112,7 @@ internal sealed record Request(string Command, Dictionary<string, string> Option
         ok = true,
         version = Version,
         usage = "lite-control COMMAND [--session NAME] [--option VALUE] | lite-control request < request.json",
-        commands = Grammar.Where(p => p.Key is not ("gate" or "peek" or "frame")).ToDictionary(),
+        commands = Grammar.Where(p => p.Key is not ("gate" or "peek" or "frame" or "desktop")).ToDictionary(),
         flags = Flags,
         coordinates = "physical pixels relative to the client area; use observe or capture before input",
         safety = "No foreground escalation. Each input consumes one revision. Never repeat an uncertain effect."
@@ -118,6 +121,13 @@ internal sealed record Request(string Command, Dictionary<string, string> Option
 
 internal static class Wire
 {
+    // Windows PowerShell 5.1 may prefix UTF-8 pipeline input with a BOM.
+    internal static JsonDocument ReadConsoleJson()
+    {
+        if (!Console.IsInputRedirected) return JsonDocument.Parse(Console.In.ReadToEnd());
+        using var reader = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(true), false);
+        return JsonDocument.Parse(reader.ReadToEnd());
+    }
     internal static readonly JsonSerializerOptions Json = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
@@ -129,6 +139,7 @@ internal static class Wire
         ok = false,
         code = ex is Problem p ? p.Code : ex is OperationCanceledException ? "timeout" : "operation_failed",
         error = ex.Message,
+        diagnostic = (ex as Problem)?.Diagnostic,
         effect = uncertain ? "unknown" : "not_attempted",
         recapture_required = uncertain || ex is Problem { Code: "stale_observation" or "target_changed" }
     };

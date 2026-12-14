@@ -105,14 +105,22 @@ fn locate_driver(home: &Path) -> Option<PathBuf> {
 
 pub(crate) fn shell_path(path: &Path) -> String {
     let path = path.to_string_lossy();
-    if cfg!(windows) && path.as_bytes().get(1) == Some(&b':') {
+    if !cfg!(windows) {
+        return path.into_owned();
+    }
+    let path = path.replace('\\', "/");
+    if let Some(unc) = path.strip_prefix("//?/UNC/") {
+        return format!("//{unc}");
+    }
+    let path = path.strip_prefix("//?/").unwrap_or(&path);
+    if matches!(path.as_bytes(), [b'A'..=b'Z' | b'a'..=b'z', b':', b'/', ..]) {
         return format!(
             "/{}{}",
             path[..1].to_ascii_lowercase(),
-            path[2..].replace('\\', "/")
+            &path[2..]
         );
     }
-    path.into_owned()
+    path.to_owned()
 }
 
 #[cfg(windows)]
@@ -204,12 +212,8 @@ impl Host {
             .ok()
             .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
             .unwrap_or_else(|| "localhost".into());
-        // A mixed Win32 path works for both Bash cd and native screenshot output files.
-        let temp = if cfg!(windows) {
-            env::temp_dir().to_string_lossy().replace('\\', "/")
-        } else {
-            shell_path(&env::temp_dir())
-        };
+        // The gateway accepts only slash-rooted paths for device background logs.
+        let temp = shell_path(&env::temp_dir());
         json!({"device_id":id,"mode":mode,"os":env::consts::OS,"arch":env::consts::ARCH,
             "os_version":env::consts::OS,"hostname":hostname.trim(),"username":env::var("USERNAME").or_else(|_|env::var("USER")).unwrap_or_else(|_|"user".into()),
             "home":self.home,"cwd":shell_path(&self.home),"temp_dir":temp,

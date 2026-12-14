@@ -1,23 +1,27 @@
 //! Sync only the bundled desktop skill into the active gateway profile.
 use super::Desktop;
-use crate::{
-    gateway::{Gateway, is_not_found, missing_skill_api},
-    i18n::text as tr,
-    settings::{DeviceMode, ScreenMode},
-};
-use anyhow::{Result, ensure};
+#[cfg(test)]
+use super::bundled_skill::editable;
+use super::bundled_skill::{self, Outcome};
+use crate::{gateway::Gateway, i18n::text as tr, settings::DeviceMode};
+use anyhow::Result;
 use gpui::Context;
-use reqwest::Method;
+#[cfg(test)]
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use std::time::{Duration, Instant};
+
 use std::collections::HashMap;
 
 const SKILL: &str = "lite-desktop-control";
 const CONTENT: &str = include_str!("../skills/lite-desktop-control/SKILL.md");
-const ENDPOINT: &str = "api/skills/content";
+
 // Recognize only exact revisions whose guidance is included in CONTENT.
 // The second 2.0.0 variant adds screenshot coordinates and draft verification.
-const BUNDLED: [&str; 6] = [
+const BUNDLED: [&str; 10] = [
+    "d3a38c587d3de2c15392c6fdec7f35ab3f901ef1aff179bbf9ea106ae4a29a14",
+    "36f92e5423e769997ba15cfd15fcfba0737e76781fe8c07e6141924c486a8e8e",
+    "5ba1804c5bbf90b9b1c6059d2aef8036477b18822fc287f7b963aae9bae15bac",
+    "77fab32debcd6ba9d3a1db3a1a0284a5008135ff10737ec370fead2ced43fc6f",
     // The 2.0.3 variant with unchanged-frame and interrupted-draft guidance.
     "5943dcc7424743af917e8ad761ad3bf254d262d9201a9dfadb16627e512620f6",
     "7d5cce180069105dd4d4413d3686b5813b0ed2e3a6c3db4e5a0378fc035a5b36",
@@ -32,131 +36,208 @@ enum State {
     Syncing,
     Ready,
     Preserved,
+    Extendable,
     Unavailable,
     Failed,
 }
+struct Entry {
+    state: State,
+    since: Instant,
+    finished: tokio::sync::watch::Receiver<bool>,
+}
 #[derive(Default)]
-pub(super) struct Sync(HashMap<String, State>);
+pub(super) struct Sync(HashMap<String, Entry>);
+impl Sync {
+    pub(super) fn invalidate(&mut self, profile: &str) {
+        self.0.remove(profile);
+    }
+    pub(super) fn pending(&self, profile: &str) -> Option<tokio::sync::watch::Receiver<bool>> {
+        self.0
+            .get(profile)
+            .filter(|e| e.state == State::Syncing)
+            .map(|e| e.finished.clone())
+    }
+}
 
-fn normalized(raw: &str) -> String {
-    raw.trim_start_matches('\u{feff}')
-        .trim()
-        .replace("\r\n", "\n")
-}
-fn editable(row: &Value) -> bool {
-    row["locked"] == false
-        && row["enabled"] == true
-        && !matches!(
-            row["provenance"].as_str(),
-            Some("external" | "hub" | "bundled")
-        )
-}
 fn action(raw: &str) -> Option<State> {
-    let remote = normalized(raw);
-    if remote == normalized(CONTENT) {
+    if bundled_skill::normalized(raw) == bundled_skill::normalized(CONTENT) {
         Some(State::Ready)
-    } else if BUNDLED.contains(
-        &Sha256::digest(remote.as_bytes())
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-            .as_str(),
-    ) {
+    } else if BUNDLED.contains(&bundled_skill::digest(raw).as_str()) {
         None
     } else {
         Some(State::Preserved)
     }
 }
-async fn sync(gateway: &Gateway, profile: &str) -> Result<State> {
-    let profile_arg = [("profile", profile.to_owned())];
-    let query = [("name", SKILL.into()), ("profile", profile.to_owned())];
-    let (method, endpoint) = match gateway.api(Method::GET, ENDPOINT, &query, None).await {
-        Ok(reply) => {
-            let raw = reply["content"].as_str().unwrap_or("");
-            let rows = gateway
-                .api(Method::GET, "api/skills", &profile_arg, None)
-                .await?;
-            let Some(row) = rows
-                .as_array()
-                .and_then(|list| list.iter().find(|r| r["name"] == SKILL))
-            else {
-                return Ok(State::Preserved);
-            };
-            if !editable(row) {
-                return Ok(State::Preserved);
-            }
-            if let Some(state) = action(raw) {
-                return Ok(state);
-            }
-            // Avoid overwriting an intervening edit from another client.
-            let latest = gateway.api(Method::GET, ENDPOINT, &query, None).await?;
-            if latest["content"] != reply["content"] {
-                return Ok(State::Preserved);
-            }
-            (Method::PUT, ENDPOINT)
-        }
-        Err(e) if missing_skill_api(&e) => return Ok(State::Unavailable),
-        Err(e) if is_not_found(&e) => (Method::POST, "api/skills"),
-        Err(e) => return Err(e),
-    };
-    let body = json!({"profile":profile,"name":SKILL,"content":CONTENT});
-    if let Err(e) = gateway
-        .api(method, endpoint, &profile_arg, Some(body))
-        .await
+const EVENTS_HEADING: &str = "## Local events and programs";
+fn supplement(raw: &str) -> Option<String> {
+    if !raw
+        .lines()
+        .any(|l| l.trim() == "name: lite-desktop-control")
+        || raw.contains(EVENTS_HEADING)
+        || raw.contains("lite-event capabilities")
     {
-        if missing_skill_api(&e) {
-            return Ok(State::Unavailable);
-        }
-        return Err(e);
+        return None;
     }
-    let back = gateway.api(Method::GET, ENDPOINT, &query, None).await?;
-    ensure!(
-        action(back["content"].as_str().unwrap_or("")) == Some(State::Ready),
-        "Skill verification failed"
-    );
-    Ok(State::Ready)
+    let section = CONTENT
+        .split_once(EVENTS_HEADING)?
+        .1
+        .split_once("## Prerequisites")?
+        .0
+        .trim();
+    // Update only the unmodified old discovery line. All local instructions stay verbatim.
+    let old = "description: Control Windows apps on a connected Lite computer.";
+    let mut content = raw.to_owned();
+    if raw.lines().nth(2) == Some(old) {
+        content = raw.replacen(
+            old,
+            CONTENT.lines().find(|l| l.starts_with("description: "))?,
+            1,
+        );
+    }
+    Some(format!("{content}\n\n{EVENTS_HEADING}\n\n{section}\n"))
+}
+async fn sync(gateway: &Gateway, profile: &str) -> Result<State> {
+    let mut extendable = false;
+    let outcome = bundled_skill::ensure_skill(gateway, profile, SKILL, CONTENT, |raw| {
+        let known = action(raw).is_none();
+        extendable = !known && supplement(raw).is_some();
+        known
+    })
+    .await?;
+    Ok(match outcome {
+        Outcome::Ready => State::Ready,
+        Outcome::Unavailable => State::Unavailable,
+        Outcome::Customized if extendable => State::Extendable,
+        _ => State::Preserved,
+    })
+}
+async fn extend(gateway: &Gateway, profile: &str) -> Result<State> {
+    let query = [("name", SKILL.to_owned()), ("profile", profile.to_owned())];
+    let doc = gateway
+        .api(reqwest::Method::GET, "api/skills/content", &query, None)
+        .await?;
+    let Some(raw) = doc["content"].as_str() else {
+        return Ok(State::Preserved);
+    };
+    let Some(combined) = supplement(raw) else {
+        return Ok(State::Preserved);
+    };
+    let outcome = bundled_skill::update_existing(gateway, profile, SKILL, raw, &combined).await?;
+    Ok(if outcome == Outcome::Ready {
+        State::Ready
+    } else {
+        State::Preserved
+    })
 }
 
 impl Desktop {
-    pub(super) fn sync_work_skill(&mut self, cx: &mut Context<Self>) {
-        if !self.device.supported || self.device_mode() == DeviceMode::Off || self.out.is_none() {
-            return;
-        }
-        let prefs = self.work_prefs();
-        if !prefs.sync_skill || prefs.mode == ScreenMode::Main {
+    pub(super) fn can_extend_work_skill(&self) -> bool {
+        self.device
+            .skills
+            .0
+            .get(self.active_profile())
+            .is_some_and(|e| e.state == State::Extendable)
+    }
+    pub(super) fn extend_work_skill(&mut self, cx: &mut Context<Self>) {
+        if !self.can_extend_work_skill() {
             return;
         }
         let profile = self.active_profile().to_owned();
-        if profile.is_empty()
+        self.begin_sync(&profile, true, cx);
+    }
+
+    pub(super) fn sync_work_skill(&mut self, cx: &mut Context<Self>) {
+        let profile = self.active_profile().to_owned();
+        self.sync_profile_skill(&profile, cx);
+    }
+
+    pub(super) fn sync_profile_skill(&mut self, profile: &str, cx: &mut Context<Self>) {
+        self.begin_sync(profile, false, cx);
+    }
+    fn begin_sync(&mut self, profile: &str, manual: bool, cx: &mut Context<Self>) {
+        if !self.device.supported
+            || self.device_mode() == DeviceMode::Off
+            || self.out.is_none()
+            || !self.work_prefs().sync_skill
+            || profile.is_empty()
             || profile == crate::pet::BRAIN_PROFILE
-            || self.device.skills.0.contains_key(&profile)
         {
             return;
+        }
+        if !manual && let Some(e) = self.device.skills.0.get(profile) {
+            let ttl = match e.state {
+                State::Syncing => return,
+                State::Failed => 30,
+                State::Unavailable => 300,
+                _ => 900,
+            };
+            if e.since.elapsed() < Duration::from_secs(ttl) {
+                return;
+            }
         }
         let Some(gateway) = self.gateway.clone() else {
             return;
         };
-        self.device.skills.0.insert(profile.clone(), State::Syncing);
-        let epoch = self.device.epoch;
-        let runtime = self.runtime.clone();
+        let profile = profile.to_owned();
+        let (signal, finished) = tokio::sync::watch::channel(false);
+        self.device.skills.0.insert(
+            profile.clone(),
+            Entry {
+                state: State::Syncing,
+                since: Instant::now(),
+                finished,
+            },
+        );
+        let dest = profile.clone();
+        let job = self.runtime.spawn(async move {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                if manual {
+                    extend(&gateway, &dest).await
+                } else {
+                    sync(&gateway, &dest).await
+                }
+            })
+            .await
+        });
         cx.spawn(async move |view, cx| {
-            let dest = profile.clone();
-            let result = runtime
-                .spawn(async move { sync(&gateway, &dest).await })
-                .await;
-            let state = result.ok().and_then(Result::ok).unwrap_or(State::Failed);
+            let state = job
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .and_then(Result::ok)
+                .unwrap_or(State::Failed);
             let _ = view.update(cx, |this, cx| {
-                if this.device.epoch == epoch {
-                    this.device.skills.0.insert(profile, state);
+                if let Some(entry) = this.device.skills.0.get_mut(&profile)
+                    && entry.finished.same_channel(&signal.subscribe())
+                {
+                    entry.state = state;
+                    entry.since = Instant::now();
+                    if state == State::Ready {
+                        this.refresh_slash_connection(cx);
+                    }
                     cx.notify();
                 }
             });
+            signal.send_replace(true);
+            if state == State::Failed {
+                cx.background_executor()
+                    .timer(Duration::from_secs(31))
+                    .await;
+                let _ = view.update(cx, |this, cx| this.sync_work_skill(cx));
+            }
         })
         .detach();
     }
 
     pub(super) fn work_skill_status(&self) -> &'static str {
-        match self.device.skills.0.get(self.active_profile()) {
+        match self
+            .device
+            .skills
+            .0
+            .get(self.active_profile())
+            .map(|e| e.state)
+        {
+            Some(State::Extendable) => tr("保留自定义内容，可补充本地事件用法"),
             Some(State::Ready) => tr("技能已就绪，新对话可用"),
             Some(State::Syncing) => tr("正在同步电脑控制技能"),
             Some(State::Preserved) => tr("保留当前配置档案的技能设置"),
@@ -166,8 +247,7 @@ impl Desktop {
         }
     }
     pub(super) fn reset_work_skill(&mut self) {
-        let profile = self.active_profile().to_owned();
-        self.device.skills.0.remove(&profile);
+        self.device.skills.0.clear();
     }
 }
 

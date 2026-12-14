@@ -36,6 +36,10 @@ try{
     $selected=Run-Tool select --display virtual --revision $screenFrame.revision --x $edgeX --y $lineY
     Check-Error stale_observation click --display virtual --revision $screenFrame.revision --x $edgeX --y $lineY
     $screenFrame=Run-Tool observe --display virtual
+    if($screenFrame.windows[0].window -ne $h){
+        Write-Host "Expected top window $h, selected $($selected.window)"
+        Write-Host ($screenFrame.windows | ConvertTo-Json -Depth 5 -Compress)
+    }
     Assert-Condition ($selected.window -eq $h -and $screenFrame.windows[0].window -eq $h -and (Read-Fixture).downs -eq $baseDowns -and (Read-Second).downs -eq 0) 'select exposed window without clicking through'
     $xCenter=$clientA.x+[int]($clientA.width/2)
     $tap=Run-Tool click --display virtual --revision $screenFrame.revision --x $xCenter --y $lineY

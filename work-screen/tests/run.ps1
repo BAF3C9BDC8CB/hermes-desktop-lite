@@ -59,7 +59,15 @@ try {
     Assert-Condition ($moved.target.managed -and !$moved.paused) 'move without activation'
     if($Virtual) {
         Assert-Condition ($moved.target.display -eq $screen.id) 'display binding'
+        # The very first display capture must show the test window.
+        Add-Type -AssemblyName System.Drawing
         $shot=Run-Tool capture --display virtual --output (Join-Path $work.FullName 'virtual.png')
+        $client=$shot.windows[0].client
+        $image=[Drawing.Bitmap]::FromFile($shot.path)
+        try{
+            $pixel=$image.GetPixel(($client.x+45),($client.y+175))
+            Assert-Condition ($pixel.ToArgb() -eq [Drawing.Color]::LightSeaGreen.ToArgb()) 'first frame contains the fixture'
+        }finally{$image.Dispose()}
         Assert-Condition ($shot.width -eq $screen.bounds.width -and $shot.height -eq $screen.bounds.height) 'capture only work display'
     }
     $png=Join-Path $work.FullName 'window.png'
@@ -131,12 +139,12 @@ try {
     if(!$drag.WaitForExit(5000)){throw 'gesture interruption timeout'}
     $gesture=Get-Content -LiteralPath $log -Raw -Encoding utf8 | ConvertFrom-Json
     Assert-Condition ($gesture.code -eq 'paused' -and $gesture.effect -eq 'unknown') 'interrupted gesture not replayed'
-    for($i=0;$i -lt 24;$i++){
+    for($i=0;$i -lt 60;$i++){
         $end=Read-Fixture
-        if($end.ups -gt $last.ups){break}
+        if($end.ups -gt $last.ups -and $end.downs -eq $end.ups){break}
         Start-Sleep -Milliseconds 40
     }
-    Assert-Condition ($end.downs -eq $last.downs+1 -and $end.downs -eq $end.ups -and $end.moves -lt ($last.moves+400)) 'release held button on pause'
+    Assert-Condition ($end.downs -eq ($last.downs+1) -and $end.downs -eq $end.ups -and $end.moves -lt ($last.moves+400)) 'release held button on pause'
     $null=Run-Tool resume
     $status=Run-Tool status
     Assert-Condition ($status.foreground_entries -eq 0) 'no target activation'
@@ -146,7 +154,22 @@ try {
     Assert-Condition ($initial.x -eq $final.x -and $initial.y -eq $final.y -and $initial.width -eq $final.width) 'restored original rectangle'
     $null=Run-Tool move --window $h --pid $initial.pid --display $dst
     if($Virtual){
+        $obs=Run-Tool observe --window $h
+        $before=Read-Fixture
+        $longPath='M 48 165 '+('Q 180 195 360 170 L 48 165 '*8)+'Z'
+        $ink=Run-Tool drag --via pen --window $h --revision $obs.revision --path $longPath
+        $after=Read-Fixture
+        Assert-Condition ($ink.route -eq 'work_pen' -and $after.penDown -eq $before.penDown+1 -and $after.penUp -eq $before.penUp+1 -and $after.penMoves -gt $before.penMoves) 'explicit pen contact, updates and release'
+        Set-Content -LiteralPath (Join-Path $work.FullName 'freeze') -Value 'stall'
+        Start-Sleep -Milliseconds 250
+        Check-Error uia_timeout inspect --window $h
+        $recovery=Run-Tool capture --display virtual --output (Join-Path $work.FullName 'during-hang.png')
+        Assert-Condition ($recovery.scope -eq 'virtual' -and !(Test-Path (Join-Path $work.FullName 'responsive'))) 'screen pixels available while app is hung'
+        for($n=0;$n -lt 60 -and !(Test-Path (Join-Path $work.FullName 'responsive'));$n++){Start-Sleep -Milliseconds 120}
         . (Join-Path $PSScriptRoot 'multiple.ps1')
+    }else{
+        $obs=Run-Tool observe --window $h
+        Check-Error virtual_unavailable click --via pen --window $h --revision $obs.revision --x 45 --y 151
     }
     $null=Run-Tool stop
     $started=$false

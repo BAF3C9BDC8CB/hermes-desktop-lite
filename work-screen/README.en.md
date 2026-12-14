@@ -9,9 +9,35 @@ Hermes can use apps you already have open on a virtual display. Keep working on 
 3. Under **Work display driver**, select **Install driver** and confirm the Windows administrator prompt. The screen may flicker while the layout changes. The driver stays installed between tasks.
 4. Choose **Automatic** to prefer the work screen and allow fallback to the main screen. Choose **Work screen only** to block main-screen captures and foreground input.
 
+If activation fails, Hermes can read the diagnostic summary in the error. Select **Check display** or run `lite-control diagnose` to inspect the driver version and display paths without opening the work screen. Use **Copy report** to share the result.
+
+Lite selects the compatible driver on a fresh Windows 10 installation. If the installed driver has no virtual output, end computer use and select **Check display**. Choose **Install compatible driver** or **Restart virtual driver** as offered. Confirm the Windows administrator and device installation prompts and wait for the check to finish. The screen may flicker.
+
 On compatible gateways, Lite automatically installs and updates the computer control skill for the active profile by default. Start a new chat once the skill is ready. Lite preserves locked, disabled and customized copies.
 
+## Local events
+
+With computer access enabled, events work in all three display modes. Switch to a new profile’s chat tab to trigger its skill check. For editable custom copies, use **Add event guide** in **Computer use**.
+
+Ask Hermes to run `lite-event capabilities` and `lite-event help` in the target chat’s device terminal (`device="user"`). Programs started there inherit the connection and chat binding without a separate login. Lite does not require Python. Python scripts can use `lite-event python > lite_events.py` in an empty task directory. Other languages can run the executable in `HERMES_LITE_EVENT_CLIENT` with `--lite-event request` and exchange UTF-8 JSON over stdin and stdout.
+
+Only the originating chat is notified. The notification contains an event ID. Reading its data sends the content to the gateway. Minimize the payload, coalesce related events and save progress locally. Back off on busy or uncertain delivery and reuse the same key and payload. Admission does not confirm completion.
+
+Version 2 buffers up to 128 pending events per chat even when busy or offline. A wake can contain up to eight IDs from one channel. Reuse the same key and data on retries. An ok response allows the producer to continue. Queued means locally stored, accepted means admitted by the gateway, and ack confirms processing. Check `lite-event status`.
+
+**Computer use** shows channel names and queue counts. Close a channel individually to revoke it. Interrupting a turn or returning a window does not end the watch. Use `lite-event create NAME --until UNIX_SECONDS` for a shift cutoff, enforce the same deadline in the producer and stop the producer when ending a watch.
+
+Lite stores channel state and pending data under Windows user protection. Reconnecting to the same gateway on this device restores valid channels to their original profile and chat. Producers must buffer locally while Lite is closed. Lite does not start a producer that has exited.
+
+An idle chat wakes on delivery. A busy chat uses its own profile’s busy input setting. Interrupt asks Hermes to prioritize the update, Steer adds it to the current task, and Queue waits for earlier work to finish. A running tool may still complete. Actions already taken cannot be undone by a new event.
+
+If an interrupt or steer has no definite receipt, Lite marks the delivery unconfirmed. Check `lite-event list` for `uncertain=true`, then compare the chat history and actual progress before acting.
+
 ## During a task
+
+After handing off a window, use `computer_use` capture with `app="screen"` and `mode="vision"` to see the whole work display, including menus and dialogs. Recapture the target window before window input. Display and window images have different coordinate origins.
+
+Use `lite-control inspect` for accessible controls. If a window times out, check the work display before retrying. On an ink canvas, `lite-control drag --window HWND --revision REV --via pen --path "M 40 80 Q 60 20 100 80"` draws one stroke on a visible work window. Use physical client pixels. Pen input can activate the target.
 
 - **Preview** Drag the preview to move it or drag a corner to resize. Hiding the preview leaves the task running. Reopen it from the chat toolbar.
 - **Personal assistance** Hermes can return a specific window for you to sign in or complete verification. Finish in the app, then click **Done, continue**. Other apps can stay on the work screen.

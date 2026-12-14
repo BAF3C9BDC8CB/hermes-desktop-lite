@@ -10,7 +10,7 @@ namespace LiteControl;
 // system-DPI window, PrintWindow needs a full logical surface before scaling.
 internal sealed partial class Engine
 {
-    object Frame(Request q)
+    async Task<object> Frame(Request q)
     {
         Guard();
         var target = Binding(q);
@@ -26,15 +26,13 @@ internal sealed partial class Engine
             "stale_observation", "Window changed. Capture it again.");
         int width = q.Number("width", 1, 16384), height = q.Number("height", 1, 16384);
         Check((long)width * height <= 40000000, "capture_size", "Invalid frame size");
-        using var image = Win.Snapshot(h, new Size(width, height), wholeWindow: true);
+        var png = await WindowProbe.Snapshot(target, new Size(width, height), wholeWindow: true);
         Guard();
         Check(target.Live && latest == Layout.Read(h), "stale_observation", "Window changed during capture.");
         // A late move before the driver's observation is harmless. Pin input
         // to the bounds shared by the driver and the corrected image.
         frames[h] = (target.Id, latest);
-        using var data = new MemoryStream();
-        image.Save(data, ImageFormat.Png);
-        return new { ok = true, png = Convert.ToBase64String(data.GetBuffer(), 0, (int)data.Length) };
+        return new { ok = true, png };
     }
 }
 

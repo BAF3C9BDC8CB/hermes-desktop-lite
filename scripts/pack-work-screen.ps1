@@ -1,4 +1,4 @@
-param([string]$DriverArchive)
+param([string]$DriverArchive, [string]$Windows10Archive)
 $ErrorActionPreference = 'Stop'
 $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
 $env:DOTNET_GENERATE_ASPNET_CERTIFICATE = 'false'
@@ -17,12 +17,24 @@ if (!$DriverArchive) {
 if ((Get-FileHash -LiteralPath $DriverArchive).Hash -ne '9238068C6288E05445381E7BFB111D71E1A554D44F5F9293D5156D181C83C066') {
     throw 'Unexpected VirtualDrivers package'
 }
+$win10Name = 'Signed-Driver-v24.12.24-x64.zip'
+if (!$Windows10Archive) {
+    $Windows10Archive = Join-Path $root "target\work-screen\$win10Name"
+    if (!(Test-Path -LiteralPath $Windows10Archive)) {
+        New-Item -ItemType Directory -Force -Path (Split-Path $Windows10Archive -Parent) | Out-Null
+        Invoke-WebRequest -Uri "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/24.12.24/$win10Name" -OutFile $Windows10Archive
+    }
+}
+if ((Get-FileHash -LiteralPath $Windows10Archive).Hash -ne 'F93E7CE3D640C83C419B1B72D2C83B2D8E34D83E8B7BA11F3328A40D2DA82FA4') {
+    throw 'Unexpected Windows 10 VirtualDrivers package'
+}
 dotnet publish $project -c Release -o $dest --self-contained false -p:NuGetAudit=false -p:DebugType=None -p:ContinuousIntegrationBuild=true
 if ($LASTEXITCODE) { throw 'Failed to build work screen' }
 Copy-Item -LiteralPath $DriverArchive -Destination (Join-Path $dest $driverName) -Force
+Copy-Item -LiteralPath $Windows10Archive -Destination (Join-Path $dest $win10Name) -Force
 Copy-Item -LiteralPath (Join-Path $root 'work-screen\VirtualDrivers-LICENSE.txt') -Destination $dest -Force
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-$files = 'lite-control.exe','lite-control.dll','lite-control.runtimeconfig.json','lite-control.deps.json',$driverName,'VirtualDrivers-LICENSE.txt'
+$files = 'lite-control.exe','lite-control.dll','lite-control.runtimeconfig.json','lite-control.deps.json',$driverName,$win10Name,'VirtualDrivers-LICENSE.txt'
 $temporary = "$bundle.$([guid]::NewGuid().ToString('N')).zip"
 $out = [IO.Compression.ZipFile]::Open($temporary, [IO.Compression.ZipArchiveMode]::Create)
 try {

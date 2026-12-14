@@ -114,6 +114,7 @@ pub struct Activity {
     pub process_revision: u64,
     pub processes_read: bool,
     pub agents_read: bool,
+    pub failed_goals: Vec<String>,
     process_poll: Poll,
     agent_poll: Poll,
     retired_agents: HashSet<String>,
@@ -214,6 +215,13 @@ impl Activity {
             return;
         }
         self.agents_read = true;
+        self.failed_goals = response["delegations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| row["goal"].as_str())
+            .map(|goal| goal.chars().take(220).collect())
+            .collect();
         self.agents = rows
             .iter()
             .filter_map(|row| {

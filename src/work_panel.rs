@@ -16,6 +16,8 @@ use crate::{
 use gpui::{Div, Task};
 use gpui_component::{Sizable, switch::Switch, tooltip::Tooltip};
 
+#[path = "work_diagnostics.rs"]
+mod work_diagnostics;
 #[path = "work_help.rs"]
 mod work_help;
 use work_help::Help;
@@ -41,6 +43,10 @@ pub(super) struct Workspace {
 }
 
 impl Workspace {
+    pub(super) fn inherited_route(&self, session: &str) -> Option<Route> {
+        (self.owner == session && !self.paused && !self.closing && !self.return_pending)
+            .then(|| self.route.clone())
+    }
     pub(super) fn on_main(&self) -> bool {
         self.status["route"] == "main" && !self.paused
     }
@@ -78,7 +84,7 @@ impl Workspace {
         }
     }
     fn caption(&self) -> &'static str {
-        if self.unavailable {
+        if self.unavailable || (!self.on_main() && self.status["display_issue"].is_string()) {
             return tr("工作屏不可用");
         }
         if self.busy {
@@ -689,7 +695,7 @@ impl Desktop {
             },
         )
         .on_click(cx.listener(move |this, _, _, cx| {
-            if this.settings_view.work_setup.busy() {
+            if this.settings_view.work_setup.busy() || this.settings_view.display_checking {
                 return;
             }
             if !dotnet::installed() {
@@ -702,6 +708,7 @@ impl Desktop {
                 cx.notify();
                 return;
             }
+            this.settings_view.display_report = None;
             this.settings_view.work_setup = Setup::Driver;
             cx.notify();
             let job = this
@@ -722,15 +729,24 @@ impl Desktop {
             })
             .detach();
         }));
-        setting_row(
+        let row = setting_row(
             tr("工作屏驱动"),
             Some(if installed {
                 tr("已安装。日常开关副屏无需管理员权限。")
             } else {
                 tr("运行环境已就绪。首次安装驱动需要管理员权限。")
             }),
-            btn,
-        )
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(self.display_check_button(cx))
+                .child(btn),
+        );
+        div()
+            .w_full()
+            .child(row)
+            .children(self.display_diagnosis(cx))
     }
     pub(in crate::app) fn work_preferences(&self, cx: &mut Context<Self>) -> Div {
         let prefs = self.work_prefs();
@@ -750,11 +766,14 @@ impl Desktop {
             Some(tr("智能调度优先使用工作屏。仅工作屏会拒绝前台输入。")),
             mode,
         ));
-        if prefs.mode == ScreenMode::Main {
-            return rows;
+        let channels = self.event_rows(cx);
+        if !channels.is_empty() {
+            rows = rows
+                .child(div().text_size(px(13.)).child(tr("本地事件监听")))
+                .children(channels);
         }
-        rows = rows
-            .child(setting_row(
+        if prefs.mode != ScreenMode::Main {
+            rows = rows.child(setting_row(
                 tr("实时预览"),
                 Some(tr("在主屏显示可拖动、可调整大小的独立预览窗")),
                 Switch::new("work-preview")
@@ -763,17 +782,30 @@ impl Desktop {
                     .on_click(cx.listener(|this, b: &bool, w, cx| {
                         this.set_work_pref(|p| p.preview = *b, w, cx)
                     })),
-            ))
-            .child(setting_row(
-                tr("自动同步电脑控制技能"),
-                Some(self.work_skill_status()),
-                Switch::new("work-skill")
-                    .small()
-                    .checked(prefs.sync_skill)
-                    .on_click(cx.listener(|this, b: &bool, w, cx| {
-                        this.set_work_pref(|p| p.sync_skill = *b, w, cx)
-                    })),
             ));
+        }
+        rows = rows.child(setting_row(
+            tr("自动同步电脑控制技能"),
+            Some(self.work_skill_status()),
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .when(self.can_extend_work_skill(), |row| {
+                    row.child(
+                        control("work-skill-extend", tr("补充事件说明"))
+                            .on_click(cx.listener(|this, _, _, cx| this.extend_work_skill(cx))),
+                    )
+                })
+                .child(
+                    Switch::new("work-skill")
+                        .small()
+                        .checked(prefs.sync_skill)
+                        .on_click(cx.listener(|this, b: &bool, w, cx| {
+                            this.set_work_pref(|p| p.sync_skill = *b, w, cx)
+                        })),
+                ),
+        ));
         rows
     }
 }

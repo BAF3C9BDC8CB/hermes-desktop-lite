@@ -80,7 +80,6 @@ pub(super) struct Games {
     stickers: Option<(u32, Arc<Stickers>)>,
     /// Settings: the idea typed for a new game.
     pub idea: Option<Entity<gpui_component::input::InputState>>,
-    pub making: Option<Instant>,
 }
 
 #[derive(Clone)]
@@ -1522,6 +1521,7 @@ impl Desktop {
             }
         }
         self.pet_games_sync_tick(cx);
+        self.pet_game_build_tick(cx);
     }
 
     /// Messages from the page, the tail, timeouts. False once the game is gone.

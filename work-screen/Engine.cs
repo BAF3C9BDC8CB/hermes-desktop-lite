@@ -20,6 +20,7 @@ internal sealed partial class Engine : IAsyncDisposable
     string? session;
     EventWaitHandle? interrupt, turnEnded, displayClosed;
     string? instance;
+    Problem? displayFailure;
     Screen? work;
     Driver? driver;
     string? pauseReason;
@@ -82,6 +83,7 @@ internal sealed partial class Engine : IAsyncDisposable
         uia = true,
         window_messages = true,
         background_path = true,
+        work_screen_pen = OperatingSystem.IsWindowsVersionAtLeast(10, 0, 17763) && Environment.Is64BitProcess,
         foreground_fallback = false,
         coordinate_space = "client_physical_px",
         requires_revision = true
@@ -110,11 +112,16 @@ internal sealed partial class Engine : IAsyncDisposable
         target.Valid();
         var layout = Layout.Read(target.H);
         if (!work.Bounds.Contains(layout.Client)) return;
-        if (!targets.Values.Any(t => t != target && t.Moved && t.Current.Bounds.IntersectsWith(layout.Bounds))) return;
+        bool Covered() => Layers(work.Bounds).TakeWhile(layer => layer.Target != target)
+            .Any(layer => layer.Layout.Bounds.IntersectsWith(layout.Bounds));
+        if (!Covered()) return;
         // Leave the foreground app alone. Reordering the selected work window
         // avoids delivering a click to the other app at the same point.
         RaiseWithoutFocus(target.H);
+        // HWND_TOP can succeed without changing the actual stacking order.
+        if (Covered() && !IsTopmost(target.H)) RevealForHandoff(target.H);
         Guard();
+        Check(!Covered(), "occluded", "Another managed window still covers the target. Capture the work display again.");
         Check(target.Live && Layout.Read(target.H) == layout, "stale_observation", "Window changed during switch.");
     }
 
@@ -134,6 +141,8 @@ internal sealed partial class Engine : IAsyncDisposable
             running = true,
             route = routeMode,
             fallback = fallback,
+            display_issue = displayFailure?.Message,
+            diagnostic = displayFailure?.Diagnostic,
             paused = pauseReason != null,
             reason = pauseReason,
             foreground_entries = foregroundEntries,
@@ -160,15 +169,34 @@ internal sealed partial class Engine : IAsyncDisposable
         if (q.Has("virtual") && work == null)
         {
             Guard();
-            instance = VirtualDisplay.Instance ?? throw new Problem("driver_required", "Install the work display driver from Lite settings first.");
-            displayClosed?.Reset();
-            Guard();
-            try { work = await Topology.Open(instance); }
-            catch
+            try
             {
-                await Topology.Hide(instance);
-                throw;
+                var id = VirtualDisplay.Instance ?? throw new Problem("driver_required", "Install the work display driver from Lite settings first.");
+                displayClosed?.Reset();
+                work = await Topology.Open(id, () => instance = id);
+                instance = id;
             }
+            catch (Exception error)
+            {
+                var report = Topology.Diagnose();
+                var code = (error as Problem)?.Code ?? "display_unavailable";
+                var win32 = (error as System.ComponentModel.Win32Exception)?.NativeErrorCode;
+                string detail = win32 == null ? error.Message : $"Win32 {win32}: {error.Message}";
+                if (instance != null)
+                {
+                    try
+                    {
+                        await Topology.Hide(instance);
+                        instance = null;
+                    }
+                    catch (Exception cleanup) { detail += $" Cleanup failed: {cleanup.Message}"; }
+                }
+                if (instance == null) displayClosed?.Set();
+                displayFailure = new Problem(code, $"{detail} {report.Summary} Use lite-control diagnose for details.")
+                    { Diagnostic = report with { Win32 = win32 ?? report.Win32 } };
+                throw displayFailure;
+            }
+            displayFailure = null;
             retryDisplayAfter = 0; fallback = null;
         }
         return Status();
@@ -202,6 +230,16 @@ internal sealed partial class Engine : IAsyncDisposable
         {
             MayHaveActed = true;
             await target.Move(display);
+            // Windows can restore an unrelated window over the new work area
+            // when the display reconnects. Only raise the requested window.
+            if (display == work && target.Live && !IsTopmost(h) && !target.CenterVisible())
+            {
+                Guard();
+                target.Valid();
+                RevealForHandoff(h);
+                await Task.Delay(100);
+                target.Refresh();
+            }
         }
         CheckInterrupts();
         return new { ok = true, target = target.Info(), paused = pauseReason != null, reason = pauseReason, recapture_required = true };
@@ -242,7 +280,16 @@ internal sealed partial class Engine : IAsyncDisposable
         if (q.Command == "peek") return session == null ? Offline(q) : Status();
         idle.Restart();
         if (q.Command == "gate") return await Route(q);
-        if (q.Command == "frame") return Frame(q);
+        if (q.Command == "desktop")
+        {
+            Guard();
+            Check(work != null && routeMode != "main", "virtual_unavailable", "Capture a work window first.");
+            var view = ObserveDisplay();
+            var png = ScreenPixels(view.Area);
+            Describe(view, null);
+            return new { ok = true, png, width = view.Area.Width, height = view.Area.Height };
+        }
+        if (q.Command == "frame") return await Frame(q);
         if (q.Command == "start") return await Start(q);
         if (session == null && q.Command is "windows" or "displays" or "status") return Offline(q);
         Check(session != null, "not_started", "Use start first");
@@ -272,11 +319,11 @@ internal sealed partial class Engine : IAsyncDisposable
         if (t.Moved && work != null && Bridge.Only)
             Check(work.Bounds.Contains(t.Current.Client), "target_changed", "Window left the work screen. Recapture after returning it.");
         if (q.Command is "capture" or "observe" or "inspect") Present(t);
-        if (q.Command == "capture") return Capture(q, t);
+        if (q.Command == "capture") return await Capture(q, t);
         if (q.Command is "observe" or "inspect")
         {
             var revision = t.Observe();
-            object? fields = q.Command == "inspect" ? Controls.Inspect(t, q.Has("labels")) : null;
+            object? fields = q.Command == "inspect" ? await WindowProbe.Inspect(t, q.Has("labels")) : null;
             Guard();
             return new { ok = true, revision, target = t.Info(), fields };
         }
@@ -299,7 +346,17 @@ internal sealed partial class Engine : IAsyncDisposable
         return await Act(q, t);
     }
 
-    object Capture(Request q, Target? t)
+    static byte[] ScreenPixels(Rectangle area)
+    {
+        Check(area.Width > 0 && area.Height > 0 && (long)area.Width * area.Height <= 40000000, "capture_size", "Invalid screen size");
+        using var image = new Bitmap(area.Width, area.Height, PixelFormat.Format24bppRgb);
+        using (var g = Graphics.FromImage(image))
+            g.CopyFromScreen(area.Location, Point.Empty, area.Size, CopyPixelOperation.SourceCopy);
+        using var data = new MemoryStream();
+        image.Save(data, ImageFormat.Png);
+        return data.ToArray();
+    }
+    async Task<object> Capture(Request q, Target? t)
     {
         string output = q.Need("output");
         Check(!output.StartsWith(@"\\") && !output[2..].Contains(':') && !File.Exists(output),
@@ -308,19 +365,13 @@ internal sealed partial class Engine : IAsyncDisposable
         var view = t == null ? ObserveDisplay() : null;
         var area = t?.Current.Client ?? view!.Area;
         Check(area.Width > 0 && area.Height > 0 && (long)area.Width * area.Height <= 40000000, "capture_size", "Invalid capture area");
-        bool full = t == null;
-        using var bmp = full ? new Bitmap(area.Width, area.Height, PixelFormat.Format24bppRgb) : Win.Snapshot(t!.H, area.Size);
-        if (full)
-        {
-            using var g = Graphics.FromImage(bmp);
-            g.CopyFromScreen(area.Location, Point.Empty, area.Size, CopyPixelOperation.SourceCopy);
-        }
+        var png = t == null ? ScreenPixels(area) : await WindowProbe.Snapshot(t, area.Size);
         Guard();
         if (t != null) Check(!t.Refresh(), "stale_observation", "Target moved during capture");
         var description = view == null ? null : Describe(view, output);
         using var stream = new FileStream(output, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-        bmp.Save(stream, ImageFormat.Png);
-        return description ?? new { ok = true, path = output, width = bmp.Width, height = bmp.Height, scope = "client", revision = rev, target = t?.Info() };
+        stream.Write(png);
+        return description ?? new { ok = true, path = output, width = area.Width, height = area.Height, scope = "client", revision = rev, target = t?.Info() };
     }
 
     async Task<object> Act(Request q, Target t)
@@ -343,16 +394,30 @@ internal sealed partial class Engine : IAsyncDisposable
         switch (q.Command)
         {
             case "scroll": effect = await Messages.Scroll(t, q, Begin, Verify); break;
-            case "click": effect = await Messages.Gesture(t, [Messages.PointOf(q)], Begin, Verify); break;
-            case "drag": effect = await Messages.Gesture(t, Stroke.Parse(q.Need("path")), Begin, Verify); break;
-            case "invoke": (effect, route) = Controls.Invoke(t, q, Begin); break;
+            case "click":
+            case "drag":
+                var points = q.Command == "click" ? new List<Point> { Messages.PointOf(q) } : Stroke.Parse(q.Need("path"));
+                if (q.Options.GetValueOrDefault("via") == "pen")
+                {
+                    Check(t.Moved && work != null && work.Bounds.Contains(saved.Client) &&
+                        instance != null && Topology.IsOwned(work, instance), "virtual_unavailable", "Pen requires a visible window on the work display.");
+                    route = "work_pen";
+                    effect = await WorkPen.Draw(t, points, Begin, Verify);
+                }
+                else
+                {
+                    Check(!q.Has("via") || q.Need("via") == "message", "invalid_method", "Choose message or pen.");
+                    effect = await Messages.Gesture(t, points, Begin, Verify);
+                }
+                break;
+            case "invoke": (effect, route) = await WindowProbe.Act(t, q, Begin); break;
             case "type":
                 string text = q.Need("text");
                 Check(text.Length is > 0 and <= 1024 && !text.Any(char.IsControl), "invalid_text", "Use a single line of up to 1024 characters");
                 var via = q.Options.GetValueOrDefault("via", "auto");
                 Check(via is "uia" or "auto" || via == "message" && !q.Has("field"), "invalid_method", "Use uia with --field or explicit message without --field");
                 if (via == "message") effect = await Messages.Type(t, text, Begin, Verify);
-                else (effect, route) = await Controls.SetValue(t, q, text, Begin);
+                else (effect, route) = await WindowProbe.Act(t, q, Begin);
                 break;
             default: throw new Problem("unknown_command", "Unrecognized input");
         }
