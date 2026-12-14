@@ -16,8 +16,11 @@ elif [[ $1 == serve && $HERMES_LITE_CURSOR_THEME == io.hermeslite.cursor.aurora 
     args+=(--cursor-theme "$HERMES_LITE_CURSOR_THEME")
 fi
 for ((i=0; i+1<$#; i++)); do
-    if [[ ${args[i]} == --socket && ${args[i+1]} =~ /hcua-([[:xdigit:]]{10})\.sock$ ]]; then
+    if [[ ${args[i]} == --socket && ${args[i+1]} =~ /hcua-([[:xdigit:]]{10}|[[:xdigit:]]{32})\.sock$ ]]; then
         args[i+1]="$pipe_prefix${BASH_REMATCH[1]}"
+        if [[ $1 == serve && -n ${HERMES_LITE_CUA_OWNER:-} && -x $HERMES_LITE_CUA_HELPER ]]; then
+            exec "$HERMES_LITE_CUA_HELPER" --device-cua-serve "${args[@]}"
+        fi
         break
     fi
 done

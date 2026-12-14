@@ -328,7 +328,7 @@ impl Indicator {
             let w = r.right - r.left;
             let h = r.bottom - r.top;
             let scale = display_scale(r.left, r.top);
-            let depth = ((23. * scale).round() as i32).min(w / 2).min(h / 2);
+            let depth = ((34. * scale).round() as i32).min(w / 2).min(h / 2);
             if depth < 1 {
                 continue;
             }
@@ -366,7 +366,7 @@ impl Indicator {
             let bw = (badge_width(english, escape) * scale).round() as i32;
             let bh = (52. * scale).round() as i32;
             let x = r.left + (w - bw) / 2;
-            let y = r.top + (13. * scale).round() as i32;
+            let y = r.top + (48. * scale).round() as i32;
             if let Some(hwnd) = result.window(x, y, bw, bh, label, 0) {
                 unsafe {
                     paint(hwnd, x, y, bw, bh, |dc, pixels| {

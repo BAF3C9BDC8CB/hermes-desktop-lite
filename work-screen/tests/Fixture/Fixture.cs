@@ -5,22 +5,28 @@ using System.Text;
 internal sealed class Fixture : Form
 {
     [DllImport("user32")] static extern bool ShowWindow(nint h, int command);
+    [DllImport("user32")] static extern int GetWindowLongW(nint h, int index);
     readonly TextBox edit = new() { AccessibleName = "ProbeField" };
     readonly Button button = new() { AccessibleName = "TestButton", Text = "Count" };
     readonly System.Windows.Forms.Timer timer = new() { Interval = 65 };
     readonly StringBuilder posted = new();
-    int penDown, penUp, penMoves;
+    readonly PointerProbe pointer = new();
+    int penDown, penUp, penMoves, activations, deactivations;
     int downs, ups, moves, clicks, wheel, changes;
     int minY = int.MaxValue, maxY, lastX, lastY;
     bool dirty = true;
     readonly string folder;
-    protected override bool ShowWithoutActivation => true;
-    protected override CreateParams CreateParams { get { var cp = base.CreateParams; cp.ExStyle |= 0x08000000; return cp; } }
+    static bool activatable, primary, underPointer;
+    protected override bool ShowWithoutActivation => !primary;
+    protected override CreateParams CreateParams { get { var cp = base.CreateParams; if (!activatable) cp.ExStyle |= 0x08000000; return cp; } }
     [STAThread]
     static void Main(string[] args)
     {
         if (args.Contains("--system-dpi")) Application.SetHighDpiMode(HighDpiMode.SystemAware);
         else ApplicationConfiguration.Initialize();
+        activatable = args.Contains("--activatable");
+        primary = args.Contains("--primary");
+        underPointer = args.Contains("--under-pointer");
         Application.Run(new Fixture(args[0]));
     }
     Fixture(string dir)
@@ -28,11 +34,18 @@ internal sealed class Fixture : Form
         folder = dir;
         StartPosition = FormStartPosition.Manual;
         FormBorderStyle = FormBorderStyle.None;
-        ShowInTaskbar = false;
+        ShowInTaskbar = primary;
         Text = "Lite Control · local test fixture";
         BackColor = Color.FromArgb(23, 48, 72);
         DoubleBuffered = true;
-        Bounds = new Rectangle(Screen.PrimaryScreen.WorkingArea.Right - 502, 80, 470, 360);
+        Bounds = new Rectangle(primary ? 80 : Screen.PrimaryScreen.WorkingArea.Right - 502, 80, 470, 360);
+        if (primary && underPointer)
+        {
+            var point = Cursor.Position;
+            Location = new Point(point.X - 180, point.Y - 192);
+        }
+        Activated += (_, _) => { activations++; dirty = true; };
+        Deactivate += (_, _) => { deactivations++; dirty = true; };
         Controls.Add(edit); Controls.Add(button);
         LayoutControls();
         edit.TextChanged += (_, _) => { changes++; dirty = true; };
@@ -63,6 +76,7 @@ internal sealed class Fixture : Form
             var move = Path.Combine(folder, "shift");
             if (File.Exists(move)) { File.Delete(move); Left -= 12; dirty = true; }
             if (!Visible) ShowWindow(Handle, 4);
+            if (primary && File.Exists(Path.Combine(folder, "sample-pointer")) && pointer.Read(this)) dirty = true;
             if (!dirty) return;
             dirty = false;
             var path = Path.Combine(folder, "state.json");
@@ -77,7 +91,9 @@ internal sealed class Fixture : Form
                 placement = WindowState.ToString(),
                 edit = edit.Text,
                 posted = posted.ToString(),
-                penDown, penUp, penMoves,
+                penDown, penUp, penMoves, activations, deactivations,
+                pointerSamples = pointer.Samples, pointerVisible = pointer.Visible,
+                noActivate = (GetWindowLongW(Handle, -20) & 0x08000000) != 0,
                 changes,
                 downs,
                 ups,
@@ -109,7 +125,8 @@ internal sealed class Fixture : Form
     }
     protected override void WndProc(ref Message m)
     {
-        if (m.Msg is 0x21 or 0x24B) { m.Result = 3; return; }
+        if (m.Msg == 0x7d) dirty = true;
+        if (!activatable && m.Msg is (0x21 or 0x24B)) { m.Result = 3; return; }
         if (m.Msg is 0x245 or 0x246 or 0x247)
         {
             if (m.Msg == 0x246) penDown++;

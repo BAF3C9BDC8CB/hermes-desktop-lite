@@ -1,7 +1,7 @@
 ---
 name: lite-desktop-control
 description: Control Windows apps and wake Lite chats on local events.
-version: 2.3.0
+version: 2.4.0
 author: hejuntt1014, Hermes Agent
 license: MIT
 metadata:
@@ -73,9 +73,11 @@ with arguments `--lite-event request`, stdin UTF-8 JSON, stdout JSON. The
 
 ## Work-screen vision and recovery
 
+- Keep the user's typing focus on the main screen. If the work window needs more space and `lite-control help` lists `fit`, use `lite-control move --pid PID --window HWND --display virtual --fit` and recapture to measure the client and viewport. Otherwise use the current size. Avoid foreground activation, OS maximize commands and global mouse input on the work screen.
 - For visual tasks start with `computer_use` capture, `mode="vision"`, exact PID and window ID. This schedules the window. On an active Lite work screen, use `capture` with `app="screen"`, `mode="vision"`, no window or pid, to see the composed work display including menus, dialogs and overlapping windows. Check `lite-control status` for the route when unsure. On main, prefer a window image. The desktop image is for orientation; recapture the specific target before window input. A separate popup can have its own HWND.
 - For a canvas or custom UI, stay with pixels. Use an existing palette and avoid accessibility scans of complex popups. Choose AX, `inspect` or `invoke` when the task needs controls or text. If a read times out, stop querying that tree and check work-screen pixels. Protect unsaved work. Do not kill, reset or close a user's application to recover.
-- With `work_screen_pen:true` use the pen for ink on a visible managed work window. Get a fresh revision with `lite-control observe --window HWND` before each stroke, then `lite-control drag --window HWND --revision REV --via pen --path "M 40 80 Q 60 20 100 80"`. For a pen tap use `click --window HWND --revision REV --via pen --x X --y Y`. Coordinates are **client** pixels; use `target.client` and the work display origin to convert screen pixels. Confirm bounds and verify one real stroke in a fresh image before batching. For many strokes use one short local script per group, refresh the revision for every gesture, stop on failures and verify progress visually. Never substitute global mouse or keyboard input in work-only mode.
+- When `lite-control status` reports `work_pointer`, omit `--via` on work-screen clicks and strokes. The helper matches the visible control. Use `lite-control observe --window HWND` then `lite-control drag --window HWND --revision REV --path "M 40 80 Q 60 20 100 80"`. Use the coordinate space of the observation. A fresh `capture --display virtual` also supports drag, click, scroll and keys on the composed work screen. Verify actual ink before batching and recheck the viewport. Explicit pen input can take over the system mouse.
+- When an expected dialog is missing, list windows across displays and check the PID, owner_window and title. Bind the dialog separately. Keep the parent on the work screen. Use `lite-control move --pid PID --window HWND --display virtual` or, when the user's control policy permits in-place operation, `lite-control attach --pid PID --window HWND`. Inspect the dialog with its own window revision, verify the outcome and recapture the parent.
 - For local scripts use UTF-8, check `ok` before reading `revision`, and use a fresh PNG path per capture. Calls made by a child process during the same active desktop turn inherit Lite's binding. Do not combine `--window` with `--display`. Use `--display virtual` for work-display operations and moves, never a guessed display number. A helper click with `effect:unverified` needs visual confirmation.
 
 ## Prerequisites
@@ -159,7 +161,7 @@ revision for helper input. A failed action does not authorize escalation.
   application activation. Verify the result with a new capture. Wheel steps are positive up and
   negative down. Verify actual scroll changes in the intended pane.
 - For requested canvas strokes, use a single M/L/H/V/Q/C/Z path per gesture,
-  including lowercase variants. The default is posted messages. Use `--via pen` on supported work-screen canvases.
+  including lowercase variants. Use automatic routing first. Verify each new input route visually.
   A gateway that actually exposes `drag.path` can also use the native foreground
   path with the left button and prior foreground authorization. Omit endpoints,
   element arguments and modifiers on that route. On a standard gateway without

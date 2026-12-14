@@ -255,6 +255,10 @@ impl Desktop {
                             if s["code"] == "waiting" {
                                 return true;
                             }
+                            if !work.busy && !work.unavailable && work.status == s {
+                                this.sync_work_help(window, cx);
+                                return true;
+                            }
                             if s["ok"] == false {
                                 work.unavailable = true;
                             }

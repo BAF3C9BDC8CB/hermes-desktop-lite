@@ -15,6 +15,9 @@ internal static class Program
     static int Main(string[] args)
     {
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+#if LITECUA
+        Standalone.Configure();
+#endif
         if (args is ["--manage-display", var p, var operation] && int.TryParse(p, out int parent))
             return VirtualDisplay.Admin(parent, operation);
         if (args is ["--worker"]) return Worker.Run();
@@ -23,6 +26,9 @@ internal static class Program
             Console.SetOut(new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true });
         try
         {
+#if LITECUA
+            if (Standalone.Handle(args) is int code) return code;
+#endif
             if (args.Length == 0 || args[0] is "help" or "--help") { Console.WriteLine(Wire.Encode(Request.Help())); return 0; }
             if (args is ["--window-probe", var host] && int.TryParse(host, out int hostId))
                 return Task.Run(() => WindowProbe.Run(hostId)).GetAwaiter().GetResult();
@@ -35,10 +41,10 @@ internal static class Program
             if (args is ["driver-restart"] or ["driver-repair"])
             {
                 bool repair = args[0] == "driver-repair";
-                Problem.Check(Bridge.Label == null, "local_only", "Use Lite settings to manage the driver.");
+                Problem.Check(Bridge.Label == null, "local_only", "Use the local display settings to manage the driver.");
                 Problem.Check(!Worker.Running(), "workspace_busy", "Close the work screen first.");
                 var before = Topology.Diagnose();
-                Problem.Check(repair ? before.CanRepair : before.CanRestart, "restart_unavailable", "Check the work display in Lite settings.");
+                Problem.Check(repair ? before.CanRepair : before.CanRestart, "restart_unavailable", "Check the work display diagnostics.");
                 VirtualDisplay.Manage(repair ? "repair" : "restart").GetAwaiter().GetResult();
                 var report = Topology.Diagnose();
                 for (int i = 0; i < 25 && report.State is not ("active" or "ready"); i++)
@@ -74,6 +80,8 @@ internal static class Program
             if (Bridge.Label is string binding)
             {
                 request.Options["session"] = binding;
+                Problem.Check(!request.Has("gesture-panel") && request.Options.GetValueOrDefault("via") != "desktop",
+                    "local_only", "Interactive diagnostics are local-only.");
                 if (request.Command == "resume" && Environment.GetEnvironmentVariable("LITE_CONTROL_OPERATOR") != "1")
                     throw new Problem("user_takeover", "Use the Lite controls to hand the screen back.");
                 if (Bridge.Only && request.Command == "move" && request.Need("display") != "virtual")
@@ -87,7 +95,7 @@ internal static class Program
                 Console.WriteLine(Wire.Encode(new { ok = true, diagnostic = Topology.Diagnose() }));
                 return 0;
             }
-            if (request.Command == "capture") request.Options["output"] = Path.GetFullPath(request.Need("output"));
+            if (request.Command == "capture" && request.Has("output")) request.Options["output"] = Path.GetFullPath(request.Need("output"));
             string response = Client(request).GetAwaiter().GetResult();
             using var doc = JsonDocument.Parse(response);
             Console.WriteLine(response);
@@ -148,18 +156,25 @@ internal static class Program
             try { await pipe.ConnectAsync(250); }
             catch (TimeoutException) when (connecting.ElapsedMilliseconds < 6000)
             {
-                if (Worker.Running()) continue;
+                if (Worker.Running())
+                {
+#if LITECUA
+                    if (connecting.ElapsedMilliseconds > 1800 && !Worker.StandaloneRunning())
+                        throw new Problem("workspace_busy", "Another desktop client owns the work screen.");
+#endif
+                    continue;
+                }
                 if (request.Command is "status" or "displays" or "windows" or "peek") return Wire.Encode(Engine.Offline(request));
                 Problem.Check(request.Command is "start" or "gate", "not_started", "Start a local workspace first");
                 Launch();
                 await pipe.ConnectAsync(6000);
             }
         }
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(request.Command == "stop" ? 45 : 20));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(request.Has("gesture-panel") ? 130 : request.Command == "stop" ? 45 : 20));
         try
         {
             await Wire.Write(pipe, packet, timeout.Token);
-            return await Wire.Read(pipe, (request.Command is "frame" or "desktop" ? 32 : 2) * 1024 * 1024, timeout.Token);
+            return await Wire.Read(pipe, (request.Command is "frame" or "desktop" or "capture" ? 32 : 2) * 1024 * 1024, timeout.Token);
         }
         catch (Exception e) when (e is IOException or OperationCanceledException)
         {
@@ -170,9 +185,16 @@ internal static class Program
 
 internal static class Worker
 {
-    internal static readonly string PipeName = $"HermesLiteControl-v2-{Process.GetCurrentProcess().SessionId}-{WindowsIdentity.GetCurrent().User!.Value}";
-    private static string MutexName => @"Local\" + PipeName;
-    internal static string PauseName(string session) => MutexName + "-pause-" + session;
+    // Both products use the same signed adapter. A shared mutex prevents two
+    // owners. Separate pipe names prevent crossover between their clients.
+    static readonly string Desktop = $"HermesLiteControl-v2-{Process.GetCurrentProcess().SessionId}-{WindowsIdentity.GetCurrent().User!.Value}";
+#if LITECUA
+    internal static readonly string PipeName = "LiteCUA-" + Desktop;
+#else
+    internal static readonly string PipeName = Desktop;
+#endif
+    private static string MutexName => @"Local\" + Desktop;
+    internal static string PauseName(string session) => @"Local\" + PipeName + "-pause-" + session;
     internal static int CloseIdleDisplay()
     {
         using var singleton = new Mutex(false, MutexName, out bool first);
@@ -191,8 +213,19 @@ internal static class Worker
             using (stop) stop.Set();
         }
     }
+#if LITECUA
+    internal static bool StandaloneRunning()
+    {
+        if (!Mutex.TryOpenExisting(@"Local\" + PipeName, out var app)) return false;
+        app.Dispose();
+        return true;
+    }
+#endif
     internal static int Run()
     {
+#if LITECUA
+        using var app = new Mutex(false, @"Local\" + PipeName);
+#endif
         using var singleton = new Mutex(false, MutexName, out bool first);
         if (!first) return 2;
         using var context = new ApplicationContext();

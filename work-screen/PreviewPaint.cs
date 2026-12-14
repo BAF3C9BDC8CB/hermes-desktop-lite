@@ -41,16 +41,13 @@ internal sealed partial class PreviewWindow
         }
         yield return Next("hide", T("隐藏预览", "Hide preview"), 36);
         yield return Next("zoom", expanded ? T("还原", "Restore") : T("放大", "Enlarge"), 36);
-        yield return Next("fold", folded ? T("展开", "Expand") : T("收起", "Collapse"), 36);
+        yield return Next("minimize", T("最小化到任务栏", "Minimize to taskbar"), 36);
         right -= Unit(13);
         yield return Next("stop", T("停止电脑操作", "Stop computer use"));
         if (assisting)
         {
-            if (!folded)
-            {
-                int width = Unit(english ? 146 : 122);
-                yield return new("complete-assist", new((Width - width) / 2, Height / 2 + Unit(24), width, Unit(30)), T("已完成，继续", "Done, continue"));
-            }
+            int width = Unit(english ? 146 : 122);
+            yield return new("complete-assist", new((Width - width) / 2, Height / 2 + Unit(24), width, Unit(30)), T("已完成，继续", "Done, continue"));
             yield return Next(paused ? "resume" : "pause", paused ? T("继续操作", "Resume") : T("暂停操作", "Pause"));
             yield break;
         }
@@ -146,7 +143,7 @@ internal sealed partial class PreviewWindow
         {
             string name = id switch
             {
-                "fold" => folded ? "chrome-restore" : "chrome-minimize",
+                "minimize" => "chrome-minimize",
                 "zoom" => expanded ? "chrome-restore" : "chrome-maximize",
                 "hide" => "chrome-close",
                 "takeback" => "arrow-back-up",
@@ -177,7 +174,7 @@ internal sealed partial class PreviewWindow
         if (tint != null) g.DrawImage(tint, ClientRectangle);
         int top = Unit(Header), cy = top / 2;
         var area = new Rectangle(Unit(Inset), top, Width - Unit(Inset) * 2, Height - top - Unit(Footer));
-        if (!folded && area.Height > 0)
+        if (area.Height > 0)
         {
             var saved = g.Save();
             using var clip = Rounded(area, Unit(5));
@@ -200,7 +197,9 @@ internal sealed partial class PreviewWindow
             {
                 double factor = Math.Min((double)area.Width / frame.Width, (double)area.Height / frame.Height);
                 int w = (int)Math.Round(frame.Width * factor), h = (int)Math.Round(frame.Height * factor);
-                g.DrawImage(frame, new Rectangle((Width - w) / 2, area.Top + (area.Height - h) / 2, w, h));
+                var dest = new Rectangle((Width - w) / 2, area.Top + (area.Height - h) / 2, w, h);
+                if (dest.Size == frame.Size) g.DrawImageUnscaled(frame, dest.Location);
+                else g.DrawImage(frame, dest);
             }
             else Label(g, paused ? T("已暂停", "Paused") : T("正在获取副屏画面", "Waiting for preview"), area, colors[1], 12, false, true);
             g.Restore(saved);

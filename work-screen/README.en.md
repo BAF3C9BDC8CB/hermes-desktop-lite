@@ -35,9 +35,11 @@ If an interrupt or steer has no definite receipt, Lite marks the delivery unconf
 
 ## During a task
 
+Windows 11 24H2 and newer can detect compatible precision touchpads. During a work-screen touch gesture, Lite can compensate for suppressed cursor movement, left clicks and vertical two-finger scrolling. Compensation targets the active client and may be unavailable in apps that ignore window messages.
+
 After handing off a window, use `computer_use` capture with `app="screen"` and `mode="vision"` to see the whole work display, including menus and dialogs. Recapture the target window before window input. Display and window images have different coordinate origins.
 
-Use `lite-control inspect` for accessible controls. If a window times out, check the work display before retrying. On an ink canvas, `lite-control drag --window HWND --revision REV --via pen --path "M 40 80 Q 60 20 100 80"` draws one stroke on a visible work window. Use physical client pixels. Pen input can activate the target.
+Use `lite-control inspect` for accessible controls. For a work-screen stroke use `lite-control drag --window HWND --revision REV --path "M 40 80 Q 60 20 100 80"`. Automatic routing chooses window messages or touch. Verify the result visually. Explicit pen input can take over the system cursor. If a dialog is missing, check all displays and confirm its owner. In smart mode a window can stay on the main monitor while another is on the work screen.
 
 - **Preview** Drag the preview to move it or drag a corner to resize. Hiding the preview leaves the task running. Reopen it from the chat toolbar.
 - **Personal assistance** Hermes can return a specific window for you to sign in or complete verification. Finish in the app, then click **Done, continue**. Other apps can stay on the work screen.

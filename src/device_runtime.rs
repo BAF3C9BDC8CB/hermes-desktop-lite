@@ -6,6 +6,53 @@ use std::{
 
 static BUNDLE: &[u8] = include_bytes!("../assets/device/windows-x64.zip");
 
+// A gateway launches its daemon from a short-lived Bash command. Keep the
+// cursor alive across calls, but never beyond the owning Lite process.
+pub(crate) fn serve_cursor() -> Result<()> {
+    use std::os::windows::{
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        process::CommandExt,
+    };
+    use windows_sys::Win32::{
+        Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+        System::Threading::{
+            CREATE_NO_WINDOW, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForMultipleObjects,
+            WaitForSingleObject,
+        },
+    };
+
+    let mut args = std::env::args_os().skip(2);
+    ensure!(args.next().as_deref() == Some(std::ffi::OsStr::new("serve")), "Expected serve");
+    let pid = std::env::var("HERMES_LITE_CUA_OWNER")?.parse::<u32>()?;
+    let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if raw.is_null() {
+        return Err(io::Error::last_os_error().into());
+    }
+    let owner = unsafe { OwnedHandle::from_raw_handle(raw) };
+    ensure!(
+        unsafe { WaitForSingleObject(owner.as_raw_handle(), 0) } == WAIT_TIMEOUT,
+        "Desktop client exited"
+    );
+    let driver = directory().context("Missing device runtime")?.join("cua-driver.exe");
+    let mut child = std::process::Command::new(driver)
+        .arg("serve")
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()?;
+    let handles = [child.as_raw_handle(), owner.as_raw_handle()];
+    let event = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+    if event == WAIT_OBJECT_0 {
+        let status = child.wait()?;
+        ensure!(status.success(), "Cursor daemon exited with {status}");
+    } else {
+        // Only this exact child, never other sessions or applications it opened.
+        child.kill()?;
+        child.wait()?;
+        ensure!(event == WAIT_OBJECT_0 + 1, "Cursor wait failed");
+    }
+    Ok(())
+}
+
 pub(crate) fn directory() -> Option<PathBuf> {
     Some(
         dirs::data_local_dir()?

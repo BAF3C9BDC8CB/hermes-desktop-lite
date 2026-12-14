@@ -75,7 +75,7 @@ try{
     $blocked=Run-Driver click @{pid=$sample.Id;window_id=$hwnd;x=110;y=140}
     Assert-Bridge ($blocked.isError -and $blocked.code -eq 'stale_observation') 'missing capture refusal'
     $status=Run-Local status --session other
-    Assert-Bridge ($status.running -and $status.version -eq '2.0.15') 'Lite-owned session binding'
+    Assert-Bridge ($status.running -and $status.version -eq '2.0.18') 'Lite-owned session binding'
     $null=Run-Local pause
     $blocked=Run-Driver get_window_state @{pid=$sample.Id;window_id=$hwnd}
     Assert-Bridge ($blocked.isError -and $blocked.code -eq 'paused') 'paused device'

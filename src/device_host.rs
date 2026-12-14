@@ -296,6 +296,7 @@ impl Host {
             }
             if let Ok(exe) = env::current_exe() {
                 command.env("HERMES_LITE_CUA_HELPER", shell_path(&exe));
+                command.env("HERMES_LITE_CUA_OWNER", std::process::id().to_string());
             }
         }
         if let Ok(path) = env::join_paths(paths) {

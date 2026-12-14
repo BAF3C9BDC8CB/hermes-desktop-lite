@@ -17,8 +17,8 @@ internal static class Native
     [DllImport("user32")] internal static extern bool IsIconic(nint h);
     [DllImport("user32")] internal static extern bool IsZoomed(nint h);
     [DllImport("user32")] internal static extern uint GetWindowThreadProcessId(nint h, out int pid);
-    [DllImport("user32", SetLastError = true)] private static extern bool GetWindowRect(nint h, out Rect rect);
-    [DllImport("user32", SetLastError = true)] private static extern bool SetWindowPos(nint h, nint after, int x, int y, int w, int height, uint flags);
+    [DllImport("user32", SetLastError = true)] internal static extern bool GetWindowRect(nint h, out Rect rect);
+    [DllImport("user32", SetLastError = true)] internal static extern bool SetWindowPos(nint h, nint after, int x, int y, int w, int height, uint flags);
     [DllImport("user32")] internal static extern nint WindowFromPoint(Point pt);
     [DllImport("user32")] internal static extern bool PrintWindow(nint h, nint dc, uint flags);
     [DllImport("user32")] internal static extern nint GetAncestor(nint h, uint flags);
@@ -39,8 +39,21 @@ internal static class Native
         if (!SetWindowPos(h, 0, r.X, r.Y, r.Width, r.Height, noActivate | noOwnerZOrder | (raise ? 0 : noZOrder)))
             throw new Win32Exception();
     }
-    [DllImport("user32", EntryPoint = "GetWindowLongW")] static extern int GetWindowLong(nint h, int index);
+    [DllImport("user32", EntryPoint = "GetWindowLongW", SetLastError = true)] static extern int GetWindowLong(nint h, int index);
+    [DllImport("user32", SetLastError = true)] static extern int SetWindowLongW(nint h, int index, int value);
+    internal static bool SetNoActivate(nint h, bool enabled)
+    {
+        const int style = -20, noActivate = 0x08000000;
+        var current = GetWindowLong(h, style);
+        if (current == 0 && Marshal.GetLastWin32Error() != 0) throw new Win32Exception();
+        int next = enabled ? current | noActivate : current & ~noActivate;
+        if (next == current) return false;
+        int previous = SetWindowLongW(h, style, next);
+        if (previous == 0 && Marshal.GetLastWin32Error() != 0) throw new Win32Exception();
+        return (previous & noActivate) != (next & noActivate);
+    }
     internal static bool IsTopmost(nint h) => (GetWindowLong(h, -20) & 0x8) != 0;
+    internal static bool IsPopup(nint h) => (GetWindowLong(h, -16) & unchecked((int)0x80000000)) != 0;
 
     internal static void PinPreview(nint h)
     {
@@ -68,6 +81,7 @@ internal static class Native
         if (!SetWindowPos(window, 0, 0, 0, 0, 0, noSize | noMove | noActivate | noOwnerZOrder))
             throw new Win32Exception();
     }
+
     internal static void Require(bool ok, string message)
     {
         if (!ok) throw new InvalidOperationException(message);

@@ -107,7 +107,7 @@ internal static class Controls
     }
 }
 
-internal static class Messages
+internal static partial class Messages
 {
     internal static Point PointOf(Request q) => new(q.Number("x"), q.Number("y"));
     internal static Point Absolute(Target t, Point p)
@@ -125,12 +125,12 @@ internal static class Messages
             "occluded", "Point is covered or not owned by this target");
         return child;
     }
-    static int Packed(Point p)
+    internal static int Packed(Point p)
     {
         Check(p.X >= short.MinValue && p.X <= short.MaxValue && p.Y >= short.MinValue && p.Y <= short.MaxValue, "coordinate_overflow", "Coordinates cannot be encoded");
         return (p.Y << 16) | (ushort)p.X;
     }
-    static void Send(nint hwnd, uint msg, int wp, int lp)
+    internal static void Send(nint hwnd, uint msg, int wp, int lp)
     {
         Check(PostMessageW(hwnd, msg, wp, lp), "message_rejected", "Window rejected the message");
     }
@@ -152,14 +152,15 @@ internal static class Messages
         }
         return "unverified";
     }
-    internal static async Task<string> Type(Target t, string text, Action begin, Action verify)
+    internal static async Task<string> Type(Target t, string text, Action begin, Action verify, nint clicked = 0)
     {
         Check(!text.Any(char.IsSurrogate), "unsupported_text", "Use UIA for supplementary characters");
+        if (clicked != 0) CheckedReceiver(t, clicked);
         begin();
         foreach (char c in text)
         {
             verify();
-            Send(t.H, 0x102, c, 1);
+            Send(clicked == 0 ? t.H : CheckedReceiver(t, clicked), 0x102, c, 1);
             await Task.Delay(12);
         }
         return "unverified";

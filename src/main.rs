@@ -125,6 +125,7 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     match std::env::args_os().nth(1).as_deref().and_then(std::ffi::OsStr::to_str) {
         Some("--lite-event") => return local_events::cli(),
+        Some("--device-cua-serve") => return device_runtime::serve_cursor(),
         Some("--device-screenshot-args") => return device_screenshot::convert_request(),
         Some("--device-screenshot-result") => {
             return device_screenshot::forward(&std::env::args().nth(2).unwrap_or_default());

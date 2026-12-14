@@ -1,5 +1,4 @@
 using ScreenLab;
-using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 
@@ -19,22 +18,22 @@ internal sealed partial class PreviewWindow : Form
     Bitmap? frame;
     Size resolution;
     string[] apps = [];
-    bool paused, ready, folded, expanded, positioned, assisting;
+    bool paused, ready, expanded, positioned, assisting;
     string? helpText;
     Rectangle normal;
     string hover = "", pressed = "";
     const int Header = 28, Footer = 5, Inset = 5;
     int Unit(float n) => (int)Math.Round(n * DeviceDpi / 96.0);
     string T(string cn, string en) => english ? en : cn;
-    internal bool NeedsFrame => Visible && !folded && !paused && !assisting;
+    internal bool NeedsFrame => Visible && WindowState != FormWindowState.Minimized && !paused && !assisting;
     protected override bool ShowWithoutActivation => true;
     protected override CreateParams CreateParams
     {
         get
         {
             var p = base.CreateParams;
-            p.ExStyle |= 0x08000080; // WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
-            p.Style |= 0x40000; // WS_THICKFRAME supplies native edge resizing
+            p.ExStyle = (p.ExStyle & ~0x80) | 0x08040000; // NOACTIVATE | APPWINDOW
+            p.Style |= 0x60000; // THICKFRAME | MINIMIZEBOX
             return p;
         }
     }
@@ -43,11 +42,16 @@ internal sealed partial class PreviewWindow : Form
     {
         this.command = command;
         hintDelay.Tick += ShowHint;
+#if LITECUA
+        Text = T("LiteCUA · 工作屏", "LiteCUA · Work screen");
+#else
         Text = T("Hermes Lite · 工作屏", "Hermes Lite · Work screen");
+#endif
         FormBorderStyle = FormBorderStyle.None;
         AutoScaleMode = AutoScaleMode.None;
         StartPosition = FormStartPosition.Manual;
-        ShowInTaskbar = false;
+        ShowInTaskbar = true;
+        MinimizeBox = true;
         TopMost = true;
         DoubleBuffered = true;
         ResizeRedraw = true;
@@ -70,7 +74,7 @@ internal sealed partial class PreviewWindow : Form
     {
         var a = Area;
         int w = Math.Clamp(r.Width, Math.Min(Unit(340), a.Width), a.Width);
-        int h = folded ? Unit(Header) : Math.Clamp(r.Height, Math.Min(Unit(208), a.Height), a.Height);
+        int h = Math.Clamp(r.Height, Math.Min(Unit(208), a.Height), a.Height);
         return new(Math.Clamp(r.X, a.Left, a.Right - w), Math.Clamp(r.Y, a.Top, a.Bottom - h), w, h);
     }
 
@@ -81,7 +85,8 @@ internal sealed partial class PreviewWindow : Form
         var a = Area;
         int width = Math.Clamp(a.Width * 28 / 100, Unit(396), Unit(550));
         int height = Unit(Header + Footer) + (width - Unit(Inset * 2)) * resolution.Height / resolution.Width;
-        var initial = new Rectangle(a.Right - width - Unit(14), a.Top + (a.Height - height) * 3 / 10, width, height);
+        int top = a.Top + Math.Max(Unit(98), (a.Height - height) * 14 / 100);
+        var initial = new Rectangle(a.Right - width - Unit(14), top, width, height);
         if (Environment.GetEnvironmentVariable("LITE_PREVIEW_RECT") is string saved &&
             JsonSerializer.Deserialize<int[]>(saved) is [var x, var y, var w, var h] &&
             x is >= 0 and < 100000 && y is >= 0 and < 100000 && w is >= 300 and < 100000 && h is >= 160 and < 100000)
@@ -92,11 +97,11 @@ internal sealed partial class PreviewWindow : Form
 
     void Remember()
     {
-        if (!positioned) return;
+        if (!positioned || WindowState == FormWindowState.Minimized) return;
         Bounds = Fit(Bounds);
         // Moving or resizing the enlarged view must not replace the restore rectangle.
         if (expanded) return;
-        normal = folded ? new Rectangle(Location, normal.Size) : Bounds;
+        normal = Bounds;
         int Logical(int n) => (int)Math.Round(n * 96.0 / DeviceDpi);
         var r = normal;
         command("bounds " + JsonSerializer.Serialize(new[] { Logical(r.X - Area.X), Logical(r.Y - Area.Y), Logical(r.Width), Logical(r.Height) }));
@@ -114,7 +119,7 @@ internal sealed partial class PreviewWindow : Form
             pressed = "";
             assisting = help;
             helpText = question;
-            if (help && folded) ToggleSize("fold");
+            if (help && WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
         }
         resolution = size;
         if (!positioned) Position();
@@ -124,7 +129,7 @@ internal sealed partial class PreviewWindow : Form
             Show();
             Native.PinPreview(Handle);
         }
-        else if (!Native.IsTopmost(Handle))
+        else if (WindowState != FormWindowState.Minimized && !Native.IsTopmost(Handle))
         {
             // Form.TopMost can remain true after Windows changes the actual z-order band.
             Native.PinPreview(Handle);
@@ -135,34 +140,18 @@ internal sealed partial class PreviewWindow : Form
         if (hover is "resume" or "pause") Hover("");
         Invalidate();
     }
-    internal void Conceal() { Hover(""); Hide(); NoFrame(); }
+    internal void Conceal() { Hover(""); Hide(); WindowState = FormWindowState.Normal; NoFrame(); }
     internal void NoFrame()
     {
         frame?.Dispose(); frame = null; ready = false;
+        pending?.Dispose(); pending = null;
         Invalidate();
     }
-    internal Bitmap Buffer(Size size)
-    {
-        if (frame != null && frame.Size != size) NoFrame();
-        return frame ??= new Bitmap(size.Width, size.Height, PixelFormat.Format24bppRgb);
-    }
-    internal void FrameReady()
-    {
-        if (!ready) { ready = true; Invalidate(); return; }
-        Invalidate(new Rectangle(0, Unit(Header), Width, Math.Max(1, Height - Unit(Header + Footer))));
-    }
-
     void ToggleSize(string action)
     {
-        if (action == "fold")
-        {
-            folded = !folded;
-            expanded = false;
-            Bounds = Fit(normal);
-        }
+        if (action == "minimize") WindowState = FormWindowState.Minimized;
         else
         {
-            folded = false;
             expanded = !expanded;
             var a = Area;
             int w = Math.Max(normal.Width, a.Width * 62 / 100);
@@ -178,12 +167,9 @@ internal sealed partial class PreviewWindow : Form
         if (p.Y >= Unit(2) && ButtonAt(p) != "") return 1;
         int edge = Unit(6);
         bool l = p.X < edge, r = p.X >= Width - edge, t = p.Y < edge, b = p.Y >= Height - edge;
-        if (!folded)
-        {
-            if (t) return l ? 13 : r ? 14 : 12;
-            if (b) return l ? 16 : r ? 17 : 15;
-            if (l || r) return l ? 10 : 11;
-        }
+        if (t) return l ? 13 : r ? 14 : 12;
+        if (b) return l ? 16 : r ? 17 : 15;
+        if (l || r) return l ? 10 : 11;
         return 2;
     }
     protected override void WndProc(ref Message m)
@@ -203,11 +189,12 @@ internal sealed partial class PreviewWindow : Form
             case 0x84:
                 var p = PointToClient(new Point(unchecked((short)(long)m.LParam), unchecked((short)((long)m.LParam >> 16))));
                 m.Result = Hit(p); return;
-            case 0xa3 when m.WParam == 2: ToggleSize(folded ? "fold" : "zoom"); return;
+            case 0x10: command("hide"); return;
+            case 0xa3 when m.WParam == 2: ToggleSize("zoom"); return;
             case 0x24:
                 base.WndProc(ref m);
                 Marshal.WriteInt32(m.LParam, 24, Unit(340));
-                Marshal.WriteInt32(m.LParam, 28, Unit(folded ? Header : 208));
+                Marshal.WriteInt32(m.LParam, 28, Unit(208));
                 return;
             case 0x216: // Keep the viewer off its own source display during a drag.
             case 0x214:
@@ -261,12 +248,12 @@ internal sealed partial class PreviewWindow : Form
         pressed = "";
         Invalidate();
         if (id == "" || e.Button != MouseButtons.Left || id != ButtonAt(e.Location)) return;
-        if (id is "fold" or "zoom") ToggleSize(id);
+        if (id is "minimize" or "zoom") ToggleSize(id);
         else command(id);
     }
     protected override void Dispose(bool disposing)
     {
-        if (disposing) { hintDelay.Dispose(); hint?.Dispose(); frame?.Dispose(); tint?.Dispose(); foreach (var path in glyphs.Values) path.Dispose(); }
+        if (disposing) { hintDelay.Dispose(); hint?.Dispose(); frame?.Dispose(); pending?.Dispose(); tint?.Dispose(); foreach (var path in glyphs.Values) path.Dispose(); }
         base.Dispose(disposing);
     }
 }

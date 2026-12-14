@@ -16,6 +16,7 @@ internal sealed class Watcher : ApplicationContext
     PreviewWindow? viewer;
     Screen? source;
     bool dismissed, announced;
+    int unchangedFrames;
 
     Watcher(string label, bool preview)
     {
@@ -60,6 +61,8 @@ internal sealed class Watcher : ApplicationContext
                 video.Stop();
                 if (viewer?.Visible == true) viewer.Conceal();
                 announced = false;
+                unchangedFrames = 0;
+                video.Interval = 100;
             }
             else
             {
@@ -97,11 +100,10 @@ internal sealed class Watcher : ApplicationContext
         if (!Valid() || (long)area.Width * area.Height > 16000000) { viewer.NoFrame(); return; }
         try
         {
-            var buffer = viewer.Buffer(area.Size);
-            using (var g = Graphics.FromImage(buffer))
-                g.CopyFromScreen(area.Location, Point.Empty, area.Size, CopyPixelOperation.SourceCopy);
+            viewer.ReadFrame(area);
             if (!Valid()) { viewer.NoFrame(); return; }
-            viewer.FrameReady();
+            unchangedFrames = viewer.PublishFrame() ? 0 : Math.Min(12, unchangedFrames + 1);
+            video.Interval = unchangedFrames switch { >= 12 => 500, >= 6 => 250, _ => 100 };
             if (!announced) { Command("ready"); announced = true; }
         }
         catch (Exception e) when (e is System.ComponentModel.Win32Exception or ArgumentException or System.Runtime.InteropServices.ExternalException)

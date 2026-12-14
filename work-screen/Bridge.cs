@@ -100,6 +100,7 @@ internal sealed partial class Engine
     async Task<object> ReturnAll()
     {
         frames.Clear();
+        ClearTransient();
         foreach (var t in targets.Values.ToArray())
         {
             await t.Return(); targets.Remove(t.H); t.Dispose();
