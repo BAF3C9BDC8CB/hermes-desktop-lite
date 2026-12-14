@@ -33,6 +33,12 @@ An idle chat wakes on delivery. A busy chat uses its own profile’s busy input 
 
 If an interrupt or steer has no definite receipt, Lite marks the delivery unconfirmed. Check `lite-event list` for `uncertain=true`, then compare the chat history and actual progress before acting.
 
+## Action feedback
+
+Append `--after auto` to a local `lite-control` input for a settled frame and a fresh revision. Add `--output` with a new absolute PNG path to save the image. With `--crop`, add the `image_region` offset to local image coordinates. Wait for pixels to change, a window to appear or close, or a named element to appear or become enabled. Check `wait.matched` before continuing. A timeout does not undo an input.
+
+`inspect` lists actions supported by each control. Read a field or grid cell, set a toggle, select an item, expand a node or adjust a value. `fill` verifies up to eight empty fields one by one. Completed fields remain populated on interruption. Check the form before submitting separately.
+
 ## During a task
 
 Windows 11 24H2 and newer can detect compatible precision touchpads. During a work-screen touch gesture, Lite can compensate for suppressed cursor movement, left clicks and vertical two-finger scrolling. Compensation targets the active client and may be unavailable in apps that ignore window messages.

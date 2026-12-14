@@ -174,7 +174,7 @@ internal static class Program
         try
         {
             await Wire.Write(pipe, packet, timeout.Token);
-            return await Wire.Read(pipe, (request.Command is "frame" or "desktop" or "capture" ? 32 : 2) * 1024 * 1024, timeout.Token);
+            return await Wire.Read(pipe, (request.Feedback || request.Command is "frame" or "desktop" or "capture" ? 32 : 2) * 1024 * 1024, timeout.Token);
         }
         catch (Exception e) when (e is IOException or OperationCanceledException)
         {

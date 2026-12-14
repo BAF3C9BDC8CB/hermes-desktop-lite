@@ -114,11 +114,19 @@ try {
     $o=Run-Tool inspect --window $h --labels
     $field=$o.fields|Where-Object role -eq edit|Select-Object -First 1
     Assert-Condition ($null -ne $field) 'UIA edit discovery'
-    $put=Run-Tool type --window $h --field $field.field --revision $o.revision --text '中文输入'
+    $changedPath=Join-Path $work.FullName 'changed.png'
+    $put=Run-Tool type --window $h --field $field.field --revision $o.revision --text '中文输入' --after changed --crop --output $changedPath
+    Assert-Condition ($put.wait.matched -and $put.revision -ne $o.revision -and (Test-Path -LiteralPath $changedPath)) 'verified action and fresh image'
+    $region=[Drawing.Bitmap]::FromFile($changedPath)
+    try {
+        Assert-Condition ($region.Width -eq $put.image_region.width -and $region.Height -eq $put.image_region.height) 'changed image geometry'
+    } finally { $region.Dispose() }
     $state=Read-Fixture
-    Write-Output ($put | ConvertTo-Json -Compress)
+    Write-Output ($put | ConvertTo-Json -Compress -Depth 8)
     Assert-Condition ($put.effect -eq 'verified' -and $state.edit -ceq '中文输入' -and $state.changes -ge 1) 'UIA draft verified by application'
     $o=Run-Tool inspect --window $h
+    $read=Run-Tool read --window $h --field $field.field --revision $o.revision
+    Assert-Condition ($read.text -ceq $state.edit -and $read.revision -eq $o.revision) 'targeted control read keeps the inspect revision'
     Check-Error occupied_field type --window $h --field $field.field --revision $o.revision --text 'overwrite'
     $after=Read-Fixture
     Assert-Condition ($after.edit -ceq $state.edit -and $after.changes -eq $state.changes) 'existing draft unchanged'

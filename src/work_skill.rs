@@ -17,7 +17,8 @@ const CONTENT: &str = include_str!("../skills/lite-desktop-control/SKILL.md");
 
 // Recognize only exact revisions whose guidance is included in CONTENT.
 // The second 2.0.0 variant adds screenshot coordinates and draft verification.
-const BUNDLED: [&str; 12] = [
+const BUNDLED: [&str; 13] = [
+    "8384a45d4106c573b2b646f08f39fd6ba4c6dbffa3faaca9872f573bef0bfb14",
     "129f978f7770138d19740f4dbcb1fd8289c79545d2d8eabfc16562bf02c8e197",
     "28f5cdb107933e894dcc11167f99befa01785acafbfb848fc097106625011b08",
     "d3a38c587d3de2c15392c6fdec7f35ab3f901ef1aff179bbf9ea106ae4a29a14",

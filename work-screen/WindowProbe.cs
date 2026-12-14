@@ -14,7 +14,7 @@ internal sealed class WindowProbe : IDisposable
     readonly bool pixels;
     readonly Target target;
 
-    WindowProbe(Target target, bool pixels)
+    internal WindowProbe(Target target, bool pixels)
     {
         this.target = target;
         this.pixels = pixels;
@@ -34,18 +34,19 @@ internal sealed class WindowProbe : IDisposable
         finally { process.Dispose(); }
     }
 
-    async Task<JsonElement> Exchange(object request, Action? begin = null)
+    async Task<JsonElement> Exchange(object request, Action? begin = null, Action? verify = null, int timeout = 3000)
     {
-        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        using var limit = new CancellationTokenSource(timeout);
         try
         {
             await process.StandardInput.WriteLineAsync(Wire.Encode(request).AsMemory(), limit.Token);
             var result = await Read();
-            if (result.TryGetProperty("prepared", out _) && begin != null)
+            while (result.TryGetProperty("prepared", out _) && begin != null)
             {
                 // Only the live session may commit an input. Recheck the target,
                 // revision, pause and stop state immediately before authorizing it.
                 begin();
+                begin = verify;
                 await process.StandardInput.WriteLineAsync("commit".AsMemory(), limit.Token);
                 result = await Read();
             }
@@ -68,6 +69,29 @@ internal sealed class WindowProbe : IDisposable
     }
 
     object Identity => new { pid = target.Id, hwnd = (long)target.H, marker = target.Marker };
+    internal async Task<JsonElement> ReadControl(Request request)
+    {
+        try { return await Exchange(request); }
+        catch { target.Invalidate(); throw; }
+    }
+
+    internal async Task<(bool same, bool changed)> Sample()
+    {
+        var s = await Exchange(new { Identity, sample = true });
+        return (s.GetProperty("same").GetBoolean(), s.GetProperty("changed").GetBoolean());
+    }
+    internal async Task<(Rectangle, byte[])> Export(bool crop)
+    {
+        var s = await Exchange(new { crop });
+        return (new Rectangle(s.GetProperty("x").GetInt32(), s.GetProperty("y").GetInt32(),
+            s.GetProperty("width").GetInt32(), s.GetProperty("height").GetInt32()), s.GetProperty("png").GetBytesFromBase64());
+    }
+    internal static async Task<bool> WaitElement(Target t, string label, bool enabled, int ms)
+    {
+        using var probe = new WindowProbe(t, false);
+        var s = await probe.Exchange(new { probe.Identity, label, enabled, ms }, timeout: ms + 500);
+        return s.GetProperty("matched").GetBoolean();
+    }
 
     internal static async Task<JsonElement> Inspect(Target t, bool labels)
     {
@@ -82,13 +106,13 @@ internal sealed class WindowProbe : IDisposable
         catch { probe.Dispose(); throw; }
     }
 
-    internal static async Task<(string effect, string route)> Act(Target t, Request request, Action begin)
+    internal static async Task<(string effect, string route)> Act(Target t, Request request, Action begin, Action? verify = null)
     {
         var probe = t.Probe ?? throw new Problem("unknown_field", "Inspect this window before using a control.");
         t.Probe = null;
         try
         {
-            var result = await probe.Exchange(request, begin);
+            var result = await probe.Exchange(request, begin, verify, request.Command == "fill" ? 7500 : 3000);
             return (result.GetProperty("effect").GetString()!, result.GetProperty("route").GetString()!);
         }
         catch (Problem e) when (e.Code == "occupied_field" && t.Revision == request.Need("revision"))
@@ -120,6 +144,13 @@ internal sealed class WindowProbe : IDisposable
             using var t = new Target(id.GetProperty("pid").GetInt32(), (nint)id.GetProperty("hwnd").GetInt64(),
                 id.GetProperty("marker").GetString()!);
             Check(t.Live, "target_changed", "Window identity changed.");
+            if (first.TryGetProperty("sample", out _)) { Observation.Run(t, first, input); return 0; }
+            if (first.TryGetProperty("label", out var label))
+            {
+                bool matched = Controls.WaitElement(t, label.GetString()!, first.GetProperty("enabled").GetBoolean(), first.GetProperty("ms").GetInt32());
+                Console.WriteLine(Wire.Encode(new { ok = true, matched }));
+                return 0;
+            }
             if (first.TryGetProperty("width", out var width))
             {
                 var size = new Size(width.GetInt32(), first.GetProperty("height").GetInt32());
@@ -140,11 +171,21 @@ internal sealed class WindowProbe : IDisposable
             {
                 var req = JsonSerializer.Deserialize<Request>(line, Wire.Json)!;
                 req.Validate();
-                Check(req.Window == t.H && req.Command is "invoke" or "type", "invalid_target", "Wrong field target.");
+                if (req.Command == "read" && req.Window == t.H)
+                {
+                    Console.WriteLine(Wire.Encode(Controls.Read(t, req)));
+                    continue;
+                }
+                Check(req.Window == t.H && req.IsInput, "invalid_target", "Wrong field target.");
                 try
                 {
-                    var (effect, route) = req.Command == "invoke" ? Controls.Invoke(t, req, Commit)
-                        : Controls.SetValue(t, req, req.Need("text"), Commit).GetAwaiter().GetResult();
+                    var (effect, route) = req.Command switch
+                    {
+                        "invoke" => Controls.Invoke(t, req, Commit),
+                        "type" => Controls.SetValue(t, req, req.Need("text"), Commit).GetAwaiter().GetResult(),
+                        "fill" => Controls.Fill(t, req, Commit).GetAwaiter().GetResult(),
+                        _ => Controls.Adjust(t, req, Commit)
+                    };
                     Console.WriteLine(Wire.Encode(new { ok = true, effect, route }));
                     break;
                 }

@@ -6,9 +6,9 @@ using static LiteControl.Problem;
 
 namespace LiteControl;
 
-internal sealed record Field(AutomationElement Element, Rectangle Bounds, bool Editable);
+internal sealed record Field(AutomationElement Element, Rectangle Bounds, string Role, string? Label);
 
-internal static class Controls
+internal static partial class Controls
 {
     static Rectangle Frame(AutomationElement e)
     {
@@ -19,7 +19,10 @@ internal static class Controls
     {
         var layout = t.Current;
         var root = AutomationElement.FromHandle(t.H);
-        var condition = new OrCondition(new[] { ControlType.Edit, ControlType.Document, ControlType.Button }
+        var condition = new OrCondition(new[] { ControlType.Edit, ControlType.Document, ControlType.Button,
+            ControlType.CheckBox, ControlType.RadioButton, ControlType.ListItem, ControlType.TabItem,
+            ControlType.ComboBox, ControlType.TreeItem, ControlType.Slider, ControlType.Spinner,
+            ControlType.ScrollBar, ControlType.List, ControlType.DataGrid, ControlType.Table, ControlType.Pane, ControlType.Tree }
             .Select(k => new PropertyCondition(AutomationElement.ControlTypeProperty, k)).ToArray<Condition>());
         var items = new List<object>();
         foreach (AutomationElement e in root.FindAll(TreeScope.Descendants, condition))
@@ -29,26 +32,26 @@ internal static class Controls
             if (c.IsPassword || c.ProcessId != t.Id || !c.IsEnabled || c.IsOffscreen) continue;
             var rect = Frame(e);
             if (!layout.Client.Contains(rect) || rect.Width < 2 || rect.Height < 2) continue;
-            bool editable = c.ControlType != ControlType.Button;
-            if (editable && (!e.TryGetCurrentPattern(ValuePattern.Pattern, out var v) || ((ValuePattern)v).Current.IsReadOnly)) continue;
-            if (!editable && !e.TryGetCurrentPattern(InvokePattern.Pattern, out _)) continue;
+            var (role, actions, state) = Describe(e, c.ControlType);
+            if (actions.Length == 0) continue;
             int key = items.Count + 1;
-            t.Fields[key] = new(e, rect, editable);
-            rect.Offset(-layout.Client.X, -layout.Client.Y);
             string? name = labels ? c.Name : null;
-            items.Add(new { field = key, role = editable ? "edit" : "button", bounds = Win.Box(rect), label = name?[..Math.Min(100, name.Length)] });
+            t.Fields[key] = new(e, rect, role, name);
+            rect.Offset(-layout.Client.X, -layout.Client.Y);
+            items.Add(new { field = key, role, actions, state, bounds = Win.Box(rect), label = name?[..Math.Min(100, name.Length)] });
         }
         Check(!t.Refresh(), "stale_observation", "Window moved during inspection");
         return items;
     }
-    static Field Resolve(Target t, Request req, bool editable)
+    static Field Resolve(Target t, Request req, string? role)
     {
         var key = req.Number("field", 1);
-        if (!t.Fields.TryGetValue(key, out var field) || field.Editable != editable)
+        if (!t.Fields.TryGetValue(key, out var field) || role != null && field.Role != role)
             throw new Problem("unknown_field", "Inspect again and use the matching control type");
         var e = field.Element;
         var c = e.Current;
-        Check(c.IsEnabled && !c.IsOffscreen && !c.IsPassword && c.ProcessId == t.Id && Frame(e) == field.Bounds,
+        Check(c.IsEnabled && !c.IsOffscreen && !c.IsPassword && c.ProcessId == t.Id && Frame(e) == field.Bounds &&
+            (field.Label == null || c.Name == field.Label),
             "stale_observation", "Control changed since inspect");
         var top = AutomationElement.FromHandle(t.H);
         var current = e;
@@ -72,25 +75,29 @@ internal static class Controls
     }
     internal static async Task<(string effect, string route)> SetValue(Target t, Request req, string text, Action begin)
     {
-        var control = Resolve(t, req, true).Element;
+        var control = Resolve(t, req, "edit").Element;
         var pattern = (ValuePattern)control.GetCurrentPattern(ValuePattern.Pattern);
         Check(!pattern.Current.IsReadOnly && pattern.Current.Value == "", "occupied_field", "Only writable empty controls are accepted");
         // Some MSAA-backed providers activate WinForms when SetValue is invoked.
         // Use the exact native edit control when UIA can prove its identity.
         nint h = req.Options.GetValueOrDefault("via") == "uia" ? 0 : PlainEdit(t, control);
         begin();
-        if (h == 0) pattern.SetValue(text);
+        if (h == 0)
+        {
+            Check(pattern.Current.Value == "" && !pattern.Current.IsReadOnly, "target_changed", "Field changed before insertion");
+            pattern.SetValue(text);
+        }
         else
         {
             Check(PlainEdit(t, control) == h && pattern.Current.Value == "", "target_changed", "Edit changed before insertion");
             Check(SendMessageTimeoutW(h, 0x00c2, 1, text, 0x23, 1200, out _) != 0, "edit_timeout", "Edit insertion was not confirmed");
         }
-        await Task.Delay(130);
+        for (int delay = 15; pattern.Current.Value != text && delay <= 120; delay *= 2) await Task.Delay(delay);
         return (pattern.Current.Value == text ? "verified" : "unknown", h != 0 ? "edit_replace_sel" : "uia_value");
     }
     internal static (string effect, string route) Invoke(Target t, Request req, Action begin)
     {
-        var e = Resolve(t, req, false).Element;
+        var e = Resolve(t, req, "button").Element;
         var pattern = (InvokePattern)e.GetCurrentPattern(InvokePattern.Pattern);
         nint h = e.Current.NativeWindowHandle;
         string cls = Win.Class(h);

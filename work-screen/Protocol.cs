@@ -17,7 +17,7 @@ internal sealed class Problem(string code, string message) : Exception(message)
 internal sealed record Request(string Command, Dictionary<string, string> Options)
 {
     internal const int Limit = 32768;
-    internal const string Version = "2.0.18";
+    internal const string Version = "2.0.19";
     static readonly Dictionary<string, string> Grammar = new()
     {
         ["gate"] = "tool pid window strict front desktop",
@@ -44,6 +44,7 @@ internal sealed record Request(string Command, Dictionary<string, string> Option
         ["observe"] = "window display",
         ["select"] = "display revision x y",
         ["inspect"] = "window labels",
+        ["read"] = "window revision field row column",
 #if LITECUA
         ["capture"] = "window display output inline",
 #else
@@ -56,12 +57,19 @@ internal sealed record Request(string Command, Dictionary<string, string> Option
         ["right_click"] = "window display revision x y",
         ["double_click"] = "window display revision x y",
         ["invoke"] = "window revision field",
+        ["toggle"] = "window revision field value",
+        ["choose"] = "window revision field",
+        ["expand"] = "window revision field",
+        ["collapse"] = "window revision field",
+        ["range"] = "window revision field value",
+        ["scroll_to"] = "window revision field value",
+        ["fill"] = "window revision entries",
         ["click"] = "window display revision x y via",
         ["drag"] = "window display revision path via motion-stats pad-assist gesture-panel",
     };
     static readonly string[] Flags =
     [
-        "titles", "virtual", "labels", "fit", "motion-stats", "pad-assist", "gesture-panel",
+        "titles", "virtual", "labels", "fit", "motion-stats", "pad-assist", "gesture-panel", "crop",
 #if LITECUA
         "inline",
 #endif
@@ -75,12 +83,30 @@ internal sealed record Request(string Command, Dictionary<string, string> Option
         throw new Problem("invalid_argument", "Invalid --" + key);
     }
     internal nint Window => long.TryParse(Need("window"), out long id) && id > 0 ? (nint)id : throw new Problem("invalid_window", "Expected a positive decimal HWND");
-    internal bool IsInput => Command is "click" or "scroll" or "type" or "drag" or "invoke" or "key" or "right_click" or "double_click";
+    internal bool IsInput => Command is "click" or "scroll" or "type" or "drag" or "invoke" or "key" or "right_click" or "double_click"
+        or "toggle" or "choose" or "expand" or "collapse" or "range" or "scroll_to" or "fill";
+    internal bool Feedback => Has("after");
+    internal int WaitMs => Has("timeout-ms") ? Number("timeout-ms", 100, 5000) : 1500;
     internal void Validate()
     {
         Problem.Check(Grammar.TryGetValue(Command, out var args), "unknown_command", "Use the help command");
         Problem.Check(Regex.IsMatch(Session, @"\A[A-Za-z0-9_-]{1,72}\z"), "invalid_session", "Use a short session label");
         var allowed = args!.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (Feedback)
+        {
+            Problem.Check(IsInput || Command == "capture", "invalid_action", "Observation requires an action or capture.");
+            string condition = Need("after");
+            Problem.Check(condition is "auto" or "stable" or "changed" or "window_appeared" or "window_closed" or "element_appeared" or "element_enabled",
+                "invalid_condition", "Unknown observation condition");
+            Problem.Check(Has("window") || condition is "auto" or "stable" or "changed", "invalid_target", "This condition needs a managed window.");
+            Problem.Check(condition is "element_appeared" or "element_enabled" ? Need("label").Length is > 0 and <= 160 : !Has("label"),
+                "invalid_argument", "Specify an exact accessible label for element conditions only.");
+            _ = WaitMs;
+            allowed = [..allowed, "after", "timeout-ms", "crop", "output", "label"];
+#if LITECUA
+            allowed = [..allowed, "inline"];
+#endif
+        }
         foreach (var (name, value) in Options)
         {
             Problem.Check(!string.IsNullOrEmpty(name) && value != null && (name == "session" || allowed.Contains(name)), "unknown_option", "Unsupported --" + name);
@@ -101,7 +127,7 @@ internal sealed record Request(string Command, Dictionary<string, string> Option
         }
         if (Command == "release" && Has("display"))
             Problem.Check(Need("display") == "primary" && Number("pid", 1) > 0, "invalid_target", "Choose --display primary and the target PID.");
-        if (Command == "capture")
+        if (Command == "capture" || Feedback && (Has("output") || Has("inline")))
         {
 #if LITECUA
             if (Has("inline"))
@@ -112,6 +138,7 @@ internal sealed record Request(string Command, Dictionary<string, string> Option
 #endif
             Problem.Check(Path.IsPathFullyQualified(Need("output")) && Path.GetExtension(Need("output")).Equals(".png", StringComparison.OrdinalIgnoreCase),
                 "invalid_output", "Choose an absolute local .png path");
+            if (Feedback) Observation.CheckPath(Need("output"));
         }
     }
     internal static Request Parse(string[] args)
@@ -122,7 +149,8 @@ internal sealed record Request(string Command, Dictionary<string, string> Option
             var values = new Dictionary<string, string>();
             foreach (var p in obj.RootElement.EnumerateObject())
             {
-                Problem.Check(p.Value.ValueKind is JsonValueKind.String or JsonValueKind.Number or JsonValueKind.True,
+                Problem.Check(p.Value.ValueKind is JsonValueKind.String or JsonValueKind.Number or JsonValueKind.True ||
+                    p.Name == "entries" && p.Value.ValueKind == JsonValueKind.Array,
                     "invalid_argument", "Expected string, number or true");
                 values.Add(p.Name, p.Value.ValueKind == JsonValueKind.True ? "true" : p.Value.ToString());
             }
@@ -148,6 +176,8 @@ internal sealed record Request(string Command, Dictionary<string, string> Option
 #endif
         commands = Grammar.Where(p => p.Key is not ("gate" or "peek" or "frame" or "desktop")).ToDictionary(),
         flags = Flags,
+        after = "Optional for input and capture: auto, stable, changed, window_appeared, window_closed, element_appeared or element_enabled. Optional --timeout-ms 100..5000, --label for elements, --output NEW.png and --crop.",
+        controls = "Use inspect actions and revision. read uses zero-based row and column for grids. toggle takes on/off, range takes a number, scroll_to takes 0..100. fill accepts 1..8 entries with field and text.",
         coordinates = "physical pixels relative to the client area; use observe or capture before input",
         safety = "No foreground escalation. Each input consumes one revision. Never repeat an uncertain effect."
     };

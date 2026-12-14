@@ -91,6 +91,8 @@ internal sealed partial class Engine : IAsyncDisposable
     static object Capabilities() => new
     {
         window_capture = true,
+        action_observation = true,
+        control_patterns = true,
         virtual_display = true,
         display_actions = new[] { "observe", "capture", "select", "click", "scroll", "drag", "right_click", "double_click", "type", "key" },
         work_pointer = true,
@@ -374,6 +376,7 @@ internal sealed partial class Engine : IAsyncDisposable
             case "attach": case "move": return await Bind(q);
         }
         Guard();
+        if (q.Feedback) return await WithObservation(q);
         if (q.Has("display")) return await DisplayAction(q);
         var t = Binding(q);
         t.Refresh();
@@ -394,6 +397,12 @@ internal sealed partial class Engine : IAsyncDisposable
         }
         t.Match(q);
         Present(t);
+        if (q.Command == "read")
+        {
+            var result = await (t.Probe ?? throw new Problem("unknown_field", "Inspect the window first.")).ReadControl(q);
+            Guard(); t.Match(q);
+            return result;
+        }
         if (q.Command == "cursor")
         {
             Point p = Messages.Absolute(t, Messages.PointOf(q));
@@ -538,7 +547,8 @@ internal sealed partial class Engine : IAsyncDisposable
                     effect = await Messages.Gesture(t, points, Begin, Verify);
                 }
                 break;
-            case "invoke": (effect, route) = await WindowProbe.Act(t, q, Begin); break;
+            case "toggle": case "choose": case "expand": case "collapse": case "range": case "scroll_to": case "fill":
+            case "invoke": (effect, route) = await WindowProbe.Act(t, q, Begin, Verify); break;
             case "type":
                 string text = q.Need("text");
                 Check(text.Length is > 0 and <= 1024 && !text.Any(char.IsControl), "invalid_text", "Use a single line of up to 1024 characters");

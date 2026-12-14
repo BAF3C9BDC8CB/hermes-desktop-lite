@@ -1,7 +1,7 @@
 ---
 name: lite-desktop-control
 description: Control Windows apps and wake Lite chats on local events.
-version: 2.4.0
+version: 2.5.0
 author: hejuntt1014, Hermes Agent
 license: MIT
 metadata:
@@ -149,13 +149,27 @@ revision for helper input. A failed action does not authorize escalation.
   converts DPI locally. Do not mix helper client coordinates with a full window
   or desktop screenshot. Helper revisions and standard element indices are
   separate. Each new helper observation supersedes its predecessor.
+- If the helper advertises `action_observation`, append `--after auto` to an
+  input for a settled frame and next revision. Use `--output NEW_ABSOLUTE.png`
+  for the image. Omit output for metadata only. For a specific result use
+  `changed`, `window_appeared`, `window_closed`, or `element_enabled` /
+  `element_appeared` with an exact `--label`. Check `wait.matched`, `wait.appeared`,
+  `effect` and `recapture_required` separately. A timeout does not undo input.
+  With `--crop`, add `image_region.x` and `.y` to image points before acting.
+  These options belong to the local helper only.
+- When `control_patterns` is available, use the actions listed by `inspect`.
+  `read` returns one text field or a visible grid cell (zero-based row and
+  column). Use `toggle --value on|off`, `choose`, `expand`, `collapse`, `range`
+  and `scroll_to` on the matching field. For a known form, `fill` accepts an
+  `entries` array of up to eight distinct empty fields with field and text.
+  Reinspect after interruption. Submit separately after checking the result.
 - For text, use `inspect`, adding `--labels` only if needed. Identify the
   exact editable field. Default `type` with `--field` requires a blank draft.
   If the only supported route is window messages, use `--via message` without
   a field only after confirming the target's internal caret in the intended
   blank editor. Window messages cannot guarantee the focused child. Avoid
   typing private data via command arguments or interpolating untrusted text.
-  `lite-control request` accepts a flat UTF-8 JSON object on stdin when the
+  `lite-control request` accepts a UTF-8 JSON object on stdin when the
   device transport supports it.
 - Use `invoke` only for a known accessible control. A background click can still trigger
   application activation. Verify the result with a new capture. Wheel steps are positive up and
