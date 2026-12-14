@@ -30,6 +30,7 @@ internal sealed partial class Engine : IAsyncDisposable
     long foregroundEntries;
     bool closed;
     internal bool MayHaveActed { get; private set; }
+    internal Task? SequenceConnection { get; set; }
     internal bool Stopping { get; private set; }
     // Peek does not extend a lease. Never impose a wall-clock limit on bound
     // work or an active Lite process, including human approval waits.
@@ -76,6 +77,7 @@ internal sealed partial class Engine : IAsyncDisposable
     }
     void Guard()
     {
+        Check(SequenceConnection?.IsCompleted != true, "client_disconnected", "Sequence client disconnected.");
         CheckInterrupts();
         Check(pauseReason == null, "paused", pauseReason ?? "");
         Check(!Expired, "expired", "Workspace expired");
@@ -92,9 +94,11 @@ internal sealed partial class Engine : IAsyncDisposable
     {
         window_capture = true,
         action_observation = true,
+        action_sequence = true,
+        inspect_image = true,
         control_patterns = true,
         virtual_display = true,
-        display_actions = new[] { "observe", "capture", "select", "click", "scroll", "drag", "right_click", "double_click", "type", "key" },
+        display_actions = new[] { "observe", "capture", "select", "click", "scroll", "drag", "right_click", "double_click", "type", "key", "sequence" },
         work_pointer = true,
         mixed_windows = true,
         touchpad_assist = true,
@@ -377,6 +381,7 @@ internal sealed partial class Engine : IAsyncDisposable
         }
         Guard();
         if (q.Feedback) return await WithObservation(q);
+        if (q.Command == "sequence") return await Sequence(q);
         if (q.Has("display")) return await DisplayAction(q);
         var t = Binding(q);
         t.Refresh();
@@ -391,6 +396,8 @@ internal sealed partial class Engine : IAsyncDisposable
         if (q.Command is "observe" or "inspect")
         {
             var revision = t.Observe();
+            if (q.Command == "inspect" && (q.Has("output") || q.Has("inline")))
+                return await InspectImage(q, t, revision);
             object? fields = q.Command == "inspect" ? await WindowProbe.Inspect(t, q.Has("labels")) : null;
             Guard();
             return new { ok = true, revision, target = t.Info(), fields };
@@ -450,7 +457,7 @@ internal sealed partial class Engine : IAsyncDisposable
         return result;
     }
 
-    async Task<object> Act(Request q, Target t, List<Point>? localPath = null, nint keyboard = 0)
+    async Task<object> Act(Request q, Target t, List<Point>? localPath = null, nint keyboard = 0, WindowProbe? fields = null)
     {
         // A popup may return activation to its owner as it closes. Protect
         // both windows while the application is processing the request.
@@ -461,10 +468,10 @@ internal sealed partial class Engine : IAsyncDisposable
                 owner.Live && work.Bounds.Contains(Win.Client(owner.H))) protection.Hold(owner);
             protection.Hold(t);
         }
-        return await Deliver(q, t, localPath, keyboard);
+        return await Deliver(q, t, localPath, keyboard, fields);
     }
 
-    async Task<object> Deliver(Request q, Target t, List<Point>? localPath, nint keyboard)
+    async Task<object> Deliver(Request q, Target t, List<Point>? localPath, nint keyboard, WindowProbe? fields)
     {
         Check(q.IsInput, "unknown_command", "Action unavailable");
         var saved = t.Current;
@@ -480,6 +487,8 @@ internal sealed partial class Engine : IAsyncDisposable
             t.Match(q); t.Invalidate(); MayHaveActed = true;
             if (keyboard == 0 || (q.Command == "key" && q.Need("key") is "Escape" or "Tab" or "Enter")) seat = null;
         }
+        Task<(string effect, string route)> Control() => fields != null
+            ? fields.Apply(q, Begin, Verify) : WindowProbe.Act(t, q, Begin, Verify);
         string effect;
         object? input = null;
         string route = "window_message";
@@ -548,22 +557,24 @@ internal sealed partial class Engine : IAsyncDisposable
                 }
                 break;
             case "toggle": case "choose": case "expand": case "collapse": case "range": case "scroll_to": case "fill":
-            case "invoke": (effect, route) = await WindowProbe.Act(t, q, Begin, Verify); break;
+            case "invoke": (effect, route) = await Control(); break;
             case "type":
                 string text = q.Need("text");
                 Check(text.Length is > 0 and <= 1024 && !text.Any(char.IsControl), "invalid_text", "Use a single line of up to 1024 characters");
                 var via = q.Options.GetValueOrDefault("via", "auto");
                 Check(via is "uia" or "auto" || via == "message" && !q.Has("field"), "invalid_method", "Use uia with --field or explicit message without --field");
                 if (via == "message") effect = await Messages.Type(t, text, Begin, Verify, keyboard);
-                else (effect, route) = await WindowProbe.Act(t, q, Begin);
+                else (effect, route) = await Control();
                 break;
             default: throw new Problem("unknown_command", "Unrecognized input");
         }
-        // Ink batches verify progress themselves. Keep the longer UI settling
-        // allowance for button actions, text controls and window messages.
+        // Keep the normal settle interval at the boundary of a sequence.
+        // Intermediate drags have already delivered their complete up/down pair.
         await Task.Delay(transient.ContainsKey(t.H) ? 280 : route switch
         {
             "work_contact" => q.Command == "click" ? 200 : 10,
+            _ when moreSteps && q.Command == "drag" => 18,
+            _ when moreSteps && effect == "verified" => 35,
             "work_pen" or "work_pointer" => q.Command == "drag" ? 40 : 75,
             _ => 145
         });

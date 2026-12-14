@@ -174,7 +174,10 @@ internal static class Program
         try
         {
             await Wire.Write(pipe, packet, timeout.Token);
-            return await Wire.Read(pipe, (request.Feedback || request.Command is "frame" or "desktop" or "capture" ? 32 : 2) * 1024 * 1024, timeout.Token);
+            // A sequence runs several individually bounded gestures. Dropping
+            // the client pipe interrupts the worker instead of orphaning input.
+            if (request.Command == "sequence") timeout.CancelAfter(Timeout.InfiniteTimeSpan);
+            return await Wire.Read(pipe, (request.Feedback || request.Command is "frame" or "desktop" or "capture" or "inspect" ? 32 : 2) * 1024 * 1024, timeout.Token);
         }
         catch (Exception e) when (e is IOException or OperationCanceledException)
         {
@@ -266,7 +269,21 @@ internal static class Worker
                 var frame = await Wire.Read(pipe, Request.Limit, timeout.Token);
                 var req = JsonSerializer.Deserialize<Request>(frame, Wire.Json) ?? throw new InvalidDataException();
                 req.Validate();
-                output = Wire.Encode(await engine.Dispatch(req));
+                if (req.Command == "sequence")
+                {
+                    using var monitor = new CancellationTokenSource();
+                    var disconnected = pipe.ReadAsync(new byte[1].AsMemory(), monitor.Token).AsTask();
+                    engine.SequenceConnection = disconnected;
+                    try { output = Wire.Encode(await engine.Dispatch(req)); }
+                    finally
+                    {
+                        engine.SequenceConnection = null;
+                        monitor.Cancel();
+                        try { await disconnected; }
+                        catch (Exception e) when (e is OperationCanceledException or IOException) { /* Request ended. */ }
+                    }
+                }
+                else output = Wire.Encode(await engine.Dispatch(req));
             }
             catch (Exception e) { output = Wire.Encode(Wire.Error(e, engine.MayHaveActed)); }
             try

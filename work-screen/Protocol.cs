@@ -16,8 +16,10 @@ internal sealed class Problem(string code, string message) : Exception(message)
 
 internal sealed record Request(string Command, Dictionary<string, string> Options)
 {
-    internal const int Limit = 32768;
-    internal const string Version = "2.0.19";
+    internal const int Limit = 131072;
+    internal const string Version = "2.0.20";
+    internal static readonly string[] Inputs = ["click", "drag", "scroll", "type", "invoke", "key", "right_click",
+        "double_click", "toggle", "choose", "expand", "collapse", "range", "scroll_to", "fill"];
     static readonly Dictionary<string, string> Grammar = new()
     {
         ["gate"] = "tool pid window strict front desktop",
@@ -43,11 +45,12 @@ internal sealed record Request(string Command, Dictionary<string, string> Option
         ["release"] = "window pid display",
         ["observe"] = "window display",
         ["select"] = "display revision x y",
-        ["inspect"] = "window labels",
         ["read"] = "window revision field row column",
 #if LITECUA
+        ["inspect"] = "window labels output inline",
         ["capture"] = "window display output inline",
 #else
+        ["inspect"] = "window labels output",
         ["capture"] = "window display output",
 #endif
         ["cursor"] = "window revision x y",
@@ -64,6 +67,7 @@ internal sealed record Request(string Command, Dictionary<string, string> Option
         ["range"] = "window revision field value",
         ["scroll_to"] = "window revision field value",
         ["fill"] = "window revision entries",
+        ["sequence"] = "window display revision actions",
         ["click"] = "window display revision x y via",
         ["drag"] = "window display revision path via motion-stats pad-assist gesture-panel",
     };
@@ -83,8 +87,7 @@ internal sealed record Request(string Command, Dictionary<string, string> Option
         throw new Problem("invalid_argument", "Invalid --" + key);
     }
     internal nint Window => long.TryParse(Need("window"), out long id) && id > 0 ? (nint)id : throw new Problem("invalid_window", "Expected a positive decimal HWND");
-    internal bool IsInput => Command is "click" or "scroll" or "type" or "drag" or "invoke" or "key" or "right_click" or "double_click"
-        or "toggle" or "choose" or "expand" or "collapse" or "range" or "scroll_to" or "fill";
+    internal bool IsInput => Command == "sequence" || Inputs.Contains(Command);
     internal bool Feedback => Has("after");
     internal int WaitMs => Has("timeout-ms") ? Number("timeout-ms", 100, 5000) : 1500;
     internal void Validate()
@@ -127,7 +130,7 @@ internal sealed record Request(string Command, Dictionary<string, string> Option
         }
         if (Command == "release" && Has("display"))
             Problem.Check(Need("display") == "primary" && Number("pid", 1) > 0, "invalid_target", "Choose --display primary and the target PID.");
-        if (Command == "capture" || Feedback && (Has("output") || Has("inline")))
+        if (Command == "capture" || (Command == "inspect" || Feedback) && (Has("output") || Has("inline")))
         {
 #if LITECUA
             if (Has("inline"))
@@ -138,7 +141,7 @@ internal sealed record Request(string Command, Dictionary<string, string> Option
 #endif
             Problem.Check(Path.IsPathFullyQualified(Need("output")) && Path.GetExtension(Need("output")).Equals(".png", StringComparison.OrdinalIgnoreCase),
                 "invalid_output", "Choose an absolute local .png path");
-            if (Feedback) Observation.CheckPath(Need("output"));
+            if (Feedback || Command == "inspect") Observation.CheckPath(Need("output"));
         }
     }
     internal static Request Parse(string[] args)
@@ -150,7 +153,7 @@ internal sealed record Request(string Command, Dictionary<string, string> Option
             foreach (var p in obj.RootElement.EnumerateObject())
             {
                 Problem.Check(p.Value.ValueKind is JsonValueKind.String or JsonValueKind.Number or JsonValueKind.True ||
-                    p.Name == "entries" && p.Value.ValueKind == JsonValueKind.Array,
+                    p.Name is "entries" or "actions" && p.Value.ValueKind == JsonValueKind.Array,
                     "invalid_argument", "Expected string, number or true");
                 values.Add(p.Name, p.Value.ValueKind == JsonValueKind.True ? "true" : p.Value.ToString());
             }
@@ -176,7 +179,21 @@ internal sealed record Request(string Command, Dictionary<string, string> Option
 #endif
         commands = Grammar.Where(p => p.Key is not ("gate" or "peek" or "frame" or "desktop")).ToDictionary(),
         flags = Flags,
-        after = "Optional for input and capture: auto, stable, changed, window_appeared, window_closed, element_appeared or element_enabled. Optional --timeout-ms 100..5000, --label for elements, --output NEW.png and --crop.",
+        sequence = new
+        {
+            actions = Inputs, max_actions = Engine.MaxActions,
+            fields = new
+            {
+                action = "input name", x = "integer", y = "integer", steps = "nonzero integer -10..10",
+                path = "SVG string, one M/L/H/V/C/Q/Z path", text = "string", key = "single navigation key or F1..F12",
+                field = "positive integer from inspect", value = "string", entries = "array of field and text objects",
+                via = "gesture: auto, message or pen; type: auto, uia or message", delay_ms = "integer 0..5000 before this step"
+            },
+            usage = "Use the same window or display and one fresh revision. Add delay_ms (0..5000) before a step if needed. On interruption check completed, failed_step (one-based), failed_step_attempted and the actual result.",
+            example = new { command = "sequence", window = 123, revision = "FROM_CAPTURE",
+                actions = new object[] { new { action = "click", x = 85, y = 64 }, new { action = "drag", path = "M 80 104 L 230 104" } }, after = "auto" }
+        },
+        after = "Optional for input and capture: auto, stable, changed, window_appeared, window_closed, element_appeared or element_enabled. Optional --timeout-ms 100..5000, --label for elements and --crop. CLI inputs and inspect return metadata only unless --output NEW_ABSOLUTE.png is specified.",
         controls = "Use inspect actions and revision. read uses zero-based row and column for grids. toggle takes on/off, range takes a number, scroll_to takes 0..100. fill accepts 1..8 entries with field and text.",
         coordinates = "physical pixels relative to the client area; use observe or capture before input",
         safety = "No foreground escalation. Each input consumes one revision. Never repeat an uncertain effect."

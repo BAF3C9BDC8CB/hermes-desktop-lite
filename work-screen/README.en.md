@@ -35,6 +35,8 @@ If an interrupt or steer has no definite receipt, Lite marks the delivery unconf
 
 ## Action feedback
 
+Use `lite-control request` with `command: "sequence"`, one target, its revision and an `actions` array for up to 64 predictable steps. Each item supplies an `action` and its own arguments. Combine clicks, drags, scrolling, keys and control actions. Split the sequence whenever the next decision requires new visual information. On interruption, check `completed`, the one-based `failed_step` and the current state before resuming.
+
 Append `--after auto` to a local `lite-control` input for a settled frame and a fresh revision. Add `--output` with a new absolute PNG path to save the image. With `--crop`, add the `image_region` offset to local image coordinates. Wait for pixels to change, a window to appear or close, or a named element to appear or become enabled. Check `wait.matched` before continuing. A timeout does not undo an input.
 
 `inspect` lists actions supported by each control. Read a field or grid cell, set a toggle, select an item, expand a node or adjust a value. `fill` verifies up to eight empty fields one by one. Completed fields remain populated on interruption. Check the form before submitting separately.

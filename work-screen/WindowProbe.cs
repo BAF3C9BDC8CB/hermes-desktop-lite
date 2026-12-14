@@ -106,14 +106,19 @@ internal sealed class WindowProbe : IDisposable
         catch { probe.Dispose(); throw; }
     }
 
+    internal async Task<(string effect, string route)> Apply(Request request, Action begin, Action? verify)
+    {
+        var result = await Exchange(request, begin, verify, request.Command == "fill" ? 7500 : 3000);
+        return (result.GetProperty("effect").GetString()!, result.GetProperty("route").GetString()!);
+    }
+
     internal static async Task<(string effect, string route)> Act(Target t, Request request, Action begin, Action? verify = null)
     {
         var probe = t.Probe ?? throw new Problem("unknown_field", "Inspect this window before using a control.");
         t.Probe = null;
         try
         {
-            var result = await probe.Exchange(request, begin, verify, request.Command == "fill" ? 7500 : 3000);
-            return (result.GetProperty("effect").GetString()!, result.GetProperty("route").GetString()!);
+            return await probe.Apply(request, begin, verify);
         }
         catch (Problem e) when (e.Code == "occupied_field" && t.Revision == request.Need("revision"))
         {
@@ -187,7 +192,6 @@ internal sealed class WindowProbe : IDisposable
                         _ => Controls.Adjust(t, req, Commit)
                     };
                     Console.WriteLine(Wire.Encode(new { ok = true, effect, route }));
-                    break;
                 }
                 catch (Problem e) when (e.Code == "occupied_field") { Console.WriteLine(Wire.Encode(Wire.Error(e))); }
             }

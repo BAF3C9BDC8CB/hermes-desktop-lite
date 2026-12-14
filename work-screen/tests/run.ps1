@@ -111,7 +111,9 @@ try {
     $payload=@{command='type';window=$h;session=$session;revision=$o.revision;via='message';text=$message}|ConvertTo-Json -Compress
     $out=$payload | & $tool request | ConvertFrom-Json
     Assert-Condition ($out.effect -eq 'unverified' -and (Read-Fixture).posted -eq $message) 'window message input and JSON stdin'
-    $o=Run-Tool inspect --window $h --labels
+    $inspectPath=Join-Path $work.FullName 'controls.png'
+    $o=Run-Tool inspect --window $h --labels --output $inspectPath
+    Assert-Condition ($o.revision -and $o.fields -and (Test-Path -LiteralPath $inspectPath)) 'shared image and control revision'
     $field=$o.fields|Where-Object role -eq edit|Select-Object -First 1
     Assert-Condition ($null -ne $field) 'UIA edit discovery'
     $changedPath=Join-Path $work.FullName 'changed.png'
@@ -166,6 +168,29 @@ try {
     $null=Run-Tool resume
     $status=Run-Tool status
     Assert-Condition ($status.foreground_entries -eq 0) 'no target activation'
+    $rev=(Run-Tool observe --window $h).revision
+    $payload=@{command='sequence';window=$h;session=$session;revision=$rev;after='auto';actions=@(
+        @{action='click';x=93;y=169}
+        @{action='drag';path=$trace}
+        @{action='click';x=131;y=169}
+    )}|ConvertTo-Json -Depth 5 -Compress
+    $source=Join-Path $work.FullName 'sequence.json'
+    $answer=Join-Path $work.FullName 'sequence-result.json'
+    [IO.File]::WriteAllText($source,$payload,[Text.UTF8Encoding]::new($false))
+    $before=Read-Fixture
+    $batch=Start-Process -FilePath $tool -WindowStyle Hidden -PassThru -ArgumentList 'request' -RedirectStandardInput $source -RedirectStandardOutput $answer
+    for($i=0;$i -lt 100;$i++){
+        if((Read-Fixture).moves -gt $before.moves+2){break}
+        Start-Sleep -Milliseconds 30
+    }
+    $null=Run-Tool pause
+    if(!$batch.WaitForExit(5000)){throw 'sequence interruption timeout'}
+    $result=Get-Content -LiteralPath $answer -Raw -Encoding utf8 | ConvertFrom-Json
+    Assert-Condition ($result.code -eq 'paused' -and $result.completed -eq 1 -and $result.failed_step -eq 2 -and $result.failed_step_attempted) 'report partial sequence on pause'
+    Start-Sleep -Milliseconds 150
+    $after=Read-Fixture
+    Assert-Condition ($after.downs -eq $before.downs+2 -and $after.downs -eq $after.ups) 'release current gesture and skip later actions'
+    $null=Run-Tool resume
     $null=Run-Tool release --window $h
     Start-Sleep -Milliseconds 210
     $final=Read-Fixture

@@ -10,7 +10,7 @@ namespace LiteControl;
 
 internal static class Win
 {
-    [DllImport("user32")] static extern nint GetWindow(nint h, uint command);
+    [DllImport("user32")] internal static extern nint GetWindow(nint h, uint command);
     [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetClassNameW(nint h, StringBuilder name, int count);
     [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(nint h, StringBuilder name, int count);
     [DllImport("user32")] internal static extern bool IsWindowEnabled(nint h);

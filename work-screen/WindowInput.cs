@@ -85,9 +85,8 @@ internal static partial class Messages
         return clicked;
     }
 
-    internal static async Task<string> Key(Target t, Request req, Action begin, Action verify, nint clicked = 0)
+    internal static Keys ParseKey(string name)
     {
-        string name = req.Need("key");
         if (!Navigation.TryGetValue(name, out var key))
         {
             int f = 0;
@@ -95,6 +94,12 @@ internal static partial class Messages
                 "invalid_key", "Use a single navigation key or F1 through F12.");
             key = Keys.F1 + (f - 1);
         }
+        return key;
+    }
+
+    internal static async Task<string> Key(Target t, Request req, Action begin, Action verify, nint clicked = 0)
+    {
+        var key = ParseKey(req.Need("key"));
         var recipient = clicked == 0 ? KeyRecipient(t) : CheckedReceiver(t, clicked);
         int bits = 1 | ((int)MapVirtualKeyW((uint)key, 0) << 16);
         if (key is >= Keys.PageUp and <= Keys.Down or Keys.Delete) bits |= 1 << 24;

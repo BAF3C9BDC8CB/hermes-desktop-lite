@@ -20,12 +20,13 @@ internal sealed class Observation : IDisposable
         Check(!path.StartsWith(@"\\") && !path[2..].Contains(':') && !File.Exists(path) &&
             Directory.Exists(Path.GetDirectoryName(path)), "invalid_output", "Choose a new local PNG filename.");
 
-    internal static HashSet<long> Windows(int pid)
+    internal static HashSet<long> Windows(int pid, bool menus = false)
     {
         var set = new HashSet<long>();
         EnumWindows((h, _) =>
         {
-            if (Pid(h) == pid && IsWindowVisible(h) && !IsIconic(h) && Win.Usable(h)) set.Add((long)h);
+            if (Pid(h) == pid && IsWindowVisible(h) && !IsIconic(h) &&
+                (Win.Usable(h) || menus && Win.Class(h) == "#32768")) set.Add((long)h);
             return true;
         }, 0);
         return set;
@@ -124,6 +125,36 @@ internal sealed class Observation : IDisposable
 
 internal sealed partial class Engine
 {
+    async Task<object> InspectImage(Request q, Target t, string revision)
+    {
+        var size = t.Current.Client.Size;
+        Check(size.Width > 0 && size.Height > 0 && (long)size.Width * size.Height <= 40000000,
+            "capture_size", "Invalid capture area");
+        var pixels = WindowProbe.Snapshot(t, size);
+        var fields = WindowProbe.Inspect(t, q.Has("labels"));
+        await Task.WhenAll(pixels, fields);
+        Guard();
+        Check(!t.Refresh() && t.Revision == revision, "stale_observation", "Target changed during inspection.");
+        var bytes = await pixels;
+        string? path = q.Options.GetValueOrDefault("output");
+        if (path != null)
+        {
+            using var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            file.Write(bytes);
+        }
+        return new { ok = true, revision, target = t.Info(), fields = await fields, path, scope = "client",
+            size.Width, size.Height, png = path == null ? bytes : null };
+    }
+
+    object[] WindowDetails(IEnumerable<long> ids) => ids.Distinct().Take(32).Select(id =>
+    {
+        var h = (nint)id;
+        long owner = Win.GetWindow(h, 4);
+        return (object)new { window = id, pid = Pid(h), owner_window = owner == 0 ? (long?)null : owner,
+            attached = targets.TryGetValue(h, out var target) && target.Live,
+            display = Win.DisplayId(Screen.FromHandle(h)), window_class = Win.Class(h) };
+    }).ToArray();
+
     async Task<object> WithObservation(Request q)
     {
         string condition = q.Need("after");
@@ -171,6 +202,7 @@ internal sealed partial class Engine
             {
                 var action = await Dispatch(new Request(q.Command, args));
                 result = JsonSerializer.SerializeToNode(action, Wire.Json)!.AsObject();
+                if (q.Command == "sequence" && (pauseReason != null || Expired)) return result;
             }
             catch (Exception error) when (MayHaveActed)
             {
@@ -193,6 +225,7 @@ internal sealed partial class Engine
             {
                 condition, matched, samples, elapsed_ms = watch.ElapsedMilliseconds, error = conditionError,
                 changed = compare && samples > 0 ? changed : (bool?)null, appeared,
+                appeared_windows = WindowDetails(appeared),
                 closed = t != null && !t.Live
             }, Wire.Json);
         }
@@ -256,6 +289,7 @@ internal sealed partial class Engine
             Update();
             result["frame"] = JsonSerializer.SerializeToNode(description, Wire.Json);
             result["revision"] = result["frame"]!["revision"]!.GetValue<string>();
+            result["image_returned"] = png != null;
             result["image_region"] = JsonSerializer.SerializeToNode(Win.Box(region), Wire.Json);
             result["recapture_required"] = false;
             if (q.Has("inline")) result["png"] = Convert.ToBase64String(png!);

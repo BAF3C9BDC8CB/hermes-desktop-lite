@@ -1,7 +1,7 @@
 ---
 name: lite-desktop-control
 description: Control Windows apps and wake Lite chats on local events.
-version: 2.5.0
+version: 2.6.0
 author: hejuntt1014, Hermes Agent
 license: MIT
 metadata:
@@ -149,6 +149,20 @@ revision for helper input. A failed action does not authorize escalation.
   converts DPI locally. Do not mix helper client coordinates with a full window
   or desktop screenshot. Helper revisions and standard element indices are
   separate. Each new helper observation supersedes its predecessor.
+- If the local helper advertises `action_sequence`, group predictable inputs in a
+  single `lite-control request`. Use one target, one revision and 1–64 steps.
+  Example stdin (use current IDs and the active session):
+  `{"command":"sequence","session":"LABEL","window":123,"revision":"REV","actions":[{"action":"click","x":86,"y":42},{"action":"drag","path":"M 80 104 L 230 104"}],"after":"auto"}`.
+  Each step uses the input's own arguments. Mix clicks, drags, keys, scrolling
+  or field actions. Reuse field IDs from the original inspection. Use one final
+  `output` PNG for visual feedback. Split at decisions requiring new content.
+  On interruption, check `completed`, one-based `failed_step` and
+  `failed_step_attempted`. Verify the outcome before continuing the remainder.
+  Do not replay the whole sequence or add these fields to gateway tools.
+- With `inspect_image`, use `inspect --window HWND --labels --output NEW_ABSOLUTE.png`
+  to get visual bounds and accessible fields with the same revision. For a
+  popup check `appeared_windows` or `wait.appeared_windows` for PID, owner
+  and attachment. Bind a new dialog separately before inspecting it.
 - If the helper advertises `action_observation`, append `--after auto` to an
   input for a settled frame and next revision. Use `--output NEW_ABSOLUTE.png`
   for the image. Omit output for metadata only. For a specific result use

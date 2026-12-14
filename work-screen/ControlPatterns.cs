@@ -175,16 +175,13 @@ internal static partial class Controls
         return (check() ? "verified" : "unknown", "uia_" + req.Command);
     }
 
-    // The only grouped input is filling previously inspected, empty fields.
-    // Validate every target before the first write, then recheck between fields.
-    internal static async Task<(string effect, string route)> Fill(Target t, Request req, Action commit)
+    internal static Dictionary<int, (Request req, string text)> ParseFields(Request req)
     {
         using var entries = JsonDocument.Parse(req.Need("entries"));
         var rows = entries.RootElement;
         Check(rows.ValueKind == JsonValueKind.Array && rows.GetArrayLength() is >= 1 and <= 8,
             "invalid_entries", "Choose one to eight different fields.");
         var fields = new Dictionary<int, (Request req, string text)>();
-        var initial = Observation.Windows(t.Id);
         foreach (var row in rows.EnumerateArray())
         {
             if (row.ValueKind != JsonValueKind.Object || row.EnumerateObject().Count() != 2 ||
@@ -193,7 +190,18 @@ internal static partial class Controls
                 v.GetString() is not { Length: > 0 and <= 1024 } text || text.Any(char.IsControl))
                 throw new Problem("invalid_entries", "Each item requires a field number and single-line text.");
             var field = new Request("type", new(req.Options) { ["field"] = key.ToString() });
-            Check(fields.TryAdd(key, (field, text)), "invalid_entries", "Duplicate field.");
+            Check(key > 0 && fields.TryAdd(key, (field, text)), "invalid_entries", "Invalid or duplicate field.");
+        }
+        return fields;
+    }
+
+    // Validate every target before the first write, then recheck between fields.
+    internal static async Task<(string effect, string route)> Fill(Target t, Request req, Action commit)
+    {
+        var fields = ParseFields(req);
+        var initial = Observation.Windows(t.Id);
+        foreach (var (field, _) in fields.Values)
+        {
             var e = Resolve(t, field, "edit").Element;
             var pattern = (ValuePattern)e.GetCurrentPattern(ValuePattern.Pattern);
             Check(!pattern.Current.IsReadOnly && pattern.Current.Value == "", "occupied_field", "All fields must be empty and writable.");
