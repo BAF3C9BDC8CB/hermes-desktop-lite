@@ -1,4 +1,4 @@
-//! Local Windows control channel. Only the Cua shim talks to the gateway.
+//! Local Windows control channel. The gateway adapter shares the local control engine.
 //! Preview frames go directly to the local renderer, never through device.exec.
 use crate::{
     device_host::{Host, shell_path},
@@ -62,7 +62,6 @@ impl PreviewStyle {
     }
 }
 
-pub(crate) mod dotnet;
 
 pub(crate) fn driver_installed() -> bool {
     use winreg::{RegKey, enums::HKEY_LOCAL_MACHINE};
@@ -76,7 +75,7 @@ pub(crate) async fn close_idle_display() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CMONITORS};
     // Windows 10 sometimes reattaches an empty virtual monitor at login.
     // The helper verifies ownership, layout, windows and the worker mutex.
-    if driver_installed() && unsafe { GetSystemMetrics(SM_CMONITORS) } > 1 && dotnet::installed() {
+    if driver_installed() && unsafe { GetSystemMetrics(SM_CMONITORS) } > 1 {
         let _ = driver_command("--close-idle-display").await;
     }
 }

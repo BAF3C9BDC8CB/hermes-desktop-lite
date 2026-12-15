@@ -14,6 +14,7 @@ internal sealed class Watcher : ApplicationContext
     readonly bool preview;
     readonly string? question = Environment.GetEnvironmentVariable("LITE_PREVIEW_QUESTION");
     PreviewWindow? viewer;
+    readonly PointerChannel? pointer;
     Screen? source;
     bool dismissed, announced;
     int unchangedFrames;
@@ -23,7 +24,12 @@ internal sealed class Watcher : ApplicationContext
         request = new Request("peek", new() { ["session"] = label });
         request.Validate();
         this.preview = preview;
-        if (preview) viewer = new PreviewWindow(Command);
+        if (preview)
+        {
+            try { pointer = new PointerChannel(label); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { /* Image-only preview. */ }
+            viewer = new PreviewWindow(Command, pointer == null ? null : pointer.Read);
+        }
         if (int.TryParse(Environment.GetEnvironmentVariable("LITE_CONTROL_PARENT"), out var pid))
             host = Process.GetProcessById(pid);
         poll.Tick += Poll;
@@ -103,7 +109,7 @@ internal sealed class Watcher : ApplicationContext
             viewer.ReadFrame(area);
             if (!Valid()) { viewer.NoFrame(); return; }
             unchangedFrames = viewer.PublishFrame() ? 0 : Math.Min(12, unchangedFrames + 1);
-            video.Interval = unchangedFrames switch { >= 12 => 500, >= 6 => 250, _ => 100 };
+            video.Interval = viewer.PointerLive ? 55 : unchangedFrames switch { >= 12 => 500, >= 6 => 250, _ => 100 };
             if (!announced) { Command("ready"); announced = true; }
         }
         catch (Exception e) when (e is System.ComponentModel.Win32Exception or ArgumentException or System.Runtime.InteropServices.ExternalException)
@@ -114,7 +120,7 @@ internal sealed class Watcher : ApplicationContext
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) { video.Dispose(); poll.Dispose(); viewer?.Dispose(); host?.Dispose(); }
+        if (disposing) { video.Dispose(); poll.Dispose(); viewer?.Dispose(); pointer?.Dispose(); host?.Dispose(); }
         base.Dispose(disposing);
     }
 }

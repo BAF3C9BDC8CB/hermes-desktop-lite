@@ -20,12 +20,7 @@ fn display_state(state: &str) -> &'static str {
 impl Desktop {
     fn check_display(&mut self, action: DisplayAction, cx: &mut Context<Self>) {
         let settings = &mut self.settings_view;
-        if settings.display_checking || settings.work_setup.busy() {
-            return;
-        }
-        if !dotnet::installed() {
-            settings.work_setup = Setup::Missing;
-            cx.notify();
+        if settings.display_checking || settings.driver_busy {
             return;
         }
         if action != DisplayAction::Diagnose && self.device.work.is_some() {
@@ -51,7 +46,7 @@ impl Desktop {
                                 DisplayAction::Repair => tr("未能安装兼容驱动，请重新检测工作屏。"),
                                 DisplayAction::Restart => tr("未能重启虚拟驱动，请重新检测。"),
                                 DisplayAction::Diagnose => {
-                                    tr("工作屏检测失败，请检查 .NET 桌面运行时。")
+                                    tr("工作屏检测失败，请检查显示设置。")
                                 }
                             }
                             .into(),

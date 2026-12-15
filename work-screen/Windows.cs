@@ -52,7 +52,7 @@ internal static class Win
         GetClassNameW(h, s, s.Capacity);
         return s.ToString();
     }
-    static string Title(nint h)
+    internal static string Title(nint h)
     {
         var s = new StringBuilder(180);
         GetWindowTextW(h, s, s.Capacity);
@@ -161,6 +161,14 @@ internal static class Win
         finally { SetThreadDpiAwarenessContext(old); }
     }
     internal static Point Local(nint h, Point screen)
+    {
+        // The sending thread is per-monitor aware. Windows maps posted
+        // WM_MOUSE* client coordinates into the receiver's DPI context.
+        var r = Client(h);
+        Check(r.Contains(screen), "outside_window", "Point outside client area");
+        return new(screen.X - r.Left, screen.Y - r.Top);
+    }
+    internal static Point LogicalLocal(nint h, Point screen)
     {
         var r = Client(h);
         var size = LogicalSize(h);

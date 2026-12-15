@@ -4,7 +4,7 @@ Hermes can use apps you already have open on a virtual display. Keep working on 
 
 ## Setup
 
-1. On Windows x64, open **Settings → Gateway connection → Computer use**. If **Install runtime** appears next to **Work display driver**, select it to download and install the .NET 10 Desktop Runtime from Microsoft. Skip this step if the .NET Desktop Runtime 8 or later is already installed.
+1. On Windows x64, open **Settings → Gateway connection → Computer use**. Lite includes the desktop runtime.
 2. Connect to a remote gateway with device support. In **Settings → Gateway connection → Computer use**, choose a device access level. Access includes terminal and file tools, so only allow permanent access for gateways you trust.
 3. Under **Work display driver**, select **Install driver** and confirm the Windows administrator prompt. The screen may flicker while the layout changes. The driver stays installed between tasks.
 4. Choose **Automatic** to prefer the work screen and allow fallback to the main screen. Choose **Work screen only** to block main-screen captures and foreground input.
@@ -35,6 +35,10 @@ If an interrupt or steer has no definite receipt, Lite marks the delivery unconf
 
 ## Action feedback
 
+The local Lite engine handles both primary and work displays. The gateway calls `lite-control.exe` through the `cua-driver` compatibility command for discovery, sessions, screenshots, element tokens and input. Tokens belong to one session, target window and observation. Capture again after moving a window or changing the page.
+
+Use `cursor` for the local visual pointer, `hover` to post pointer motion, and `inspect --tree --labels` for the accessible control hierarchy with names. Check `tree.truncated`. Use the gateway's authorized foreground route for system input.
+
 Use `lite-control request` with `command: "sequence"`, one target, its revision and an `actions` array for up to 64 predictable steps. Each item supplies an `action` and its own arguments. Combine clicks, drags, scrolling, keys and control actions. Split the sequence whenever the next decision requires new visual information. On interruption, check `completed`, the one-based `failed_step` and the current state before resuming.
 
 Append `--after auto` to a local `lite-control` input for a settled frame and a fresh revision. Add `--output` with a new absolute PNG path to save the image. With `--crop`, add the `image_region` offset to local image coordinates. Wait for pixels to change, a window to appear or close, or a named element to appear or become enabled. Check `wait.matched` before continuing. A timeout does not undo an input.
@@ -42,6 +46,8 @@ Append `--after auto` to a local `lite-control` input for a settled frame and a 
 `inspect` lists actions supported by each control. Read a field or grid cell, set a toggle, select an item, expand a node or adjust a value. `fill` verifies up to eight empty fields one by one. Completed fields remain populated on interruption. Check the form before submitting separately.
 
 ## During a task
+
+The preview shows the agent pointer, clicks and a short drag trail. Feedback fades when idle. On the primary display, independent mode returns the mouse after foreground gestures if you have left it untouched. Shared mode leaves it at the endpoint. Background control actions leave the Windows pointer in place.
 
 Windows 11 24H2 and newer can detect compatible precision touchpads. During a work-screen touch gesture, Lite can compensate for suppressed cursor movement, left clicks and vertical two-finger scrolling. Compensation targets the active client and may be unavailable in apps that ignore window messages.
 

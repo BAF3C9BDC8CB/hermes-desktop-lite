@@ -10,14 +10,7 @@ internal sealed partial class Engine
     Overview? overview;
     sealed record PointerTarget(Target Target, Layout Layout, nint Receiver, Point Absolute, bool CanType);
     PointerTarget? seat;
-    Point hotspot;
-    long showUntil;
-    internal Point? WorkHotspot => Environment.TickCount64 < showUntil && pauseReason == null ? hotspot : null;
-    void TrackPointer(Point absolute)
-    {
-        hotspot = absolute;
-        showUntil = Environment.TickCount64 + 580;
-    }
+    internal PointerSample PreviewPointer => agentPointer.WorkSample;
 
     void RememberPointer(Target t, LocalPointer pointer, bool canType)
     {
@@ -169,8 +162,13 @@ internal sealed partial class Engine
             Check(view.Stack.Length == 0 && targets.Count == 0, "busy", "Release work windows before a desktop gesture.");
             var surface = new LocalPointer(area, path);
             void Begin() { Guard(); seat = null; MayHaveActed = true; }
-            var input = await surface.Perform(false, Begin, Guard, penCursor, TrackPointer);
-            return new { ok = true, action = "drag", route = "desktop_pointer", input, effect = "unverified", recapture_required = true };
+            try
+            {
+                var input = await surface.Perform(false, Begin, Guard, penCursor,
+                    p => agentPointer.Update(null,p,PointerPhase.Drag,area));
+                return new { ok = true, action = "drag", route = "desktop_pointer", input, effect = "unverified", recapture_required = true };
+            }
+            finally { agentPointer.Release(); }
         }
         var point = path?[0] ?? Messages.PointOf(q);
         Check(point.X < area.Width && point.Y < area.Height, "outside_display", "Choose a work display pixel.");

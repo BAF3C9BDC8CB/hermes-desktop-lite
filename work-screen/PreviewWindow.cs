@@ -38,9 +38,11 @@ internal sealed partial class PreviewWindow : Form
         }
     }
 
-    internal PreviewWindow(Action<string> command)
+    internal PreviewWindow(Action<string> command, Func<PointerSample>? readPointer = null)
     {
         this.command = command;
+        this.readPointer = readPointer;
+        pointerClock.Tick += (_, _) => AdvancePointer();
         hintDelay.Tick += ShowHint;
 #if LITECUA
         Text = T("LiteCUA · 工作屏", "LiteCUA · Work screen");
@@ -122,6 +124,8 @@ internal sealed partial class PreviewWindow : Form
             if (help && WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
         }
         resolution = size;
+        pointerClock.Enabled = readPointer != null && !stopped && !help && WindowState != FormWindowState.Minimized;
+        if (!pointerClock.Enabled) ClearPointer();
         if (!positioned) Position();
         if (!Visible)
         {
@@ -143,6 +147,7 @@ internal sealed partial class PreviewWindow : Form
     internal void Conceal() { Hover(""); Hide(); WindowState = FormWindowState.Normal; NoFrame(); }
     internal void NoFrame()
     {
+        ClearPointer();
         frame?.Dispose(); frame = null; ready = false;
         pending?.Dispose(); pending = null;
         Invalidate();
@@ -253,6 +258,7 @@ internal sealed partial class PreviewWindow : Form
     }
     protected override void Dispose(bool disposing)
     {
+        if (disposing) pointerClock.Dispose();
         if (disposing) { hintDelay.Dispose(); hint?.Dispose(); frame?.Dispose(); pending?.Dispose(); tint?.Dispose(); foreach (var path in glyphs.Values) path.Dispose(); }
         base.Dispose(disposing);
     }

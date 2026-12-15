@@ -26,6 +26,11 @@ internal static class Program
             Console.SetOut(new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true });
         try
         {
+            if (args is ["help" or "--help", "request"] or ["request", "--help" or "-h"])
+            {
+                Console.WriteLine(Wire.Encode(new { ok = true, request = Request.RequestHelp() }));
+                return 0;
+            }
 #if LITECUA
             if (Standalone.Handle(args) is int code) return code;
 #endif
@@ -33,9 +38,7 @@ internal static class Program
             if (args is ["--window-probe", var host] && int.TryParse(host, out int hostId))
                 return Task.Run(() => WindowProbe.Run(hostId)).GetAwaiter().GetResult();
             if (args is ["--lite-watch", var label, var view]) return Watcher.Run(label, view == "preview");
-            if (args is ["--lite-frame", var original]) return WorkFrame.Forward(original).GetAwaiter().GetResult();
-            if (args is ["--lite-gate", var tool]) return Bridge.CheckCall(tool).GetAwaiter().GetResult();
-            if (args is ["--lite-screen"]) return Bridge.Desktop().GetAwaiter().GetResult();
+            if (args is ["--gateway", ..]) return GatewayEndpoint.Run(args[1..]);
             if (args is ["--close-idle-display"] && Bridge.Label == null)
                 return Worker.CloseIdleDisplay();
             if (args is ["driver-restart"] or ["driver-repair"])
@@ -77,6 +80,7 @@ internal static class Program
                 return 0;
             }
             var request = Request.Parse(args);
+            Problem.Check(request.Command != "gate", "invalid_command", "Use the gateway endpoint.");
             if (Bridge.Label is string binding)
             {
                 request.Options["session"] = binding;
@@ -177,7 +181,7 @@ internal static class Program
             // A sequence runs several individually bounded gestures. Dropping
             // the client pipe interrupts the worker instead of orphaning input.
             if (request.Command == "sequence") timeout.CancelAfter(Timeout.InfiniteTimeSpan);
-            return await Wire.Read(pipe, (request.Feedback || request.Command is "frame" or "desktop" or "capture" or "inspect" ? 32 : 2) * 1024 * 1024, timeout.Token);
+            return await Wire.Read(pipe, (request.Feedback || request.Command is "gate" or "frame" or "desktop" or "capture" or "inspect" ? 32 : 2) * 1024 * 1024, timeout.Token);
         }
         catch (Exception e) when (e is IOException or OperationCanceledException)
         {
@@ -231,6 +235,10 @@ internal static class Worker
 #endif
         using var singleton = new Mutex(false, MutexName, out bool first);
         if (!first) return 2;
+        return Pump(Listen);
+    }
+    internal static int Pump(Func<Task> listen)
+    {
         using var context = new ApplicationContext();
         SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
         using var starter = new System.Windows.Forms.Timer { Interval = 15 };
@@ -238,8 +246,8 @@ internal static class Worker
         starter.Tick += async (_, _) =>
         {
             starter.Stop();
-            try { await Listen(); code = 0; }
-            catch (Exception) { code = 1; }
+            try { await listen(); code = 0; }
+            catch (Exception e) { Console.Error.WriteLine(e.Message); code = 1; }
             finally { context.ExitThread(); }
         };
         starter.Start();
@@ -269,7 +277,7 @@ internal static class Worker
                 var frame = await Wire.Read(pipe, Request.Limit, timeout.Token);
                 var req = JsonSerializer.Deserialize<Request>(frame, Wire.Json) ?? throw new InvalidDataException();
                 req.Validate();
-                if (req.Command == "sequence")
+                if (req.Command is "sequence" or "gate")
                 {
                     using var monitor = new CancellationTokenSource();
                     var disconnected = pipe.ReadAsync(new byte[1].AsMemory(), monitor.Token).AsTask();

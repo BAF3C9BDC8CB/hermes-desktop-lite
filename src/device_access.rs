@@ -248,18 +248,14 @@ impl Desktop {
             return None;
         }
         let host = self.device.host.as_ref()?;
-        #[cfg(windows)]
-        if self.work_prefs().mode != crate::settings::ScreenMode::Main && !self.settings_view.work_setup.ready() {
-            return Some(tr("工作屏需要 .NET 8 或更高版本的桌面运行时"));
-        }
         if host.shell.is_none() {
             return Some(tr(
                 "需要 Bash 才能执行本机操作。Windows 请安装 Git for Windows。",
             ));
         }
-        host.driver
+        host.engine
             .is_none()
-            .then(|| tr("文件和终端已就绪。屏幕操作需要本机安装 cua-driver。"))
+            .then(|| tr("文件和终端已就绪。当前设备无法使用屏幕控制。"))
     }
 
     pub(super) fn work_prefs(&self) -> crate::settings::WorkPreferences {

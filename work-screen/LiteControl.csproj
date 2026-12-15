@@ -10,7 +10,7 @@
     <Nullable>enable</Nullable>
     <AssemblyName>lite-control</AssemblyName>
     <RollForward>Major</RollForward>
-    <Version>2.0.20</Version>
+    <Version>2.0.23</Version>
     <DefaultItemExcludes>$(DefaultItemExcludes);out/**;tests/**</DefaultItemExcludes>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>

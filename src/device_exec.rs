@@ -180,8 +180,8 @@ exec 2>&1
 shift
 # Old session snapshots can replace PATH with an expired adapter directory.
 # Export the override so the driver's nested watchdog shell uses it as well.
-if [ -n "${HERMES_LITE_CUA_SHIM:-}" ]; then
-    function cua-driver { "$HERMES_LITE_CUA_SHIM" "$@"; }
+if [ -n "${HERMES_LITE_GATEWAY_CLI:-}" ]; then
+    function cua-driver { "$HERMES_LITE_GATEWAY_CLI" "$@"; }
     export -f cua-driver
 fi
 if [ -n "${LITE_CONTROL_BIN:-}" ]; then
@@ -195,9 +195,9 @@ if [ -n "${HERMES_LITE_EVENT_ENDPOINT:-}" ]; then
 fi
 readonly HERMES_LITE_EVENT_CLIENT HERMES_LITE_EVENT_ENDPOINT HERMES_LITE_SCOPED_CONTROL
 # This execution's binding must survive it, including a change back to main mode.
-if [ -n "${HERMES_LITE_CUA_SHIM:-}" ]; then
+if [ -n "${HERMES_LITE_GATEWAY_CLI:-}" ]; then
     readonly LITE_CONTROL_SESSION LITE_CONTROL_SCOPED LITE_CONTROL_PARENT LITE_CONTROL_BIN LITE_CONTROL_MODE
-    readonly HERMES_LITE_CUA_SHIM HERMES_LITE_CUA_EXECUTABLE HERMES_LITE_CUA_HELPER HERMES_LITE_CUA_OWNER
+    readonly HERMES_LITE_GATEWAY_CLI HERMES_LITE_ENGINE HERMES_LITE_HELPER HERMES_LITE_OWNER LITE_GATEWAY_SHARED_POINTER
 fi
 unset gate
 "#;

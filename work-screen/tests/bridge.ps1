@@ -1,11 +1,14 @@
 # PowerShell 7. Run on Windows with a built Lite client. Only -Virtual starts the IDD.
-param([switch]$Virtual, [string]$Lite, [switch]$SystemDpi)
+param([switch]$Virtual, [string]$Lite, [switch]$SystemDpi, [switch]$WindowsPipe,
+    [ValidateSet('independent','shared')][string]$PointerMode)
+if ($Virtual -and $PointerMode) { throw 'Use an in-place fixture for foreground pointer tests.' }
 $ErrorActionPreference='Stop'
 $env:DOTNET_CLI_TELEMETRY_OPTOUT='1'
 $env:DO_NOT_TRACK='1'
 $OutputEncoding=[Text.UTF8Encoding]::new($false)
 $root=(Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $id=[Guid]::NewGuid().ToString('N')
+$gatewaySession="hermes-$($id.Substring(0,12))"
 $dir=(New-Item -ItemType Directory -Path (Join-Path $root "target\bridge-$id")).FullName
 $env:LITE_CONTROL_SESSION="lite-$id"
 $env:LITE_CONTROL_SCOPED="1"
@@ -17,8 +20,10 @@ $env:MSYS2_ARG_CONV_EXCL="*"
 $env:DOTNET_DISABLE_GUI_ERRORS='1'
 $env:BASH_ENV=''
 $socket="/tmp/hcua-$($id.Substring(0,10)).sock"
-$pipe="\\.\pipe\hermes-lite-$($id.Substring(0,16))-hcua-$($id.Substring(0,10))"
-$driver=Join-Path $dir 'cua-driver.exe'
+if ($WindowsPipe) {
+    $socket="//./pipe/hcua-$id"
+}
+$env:HERMES_LITE_OWNER="$PID"
 $tool=Join-Path $dir 'lite-control.exe'
 $bash=Join-Path $dir 'shell\usr\bin\bash.exe'
 $shim=Join-Path $dir 'cua-driver'
@@ -26,17 +31,18 @@ foreach($zip in 'windows-x64.zip','work-screen-x64.zip'){
     [IO.Compression.ZipFile]::ExtractToDirectory((Join-Path $root "assets\device\$zip"),$dir)
 }
 $source=[IO.File]::ReadAllText((Join-Path $root 'src\device_cua_windows.sh'))
-[IO.File]::WriteAllText($shim,$source.Replace([string][char]13,'').Replace('# @pointer-mode@','shared_pointer=0').Replace('@bundle-id@',$id.Substring(0,16)))
+[IO.File]::WriteAllText($shim,$source.Replace([string][char]13,'').Replace('@bundle-id@',$id.Substring(0,16)))
+$env:LITE_GATEWAY_SHARED_POINTER=if($PointerMode -eq 'shared'){'1'}else{'0'}
 function Get-BashPath([string]$p){return '/'+$p.Substring(0,1).ToLowerInvariant()+$p.Substring(2).Replace('\','/')}
 $env:LITE_CONTROL_BIN=Get-BashPath $tool
-$env:HERMES_LITE_CUA_EXECUTABLE=Get-BashPath $driver
+$env:HERMES_LITE_ENGINE=Get-BashPath $tool
 if(!$Lite){$Lite=Join-Path $root 'target\release\hermes-desktop-lite.exe'}
-$env:HERMES_LITE_CUA_HELPER=Get-BashPath (Resolve-Path -LiteralPath $Lite).Path
+$env:HERMES_LITE_HELPER=Get-BashPath (Resolve-Path -LiteralPath $Lite).Path
 function Run-Driver([string]$action,[hashtable]$payload){
-    $payload.session="bridge$id"
+    $payload.session=$gatewaySession
     $json=$payload | ConvertTo-Json -Depth 6 -Compress
     $out=& $bash --noprofile --norc (Get-BashPath $shim) call $action $json --socket $socket
-    if(!$out){throw "No Cua reply for $action"}
+    if(!$out){throw "No gateway reply for $action"}
     return $out | ConvertFrom-Json -Depth 30
 }
 function Assert-Bridge($condition,[string]$description){
@@ -52,7 +58,12 @@ $project=Join-Path $PSScriptRoot 'Fixture\Fixture.csproj'
 dotnet build $project -c Release -p:NuGetAudit=false --nologo | Out-Host
 if($LASTEXITCODE){throw 'Fixture compilation failed'}
 $fixtureArgs=@('"'+$dir+'"')
+if ($Virtual) {
+    dotnet build (Join-Path $PSScriptRoot 'Preview/Preview.csproj') -c Release -p:NuGetAudit=false --nologo | Out-Host
+    if($LASTEXITCODE){throw 'Pointer reader build failed'}
+}
 if($SystemDpi){$fixtureArgs+='--system-dpi'}
+if($PointerMode){$fixtureArgs+='--primary','--activatable','--pointer-mode'}
 $sample=Start-Process -FilePath (Join-Path $PSScriptRoot 'Fixture\bin\Release\net8.0-windows\LiteControlFixture.exe') -ArgumentList $fixtureArgs -WindowStyle Hidden -PassThru
 $state=Join-Path $dir 'state.json'
 $daemon=$null
@@ -68,6 +79,14 @@ try{
     Assert-Bridge ($viaPipe.ok -and $viaPipe.diagnostic.state -eq $check.state) 'accept UTF-8 BOM in piped requests'
     $available=Run-Local windows --app LiteControlFixture --titles
     Assert-Bridge ($available.windows.window -contains $hwnd -and !(Run-Local status).running -and $closed.WaitOne(0)) 'listing choices does not start a workspace'
+    $daemon=Start-Process -FilePath $bash -ArgumentList @('--noprofile','--norc',('"'+(Get-BashPath $shim)+'"'),'serve','--permission-mode','standard','--socket',$socket) -WindowStyle Hidden -PassThru
+    for($i=0;$i -lt 16;$i++){
+        & $bash --noprofile --norc (Get-BashPath $shim) status --socket $socket 2>$null | Out-Null
+        if(!$LASTEXITCODE){break}
+        Start-Sleep -Milliseconds 150
+    }
+    $started=Run-Driver start_session @{}
+    Assert-Bridge ($started.active -eq $true) 'official start_session'
     $blocked=Run-Driver get_desktop_state @{}
     Assert-Bridge ($blocked.isError -and $blocked.code -eq 'work_screen_only') 'no main-screen capture'
     $blocked=Run-Driver drag @{pid=$sample.Id;window_id=$hwnd;path='M 10 10 L 40 40';delivery_mode='foreground'}
@@ -75,7 +94,7 @@ try{
     $blocked=Run-Driver click @{pid=$sample.Id;window_id=$hwnd;x=110;y=140}
     Assert-Bridge ($blocked.isError -and $blocked.code -eq 'stale_observation') 'missing capture refusal'
     $status=Run-Local status --session other
-    Assert-Bridge ($status.running -and $status.version -eq '2.0.20') 'Lite-owned session binding'
+    Assert-Bridge ($status.running -and $status.version -eq '2.0.23') 'Lite-owned session binding'
     $null=Run-Local pause
     $blocked=Run-Driver get_window_state @{pid=$sample.Id;window_id=$hwnd}
     Assert-Bridge ($blocked.isError -and $blocked.code -eq 'paused') 'paused device'
@@ -84,13 +103,17 @@ try{
     $env:LITE_CONTROL_OPERATOR='1'
     $null=Run-Local resume
     Remove-Item Env:LITE_CONTROL_OPERATOR
-    $daemon=Start-Process -FilePath $driver -ArgumentList @('serve','--permission-mode','standard','--socket',$pipe) -WindowStyle Hidden -PassThru
-    Start-Sleep -Milliseconds 950
-    $started=Run-Driver start_session @{}
-    Assert-Bridge ($started.active -eq $true) 'official start_session'
+    $handshake=@(
+        '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"hermes","version":"1"}}}'
+        '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+        '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+    )
+    $discovery=$handshake | & $bash --noprofile --norc (Get-BashPath $shim) mcp --socket $socket
+    $catalog=$discovery | Where-Object {$_ -match '"tools"'} | ForEach-Object {$_ | ConvertFrom-Json -Depth 60}
+    Assert-Bridge ($catalog.result.tools.name -contains 'get_window_state' -and $catalog.result.tools.name -contains 'click') 'official MCP discovery'
     if(!$Virtual){
         # Exercise the original primary-screen transport without activating or moving the target.
-        $env:LITE_CONTROL_BIN=''
+        $env:LITE_CONTROL_BIN=''; Remove-Item Env:LITE_CONTROL_SESSION
     }
     $shot=Join-Path $env:TEMP "hermes-cua-shot-$($id.Substring(0,12)).png"
     if (!$Virtual) {
@@ -111,6 +134,22 @@ try{
     }
     if($obs.isError){throw $obs.message}
     Assert-Bridge ($obs.elements.Count -gt 0) 'structured elements for official capture'
+    if ($PointerMode) {
+        $config=Run-Driver get_config @{}
+        Assert-Bridge ($config.pointer_mode -eq $PointerMode) 'gateway respects pointer preference'
+        $null=Run-Driver set_agent_cursor_enabled @{enabled=($PointerMode -eq 'shared')}
+        $foreground=Run-Driver click @{pid=$sample.Id;window_id=$hwnd;x=260;y=206;delivery_mode='foreground'}
+        $record=Get-Content -LiteralPath $state -Raw -Encoding utf8|ConvertFrom-Json
+        if($PointerMode -eq 'shared') {
+            Assert-Bridge ($record.atEndpoint -and $foreground.pointer_recovery -eq 'shared') 'shared leaves the real pointer at the endpoint'
+        } else {
+            Assert-Bridge ($record.atOrigin -and $foreground.pointer_recovery -eq 'restored') 'independent returns even with the visual cursor disabled'
+        }
+        $null=Run-Driver end_session @{}
+        return
+    }
+    $oldEdit=($obs.elements | Where-Object role -eq 'Edit' | Select-Object -First 1).element_token
+    Assert-Bridge ($oldEdit -match '^s[0-9a-f]+:\d+$') 'opaque field token supplied'
     Assert-Bridge ($obs.screenshot_png_b64 -or (Test-Path -LiteralPath $shot)) 'Lite screenshot transport'
     if($obs.screenshot_png_b64){$bytes=[Convert]::FromBase64String($obs.screenshot_png_b64)}else{$bytes=[IO.File]::ReadAllBytes($shot)}
     $buffer=[IO.MemoryStream]::new($bytes)
@@ -123,9 +162,25 @@ try{
         $buffer.Dispose()
         if(Test-Path -LiteralPath $shot){Remove-Item -LiteralPath $shot}
     }
+    $identity=@{pid=$sample.Id;window_id=$hwnd;tree_format='elements';include_screenshot=$false}
+    $controls=Run-Driver get_window_state $identity
+    $edit=($controls.elements | Where-Object role -eq 'Edit' | Select-Object -First 1).element_token
+    $rejected=Run-Driver set_value @{pid=$sample.Id;window_id=$hwnd;element_token=$oldEdit;value='stale'}
+    Assert-Bridge ($rejected.isError -and $rejected.code -eq 'stale_element' -and !$rejected.failed_step_attempted) 'reject token from previous observation'
+    $beforeWrite=Get-Content -LiteralPath $state -Raw | ConvertFrom-Json
+    $written=Run-Driver set_value @{pid=$sample.Id;window_id=$hwnd;element_token=$edit;value='本机校验'}
+    Assert-Bridge ($written.verified -and (Get-Content -LiteralPath $state -Raw | ConvertFrom-Json).edit -eq '本机校验') 'verified gateway field write'
+    $afterWrite=Get-Content -LiteralPath $state -Raw | ConvertFrom-Json
+    Write-Host "Field write $($written.path) activations=$($beforeWrite.activations) -> $($afterWrite.activations)"
+    Assert-Bridge ($afterWrite.activations -eq $beforeWrite.activations) 'gateway field write avoids activation'
+    $controls=Run-Driver get_window_state $identity
+    $button=($controls.elements | Where-Object role -eq 'Button' | Select-Object -First 1).element_token
+    $pressed=Run-Driver click @{pid=$sample.Id;window_id=$hwnd;element_token=$button;button='left'}
+    Assert-Bridge ($pressed.ok -and (Get-Content -LiteralPath $state -Raw | ConvertFrom-Json).clicks -eq 1) 'token invokes exactly one button'
+    if(!$Virtual){ $env:LITE_CONTROL_SESSION="lite-$id" }
     if(!$Virtual -and !(Run-Local status).driver_installed){
         $env:LITE_CONTROL_BIN=Get-BashPath $tool
-        $env:LITE_CONTROL_MODE='smart'
+        $env:LITE_CONTROL_SESSION="lite-$id"; $env:LITE_CONTROL_MODE='smart'
         $reading=Run-Driver get_window_state @{pid=$sample.Id;window_id=$hwnd;include_screenshot=$false;tree_format='elements'}
         Assert-Bridge ($reading.elements.Count -gt 0 -and (Run-Local status).route -eq 'main') 'smart fallback with unmodified window schema'
         Set-Content -LiteralPath (Join-Path $dir 'shift') -Value 'move'
@@ -148,11 +203,25 @@ try{
         $vision=Run-Driver get_window_state @{pid=$sample.Id;window_id=$hwnd;max_elements=1;max_depth=1;screenshot_out_file=$shot.Replace('\','/')}
         Assert-Bridge (!$vision.isError -and !$vision.elements.Count -and ($vision.screenshot_png_b64 -or (Test-Path -LiteralPath $shot))) 'vision screenshot without accessibility walk'
         if(Test-Path -LiteralPath $shot){Remove-Item -LiteralPath $shot}
-        $tap=Run-Driver click @{pid=$sample.Id;window_id=$hwnd;x=[int]($obs.screenshot_width*0.87);y=[int]($obs.screenshot_height*0.84);delivery_mode='background'}
+        Assert-Bridge ($vision.backend -eq 'lite') 'native work window capture'
+        $config=Run-Driver set_config @{max_image_dimension=320}
+        $vision=Run-Driver get_window_state @{pid=$sample.Id;window_id=$hwnd;max_elements=200;screenshot_out_file=$shot.Replace('\','/')}
+        Assert-Bridge ($vision.backend -eq 'lite' -and [Math]::Max($vision.screenshot_width,$vision.screenshot_height) -eq 320) 'stock gateway vision respects scaled dimensions'
+        if(Test-Path -LiteralPath $shot){Remove-Item -LiteralPath $shot}
+        $tap=Run-Driver click @{pid=$sample.Id;window_id=$hwnd;x=[int]($vision.screenshot_width*0.87);y=[int]($vision.screenshot_height*0.84);button='left'}
+        Assert-Bridge ($tap.backend -eq 'lite' -and $tap.path -eq 'work_pointer') 'official background click uses the local engine'
         Start-Sleep -Milliseconds 350
         $hit=Get-Content -LiteralPath $state -Raw -Encoding utf8|ConvertFrom-Json
-        Write-Host ("Click observation: {0}x{1} screenshot, {2}x{3} client, ({4},{5}) delivered" -f $obs.screenshot_width,$obs.screenshot_height,$hit.width,$hit.height,$hit.lastX,$hit.lastY)
+        Write-Host ("Click observation: {0}x{1} screenshot, {2}x{3} client, ({4},{5}) delivered" -f $vision.screenshot_width,$vision.screenshot_height,$hit.width,$hit.height,$hit.lastX,$hit.lastY)
+        $config=Run-Driver set_config @{max_image_dimension=1456}
         Assert-Bridge (!$tap.isError -and $hit.downs -eq 1 -and $hit.ups -eq 1 -and [Math]::Abs($hit.lastX/$hit.width-0.87) -lt 0.025 -and [Math]::Abs($hit.lastY/$hit.height-0.84) -lt 0.025) 'background click lands on screenshot marker'
+        $null=Run-Driver end_session @{}
+        $oldPayload=@{session=$gatewaySession;pid=$sample.Id;window_id=$hwnd;x=103;y=110} | ConvertTo-Json -Compress
+        $oldReply=& $bash --noprofile --norc (Get-BashPath $shim) call click $oldPayload --socket $socket 2>&1 | Out-String
+        Start-Sleep -Milliseconds 250
+        $afterEnd=Get-Content -LiteralPath $state -Raw -Encoding utf8|ConvertFrom-Json
+        Assert-Bridge ($afterEnd.downs -eq $hit.downs -and $oldReply -match 'session_ended|has ended|not_started') 'ended gateway session cannot deliver another click'
+        $null=Run-Driver start_session @{}
         $otherDir=(New-Item -ItemType Directory -Path (Join-Path $dir 'other')).FullName
         $other=Start-Process -FilePath $sample.Path -ArgumentList ('"'+$otherDir+'"') -WindowStyle Hidden -PassThru
         $otherState=Join-Path $otherDir 'state.json'
@@ -193,7 +262,10 @@ try{
             Assert-Bridge ($fresh.screenshot_width -gt 0 -and $location.display -eq $main.id) 'choosing a different window leaves the first on main'
             $fresh=Run-Driver get_window_state @{pid=$sample.Id;window_id=$hwnd;tree_format='elements'}
             Assert-Bridge ($fresh.screenshot_width -gt 0 -and (Run-Local status).windows.Count -eq 2) 'fresh selection schedules original window again'
-            $null=Run-Local release --window $initialOther.window --pid $other.Id --display primary
+            $background=(Run-Local windows --app LiteControlFixture).windows | Where-Object window -eq $initialOther.window
+            $returned=Run-Local release --window $initialOther.window --pid $other.Id --display primary
+            $afterHandoff=(Run-Local windows --app LiteControlFixture).windows | Where-Object window -eq $initialOther.window
+            Assert-Bridge ($background -and $afterHandoff -and !$background.foreground -and !$afterHandoff.foreground -and $returned.center_visible -and !$returned.topmost) 'background handoff stays visible without activation or pinning'
         }finally{
             Set-Content -LiteralPath (Join-Path $otherDir 'close') -Value done
             [void]$other.WaitForExit(3000)
@@ -213,6 +285,10 @@ try{
             $ready=$line -eq 'preview ready'
         }
         Assert-Bridge ($ready -and !$viewer.HasExited) 'independent preview has live frame'
+        $base=Run-Local observe --window $hwnd
+        $reader=Start-Process -FilePath (Join-Path $PSScriptRoot 'Preview/bin/Release/net8.0-windows/Preview.exe') -WindowStyle Hidden -PassThru -ArgumentList @('--probe-motion',$env:LITE_CONTROL_SESSION)
+        $null=Run-Local drag --window $hwnd --revision $base.revision --path 'M 42 155 L 345 160 L 58 170 L 345 180'
+        Assert-Bridge ($reader.WaitForExit(15500) -and $reader.ExitCode -eq 0) 'preview receives drag and release while command pipe is busy'
         $viewer.StandardOutput.Close()
         $null=Run-Local takeback
         $status=Run-Local status
@@ -226,7 +302,7 @@ try{
         $env:LITE_CONTROL_OPERATOR='1'
         $null=Run-Local resume
         Remove-Item Env:LITE_CONTROL_OPERATOR
-        $env:LITE_CONTROL_MODE='smart'
+        $env:LITE_CONTROL_SESSION="lite-$id"; $env:LITE_CONTROL_MODE='smart'
         $blocked=Run-Driver click @{pid=$sample.Id;window_id=$hwnd;x=120;y=160}
         Assert-Bridge ($blocked.isError -and $blocked.code -eq 'stale_observation') 'takeback invalidates coordinates after local resume'
         $reading=Run-Driver get_window_state @{pid=$sample.Id;window_id=$hwnd;include_screenshot=$false;tree_format='elements'}
@@ -257,7 +333,7 @@ try{
     $turn.Dispose()
     $closed.Dispose()
     Set-Content -LiteralPath (Join-Path $dir 'close') -Value done
-    if($null -ne $daemon -and !$daemon.HasExited){& $driver stop --socket $pipe | Out-Null}
+    if($null -ne $daemon -and !$daemon.HasExited){& $bash --noprofile --norc (Get-BashPath $shim) stop --socket $socket | Out-Null; [void]$daemon.WaitForExit(4000)}
     # The scoped event, independent of the tool transport, ends the worker.
     if($viewer -and !$viewer.HasExited){$viewer.Kill()}
     [void]$sample.WaitForExit(3500)

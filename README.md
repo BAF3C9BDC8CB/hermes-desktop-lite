@@ -158,7 +158,7 @@ Lite 自带一只桌面宠物「小可酱」。她不只是会动的贴图：每
 
 需要 Rust 1.100（由 `rust-toolchain.toml` 固定）。
 
-Windows 构建会嵌入 `assets/device/windows-x64.zip`。更新运行包时，用 `scripts/build-shared-pointer.ps1` 和脚本指定版本的 Cua 源码构建驱动，然后运行 `python scripts/pack-device-runtime.py --driver-dir <驱动输出目录> --git-root <Git for Windows 安装目录>`。
+Windows 版包含桌面控制引擎和 Bash 工具。用 `scripts/pack-work-screen.ps1` 打包自包含的 `lite-control.exe`，用 `python scripts/pack-device-runtime.py --git-root <Git for Windows 安装目录>` 打包 Bash。两份运行包由 Rust 客户端内嵌。
 
 在 Windows 上试界面时，在本目录运行 `cargo build-ui-windows`。它使用增量缓存和 Rust 自带的链接器，生成 `target/debug/hermes-desktop-lite.exe`。需要用调试器查看变量时，使用 `cargo build --locked`。
 

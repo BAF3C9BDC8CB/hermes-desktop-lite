@@ -16,15 +16,17 @@ internal sealed class Problem(string code, string message) : Exception(message)
 
 internal sealed record Request(string Command, Dictionary<string, string> Options)
 {
+    internal bool GatewayForeground { get; init; }
     internal const int Limit = 131072;
-    internal const string Version = "2.0.20";
-    internal static readonly string[] Inputs = ["click", "drag", "scroll", "type", "invoke", "key", "right_click",
+    internal bool? SharedPointer { get; init; }
+    internal bool ShowPointer { get; init; } = true;
+    internal const string Version = "2.0.23";
+    internal static readonly string[] Inputs = ["click", "hover", "drag", "scroll", "type", "invoke", "key", "right_click",
         "double_click", "toggle", "choose", "expand", "collapse", "range", "scroll_to", "fill"];
     static readonly Dictionary<string, string> Grammar = new()
     {
-        ["gate"] = "tool pid window strict front desktop",
+        ["gate"] = "tool policy gateway channel max cursor shared",
         ["desktop"] = "",
-        ["frame"] = "pid window x y w h width height",
         ["takeback"] = "",
         ["return-all"] = "",
         ["peek"] = "",
@@ -33,7 +35,7 @@ internal sealed record Request(string Command, Dictionary<string, string> Option
         ["displays"] = "",
         ["windows"] = "app titles",
 #if LITECUA
-        ["start"] = "virtual owner-pid pad-assist",
+        ["start"] = "virtual owner-pid pad-assist pointer",
 #else
         ["start"] = "virtual",
 #endif
@@ -47,18 +49,19 @@ internal sealed record Request(string Command, Dictionary<string, string> Option
         ["select"] = "display revision x y",
         ["read"] = "window revision field row column",
 #if LITECUA
-        ["inspect"] = "window labels output inline",
+        ["inspect"] = "window labels tree output inline",
         ["capture"] = "window display output inline",
 #else
-        ["inspect"] = "window labels output",
+        ["inspect"] = "window labels tree output",
         ["capture"] = "window display output",
 #endif
         ["cursor"] = "window revision x y",
-        ["scroll"] = "window display revision x y steps",
+        ["hover"] = "window display revision x y via",
+        ["scroll"] = "window display revision x y steps via",
         ["type"] = "window display revision field text via",
-        ["key"] = "window display revision key",
-        ["right_click"] = "window display revision x y",
-        ["double_click"] = "window display revision x y",
+        ["key"] = "window display revision key via",
+        ["right_click"] = "window display revision x y via",
+        ["double_click"] = "window display revision x y via",
         ["invoke"] = "window revision field",
         ["toggle"] = "window revision field value",
         ["choose"] = "window revision field",
@@ -73,7 +76,7 @@ internal sealed record Request(string Command, Dictionary<string, string> Option
     };
     static readonly string[] Flags =
     [
-        "titles", "virtual", "labels", "fit", "motion-stats", "pad-assist", "gesture-panel", "crop",
+        "titles", "virtual", "labels", "tree", "fit", "motion-stats", "pad-assist", "gesture-panel", "crop",
 #if LITECUA
         "inline",
 #endif
@@ -115,10 +118,26 @@ internal sealed record Request(string Command, Dictionary<string, string> Option
             Problem.Check(!string.IsNullOrEmpty(name) && value != null && (name == "session" || allowed.Contains(name)), "unknown_option", "Unsupported --" + name);
             if (Flags.Contains(name)) Problem.Check(value == "true", "invalid_flag", "Flag --" + name + " takes no value");
         }
+        if (Command == "start" && Has("pointer"))
+            Problem.Check(Need("pointer") is "independent" or "shared", "invalid_pointer", "Choose independent or shared.");
         if (Command == "start" && Has("pad-assist"))
             Problem.Check(Has("virtual"), "invalid_method", "Use --pad-assist with a work screen.");
         if (IsInput || Command is "capture" or "observe" or "select")
         {
+            if (Has("via"))
+            {
+                var route = Need("via");
+                bool valid = route switch
+                {
+                    "foreground" => Has("window") && !Has("field") && Bridge.Label == null,
+                    "auto" or "message" => true,
+                    "pen" => Command is "click" or "drag",
+                    "uia" => Command == "type" && Has("field"),
+                    "desktop" => Command == "drag" && Has("display") && Bridge.Label == null,
+                    _ => false
+                };
+                Problem.Check(valid, "invalid_method", "Unsupported route. Foreground requires an explicit in-place window outside a scoped work session.");
+            }
             if (Has("gesture-panel")) Problem.Check(Has("motion-stats") && Options.GetValueOrDefault("via", "auto") == "auto",
                 "invalid_method", "Use --gesture-panel with --motion-stats on an automatic work gesture.");
             if (Has("pad-assist")) Problem.Check(Options.GetValueOrDefault("via", "auto") == "auto",
@@ -144,20 +163,53 @@ internal sealed record Request(string Command, Dictionary<string, string> Option
             if (Feedback || Command == "inspect") Observation.CheckPath(Need("output"));
         }
     }
+    internal static object RequestHelp() => new
+    {
+#if LITECUA
+        usage = "LiteCUA.exe request [--file] task.json | LiteCUA.exe request (UTF-8 stdin)",
+#else
+        usage = "lite-control request [--file] task.json | lite-control request (UTF-8 stdin)",
+#endif
+        format = "One JSON object. Use command at the top level and action inside actions. Include the session used for start.",
+        example = new { command = "sequence", session = "demo", window = 123, revision = "FROM_INSPECT",
+            actions = new object[] { new { action = "type", field = 1, text = "ABC" }, new { action = "toggle", field = 2, value = "on" } }, after = "auto" },
+        fields = "For more than one field action use a sequence. An individual input consumes the inspection. A follow-up image revision does not carry field IDs."
+    };
+
+    static JsonDocument ReadRequest(string[] args)
+    {
+        if (args.Length == 1 || args is ["request", "-"]) return Wire.ReadConsoleJson();
+        string name = args switch
+        {
+            ["request", "--file", var file] => file,
+            ["request", var file] when !file.StartsWith("--") => file,
+            _ => throw new Problem("invalid_argument", "Use request --file task.json or pipe one UTF-8 JSON object to request.")
+        };
+        var path = Path.GetFullPath(name);
+        Problem.Check(!path.StartsWith(@"\\") && !path[2..].Contains(':') && File.Exists(path),
+            "invalid_request_file", "Specify an existing local JSON file.");
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        Problem.Check(stream.Length is > 0 and <= Limit, "size_limit", "Use one nonempty JSON request up to 128 KiB.");
+        return JsonDocument.Parse(stream);
+    }
     internal static Request Parse(string[] args)
     {
-        if (args.Length == 1 && args[0] == "request")
+        if (args[0] == "request")
         {
-            using var obj = Wire.ReadConsoleJson();
+            using var obj = ReadRequest(args);
+            Problem.Check(obj.RootElement.ValueKind == JsonValueKind.Object, "invalid_argument", "Expected a single JSON object with a command.");
             var values = new Dictionary<string, string>();
             foreach (var p in obj.RootElement.EnumerateObject())
             {
                 Problem.Check(p.Value.ValueKind is JsonValueKind.String or JsonValueKind.Number or JsonValueKind.True ||
                     p.Name is "entries" or "actions" && p.Value.ValueKind == JsonValueKind.Array,
                     "invalid_argument", "Expected string, number or true");
-                values.Add(p.Name, p.Value.ValueKind == JsonValueKind.True ? "true" : p.Value.ToString());
+                Problem.Check(values.TryAdd(p.Name, p.Value.ValueKind == JsonValueKind.True ? "true" : p.Value.ToString()),
+                    "duplicate_argument", "Duplicate field: " + p.Name);
             }
             if (!values.Remove("command", out string? command)) throw new Problem("argument_required", "Missing command");
+            if (values.Remove("timeout_ms", out var timeout))
+                Problem.Check(values.TryAdd("timeout-ms", timeout), "duplicate_argument", "Duplicate timeout.");
             return new(command, values);
         }
         var options = new Dictionary<string, string>();
@@ -165,7 +217,17 @@ internal sealed record Request(string Command, Dictionary<string, string> Option
         {
             if (!args[i].StartsWith("--")) throw new Problem("invalid_argument", "Use --name value");
             var key = args[i][2..];
-            var value = Flags.Contains(key) ? "true" : ++i < args.Length ? args[i] : throw new Problem("argument_required", "Missing --" + key + " value");
+            string value;
+            if (Flags.Contains(key))
+            {
+                value = "true";
+                if (i + 1 < args.Length && !args[i + 1].StartsWith("--"))
+                {
+                    Problem.Check(bool.TryParse(args[++i], out bool enabled), "invalid_flag", $"Use --{key} alone to enable this flag.");
+                    if (!enabled) continue;
+                }
+            }
+            else value = ++i < args.Length ? args[i] : throw new Problem("argument_required", "Missing --" + key + " value");
             Problem.Check(options.TryAdd(key, value), "duplicate_argument", "Duplicate --" + key);
         }
         return new(args[0], options);
@@ -175,9 +237,11 @@ internal sealed record Request(string Command, Dictionary<string, string> Option
         ok = true,
         version = Version,
 #if !LITECUA
-        usage = "lite-control COMMAND [--session NAME] [--option VALUE] | lite-control request < request.json",
+        usage = "lite-control COMMAND [--session NAME] [--option VALUE] | lite-control request --file task.json",
 #endif
-        commands = Grammar.Where(p => p.Key is not ("gate" or "peek" or "frame" or "desktop")).ToDictionary(),
+        request = RequestHelp(),
+        flag_usage = "Use flags on their own, e.g. windows --titles or inspect --window HWND --labels --output NEW_ABSOLUTE.png.",
+        commands = Grammar.Where(p => p.Key is not ("gate" or "peek" or "desktop")).ToDictionary(),
         flags = Flags,
         sequence = new
         {
@@ -194,7 +258,8 @@ internal sealed record Request(string Command, Dictionary<string, string> Option
                 actions = new object[] { new { action = "click", x = 85, y = 64 }, new { action = "drag", path = "M 80 104 L 230 104" } }, after = "auto" }
         },
         after = "Optional for input and capture: auto, stable, changed, window_appeared, window_closed, element_appeared or element_enabled. Optional --timeout-ms 100..5000, --label for elements and --crop. CLI inputs and inspect return metadata only unless --output NEW_ABSOLUTE.png is specified.",
-        controls = "Use inspect actions and revision. read uses zero-based row and column for grids. toggle takes on/off, range takes a number, scroll_to takes 0..100. fill accepts 1..8 entries with field and text.",
+        controls = "inspect --tree adds UIA hierarchy. Add --labels for names. Use inspect actions and revision. read uses zero-based row and column for grids. toggle takes on/off, range takes a number, scroll_to takes 0..100. fill accepts 1..8 entries with field and text.",
+        foreground = "Explicit --via foreground uses the real keyboard or mouse on an already focused in-place window. key accepts chords like Ctrl+Shift+Z. Never an automatic fallback.",
         coordinates = "physical pixels relative to the client area; use observe or capture before input",
         safety = "No foreground escalation. Each input consumes one revision. Never repeat an uncertain effect."
     };

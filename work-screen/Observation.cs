@@ -131,7 +131,7 @@ internal sealed partial class Engine
         Check(size.Width > 0 && size.Height > 0 && (long)size.Width * size.Height <= 40000000,
             "capture_size", "Invalid capture area");
         var pixels = WindowProbe.Snapshot(t, size);
-        var fields = WindowProbe.Inspect(t, q.Has("labels"));
+        var fields = WindowProbe.Inspect(t, q.Has("labels"), q.Has("tree"));
         await Task.WhenAll(pixels, fields);
         Guard();
         Check(!t.Refresh() && t.Revision == revision, "stale_observation", "Target changed during inspection.");
@@ -142,7 +142,8 @@ internal sealed partial class Engine
             using var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
             file.Write(bytes);
         }
-        return new { ok = true, revision, target = t.Info(), fields = await fields, path, scope = "client",
+        var inspection = await fields;
+        return new { ok = true, revision, target = t.Info(), fields = inspection.Fields, tree = inspection.Tree, path, scope = "client",
             size.Width, size.Height, png = path == null ? bytes : null };
     }
 

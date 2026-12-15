@@ -40,7 +40,7 @@ internal static partial class Messages
         {
             // RichEdit expects a pointer for EM_CHARFROMPOS, not packed x/y.
             if (Win.Class(h).StartsWith("RichEdit", StringComparison.OrdinalIgnoreCase) || count > 65534) return false;
-            var hit = Read(0x00d7, 0, Packed(Win.Local(h, absolute)));
+            var hit = Read(0x00d7, 0, Packed(Win.LogicalLocal(h, absolute)));
             if (hit == -1) return false;
             index = (int)(hit & 65535);
             if (index > count) return false;
@@ -99,8 +99,23 @@ internal static partial class Messages
 
     internal static async Task<string> Key(Target t, Request req, Action begin, Action verify, nint clicked = 0)
     {
-        var key = ParseKey(req.Need("key"));
         var recipient = clicked == 0 ? KeyRecipient(t) : CheckedReceiver(t, clicked);
+        string name = req.Need("key");
+        if (name.Contains('+'))
+        {
+            var keys = ForegroundInput.Chord(name);
+            Check(IsEdit(recipient) && keys.Length == 2 && keys[0] == Keys.ControlKey, "foreground_required",
+                "This combination requires foreground delivery.");
+            uint message = keys[1] switch
+            {
+                Keys.A => 0xb1, Keys.X => 0x300, Keys.C => 0x301, Keys.V => 0x302, Keys.Z => 0x304,
+                _ => throw new Problem("foreground_required", "This combination requires foreground delivery.")
+            };
+            begin();
+            Send(recipient, message, 0, message == 0xb1 ? -1 : 0);
+            return "unverified";
+        }
+        var key = ParseKey(name);
         int bits = 1 | ((int)MapVirtualKeyW((uint)key, 0) << 16);
         if (key is >= Keys.PageUp and <= Keys.Down or Keys.Delete) bits |= 1 << 24;
         begin();
@@ -114,26 +129,28 @@ internal static partial class Messages
         return "unverified";
     }
 
-    internal static async Task<string> Button(Target t, Request req, Action begin, Action verify)
+    internal static async Task<string> Button(Target t, Request req, Action begin, Action verify, Action<Point, PointerPhase> feedback)
     {
         Point screen = Absolute(t, PointOf(req));
         nint child = Recipient(t, screen);
         int local = Packed(Win.Local(child, screen));
         bool right = req.Command == "right_click";
+        bool middle = req.Command == "middle_click";
         begin();
         Send(child, 0x200, 0, local);
-        for (int i = 0; i < (right ? 1 : 2); i++)
+        for (int i = 0; i < (right || middle ? 1 : 2); i++)
         {
             await Task.Delay(35);
             verify();
             Check(Recipient(t, screen) == child, "target_changed", "Control changed between clicks.");
-            Send(child, right ? 0x204u : i == 0 ? 0x201u : 0x203u, right ? 2 : 1, local);
-            try { await Task.Delay(30); verify(); }
+            Send(child, middle ? 0x207u : right ? 0x204u : i == 0 ? 0x201u : 0x203u, middle ? 16 : right ? 2 : 1, local);
+            try { feedback(screen, PointerPhase.Down); await Task.Delay(30); verify(); }
             finally
             {
                 if (t.Live && Pid(child) == t.Id && GetAncestor(child, 2) == t.H)
-                    Send(child, right ? 0x205u : 0x202u, 0, local);
+                    Send(child, middle ? 0x208u : right ? 0x205u : 0x202u, 0, local);
             }
+            feedback(screen, PointerPhase.Up);
         }
         return "unverified";
     }

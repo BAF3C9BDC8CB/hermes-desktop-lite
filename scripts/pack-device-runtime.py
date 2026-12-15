@@ -8,13 +8,10 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--driver-dir", required=True, type=Path)
     parser.add_argument("--git-root", required=True, type=Path)
     args = parser.parse_args()
     git = args.git_root
-    files = {name: args.driver_dir / name for name in
-             ("cua-driver.exe", "LICENSE.md", "THIRD_PARTY_NOTICES.md")}
-    files["stroke-LICENSES.txt"] = Path(__file__).with_name("stroke-LICENSES.txt")
+    files = {}
     files["shell/LICENSE.txt"] = git / "LICENSE.txt"
     files["shell/ReleaseNotes.html"] = git / "ReleaseNotes.html"
     files["shell/etc/fstab"] = git / "etc/fstab"

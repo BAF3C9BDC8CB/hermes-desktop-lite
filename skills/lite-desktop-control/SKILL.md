@@ -1,7 +1,7 @@
 ---
 name: lite-desktop-control
 description: Control Windows apps and wake Lite chats on local events.
-version: 2.6.0
+version: 2.6.1
 author: hejuntt1014, Hermes Agent
 license: MIT
 metadata:
@@ -153,6 +153,8 @@ revision for helper input. A failed action does not authorize escalation.
   single `lite-control request`. Use one target, one revision and 1–64 steps.
   Example stdin (use current IDs and the active session):
   `{"command":"sequence","session":"LABEL","window":123,"revision":"REV","actions":[{"action":"click","x":86,"y":42},{"action":"drag","path":"M 80 104 L 230 104"}],"after":"auto"}`.
+  Use UTF-8 stdin or `lite-control request --file task.json` when listed by
+  `lite-control help request`. Keep the file on the connected device.
   Each step uses the input's own arguments. Mix clicks, drags, keys, scrolling
   or field actions. Reuse field IDs from the original inspection. Use one final
   `output` PNG for visual feedback. Split at decisions requiring new content.
@@ -177,6 +179,10 @@ revision for helper input. A failed action does not authorize escalation.
   and `scroll_to` on the matching field. For a known form, `fill` accepts an
   `entries` array of up to eight distinct empty fields with field and text.
   Reinspect after interruption. Submit separately after checking the result.
+- For forms, prefer one inspection followed by `fill` and the appropriate
+  field actions in a sequence. For asynchronous validation, wait for the
+  specific control to become enabled. A stable image may still show progress.
+  An independent input consumes its field IDs. Inspect again before reusing them.
 - For text, use `inspect`, adding `--labels` only if needed. Identify the
   exact editable field. Default `type` with `--field` requires a blank draft.
   If the only supported route is window messages, use `--via message` without

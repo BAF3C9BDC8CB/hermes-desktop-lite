@@ -13,6 +13,7 @@
     <Using Include="System.IO" />
     <Compile Include="../../Native.cs" />
     <Compile Include="../../PreviewWindow.cs" />
+    <Compile Include="../../PreviewMotion.cs;../../PreviewPointer.cs;../../PreviewFrame.cs" />
     <Compile Include="../../PreviewPaint.cs" />
     <Compile Include="../../PreviewHint.cs" />
   </ItemGroup>

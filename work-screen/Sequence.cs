@@ -12,7 +12,7 @@ internal sealed partial class Engine
 
     // Validate the whole plan before accepting any input. Window membership,
     // focus and hit-testing still need live checks immediately before delivery.
-    static Step PrepareStep(Request batch, JsonElement item, Size area)
+    static Step PrepareStep(Request batch, JsonElement item, Size area, bool followsClick)
     {
         Check(item.ValueKind == JsonValueKind.Object, "invalid_step", "Each step must be an action object.");
         var args = new Dictionary<string, string>();
@@ -50,18 +50,21 @@ internal sealed partial class Engine
                 path = Stroke.Parse(input.Need("path"));
                 Check(path.All(new Rectangle(Point.Empty, area).Contains), "outside_target", "Path exceeds the observed area.");
                 break;
-            case "click": case "double_click": case "right_click": case "scroll":
+            case "click": case "hover": case "double_click": case "right_click": case "scroll":
                 Check(new Rectangle(Point.Empty, area).Contains(Messages.PointOf(input)), "outside_target", "Point exceeds the observed area.");
                 if (action == "scroll") Check(input.Number("steps", -10, 10) != 0, "invalid_steps", "Wheel count must be nonzero.");
                 break;
-            case "key": Messages.ParseKey(input.Need("key")); break;
+            case "key":
+                if (via == "foreground") ForegroundInput.Chord(input.Need("key"));
+                else Messages.ParseKey(input.Need("key"));
+                break;
             case "type":
                 var text = input.Need("text");
                 Check(text.Length is > 0 and <= 1024 && !text.Any(char.IsControl), "invalid_text", "Use single-line text.");
-                if (scope == "window")
+                if (scope == "window" && via != "foreground")
                 {
-                    Check(via is "auto" or "uia" or "message" && (via == "message") != input.Has("field"),
-                        "invalid_method", "Use an inspected field or via=message without a field.");
+                    Check(input.Has("field") ? via is "auto" or "uia" : via == "message" || via == "auto" && followsClick,
+                        "invalid_method", "Prefer inspect then type with field or fill. Without a field, click an empty native edit immediately before type.");
                     if (input.Has("field")) input.Number("field", 1);
                 }
                 if (scope == "display" || via == "message")
@@ -76,8 +79,6 @@ internal sealed partial class Engine
                         double.IsFinite(v) && (action == "range" || v is >= 0 and <= 100), "invalid_value", "Expected a numeric value in range.");
                 break;
         }
-        if (action is "click" or "drag")
-            Check(via is "auto" or "message" or "pen", "invalid_method", "Unknown gesture route.");
         return new(input, delay, path);
     }
 
@@ -105,7 +106,7 @@ internal sealed partial class Engine
             foreach (var item in actions.EnumerateArray())
             {
                 index++;
-                var step = PrepareStep(batch, item, size);
+                var step = PrepareStep(batch, item, size, plan.LastOrDefault()?.Input.Command == "click");
                 if (step.Input.Has("field") || step.Input.Command == "fill")
                     Check(target?.Probe != null, "unknown_field", "Inspect this window first.");
                 plan.Add(step);
@@ -123,6 +124,7 @@ internal sealed partial class Engine
         var owners = target != null ? new[] { target.Id } : display!.Stack.Select(l => l.Target.Id).Distinct().ToArray();
         windows = owners.ToDictionary(pid => pid, pid => Observation.Windows(pid, true));
         bool verified = true;
+        (Point Point, nint Handle, Rectangle Bounds)? edit = null;
         index = 0;
         try
         {
@@ -146,7 +148,25 @@ internal sealed partial class Engine
                     if (target.Moved && work != null)
                         Check(Destination("virtual").Bounds.Contains(target.Current.Client), "target_changed", "Target left the work display.");
                     if (index > 1) step.Input.Options["revision"] = target.Observe();
-                    response = await Act(step.Input, target, step.Path, fields: fields);
+                    // A posted click does not establish keyboard focus. Keep the
+                    // exact native recipient for an immediately following type.
+                    if (step.Input.Command == "click" && moreSteps && plan[index].Input.Command == "type" &&
+                        !plan[index].Input.Has("field") && plan[index].Input.Options.GetValueOrDefault("via") != "foreground")
+                    {
+                        var point = Messages.Absolute(target, Messages.PointOf(step.Input));
+                        var child = Messages.Recipient(target, point);
+                        if (Messages.IsEdit(child)) edit = (point, child, Win.Client(child));
+                        else Check(plan[index].Input.Options.GetValueOrDefault("via") == "message", "unknown_field",
+                            "No native text field at this point. Inspect the window and use fill or type with a field ID.");
+                    }
+                    if (step.Input.Command == "type" && edit is { } selected)
+                    {
+                        Check(Messages.Recipient(target, selected.Point) == selected.Handle && Win.Client(selected.Handle) == selected.Bounds,
+                            "target_changed", "The clicked field moved or was replaced.");
+                        response = await Act(step.Input, target, clickedEdit: selected);
+                        edit = null;
+                    }
+                    else response = await Act(step.Input, target, step.Path, fields: fields);
                 }
                 else
                 {
@@ -160,7 +180,8 @@ internal sealed partial class Engine
                 Check(effect != "unknown", "unknown_effect", "Input could not be verified. Check the target before continuing.");
                 Guard();
                 verified &= effect == "verified";
-                results.Add(new { action = step.Input.Command, route = result.GetProperty("route").GetString(), effect });
+                results.Add(new { action = step.Input.Command, route = result.GetProperty("route").GetString(), effect,
+                    pointer_recovery = result.TryGetProperty("pointer_recovery", out var recovery) ? recovery.GetString() : null });
             }
             return new { ok = true, action = "sequence", completed = results.Count, results,
                 effect = verified ? "verified" : "unverified", foreground_entries = foregroundEntries - entered, recapture_required = true };

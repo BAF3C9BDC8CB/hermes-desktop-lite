@@ -50,7 +50,7 @@ internal static class WorkPen
         public void Dispose() => wait?.Dispose();
     }
 
-    internal static async Task<string> Draw(Target target, IReadOnlyList<Point> path, Action begin, Action verify, PenCursor cursor)
+    internal static async Task<string> Draw(Target target, IReadOnlyList<Point> path, Action begin, Action verify, PenCursor cursor, Action<Point> position)
     {
         Check(OperatingSystem.IsWindowsVersionAtLeast(10, 0, 17763) && Environment.Is64BitProcess,
             "pen_unavailable", "Pen input requires 64-bit Windows 10 1809 or later.");
@@ -84,6 +84,7 @@ internal static class WorkPen
                 cursor.Sent(points[i]);
                 touching = true;
                 last = points[i];
+                position(last);
                 await pacer.Tick();
             }
             verify();

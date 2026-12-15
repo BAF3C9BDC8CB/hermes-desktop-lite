@@ -4,11 +4,6 @@ $ErrorActionPreference='Stop'
 $env:DOTNET_CLI_TELEMETRY_OPTOUT='1'
 $OutputEncoding=[Text.UTF8Encoding]::new($false)
 $tool=(Resolve-Path -LiteralPath $Bin).Path
-$assets=Join-Path $PSScriptRoot '..\..\assets\device'
-if (!(Test-Path -LiteralPath (Join-Path (Split-Path $tool -Parent) 'cua-driver.exe'))) {
-    $zip=[IO.Compression.ZipFile]::OpenRead((Resolve-Path (Join-Path $assets 'windows-x64.zip')).Path)
-    try { [IO.Compression.ZipFileExtensions]::ExtractToFile($zip.GetEntry('cua-driver.exe'),(Join-Path (Split-Path $tool -Parent) 'cua-driver.exe')) } finally {$zip.Dispose()}
-}
 $session='test-'+[Guid]::NewGuid().ToString('N')
 $work=New-Item -ItemType Directory -Path (Join-Path $PSScriptRoot "..\out\$session")
 $results=[Collections.Generic.List[string]]::new()
@@ -91,7 +86,7 @@ try {
     Check-Error invalid_output capture --window $h --output $png
     $obs=Run-Tool observe --window $h
     $cursorResult=Run-Tool cursor --window $h --revision $obs.revision --x 90 --y 185
-    Assert-Condition ($cursorResult.screen_x -eq ($obs.target.client.x+90)) 'independent Cua pointer'
+    Assert-Condition ($cursorResult.screen_x -eq ($obs.target.client.x+90)) 'independent visual pointer'
     $null=Run-Tool scroll --window $h --revision $obs.revision --x 107 --y 189 --steps -2
     $state=Read-Fixture
     Assert-Condition ($state.wheel -eq -2 -and $state.lastX -eq ($obs.target.client.x+107) -and $state.lastY -eq ($obs.target.client.y+189)) 'physical wheel coordinates'

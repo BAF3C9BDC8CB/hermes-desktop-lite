@@ -125,19 +125,9 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     match std::env::args_os().nth(1).as_deref().and_then(std::ffi::OsStr::to_str) {
         Some("--lite-event") => return local_events::cli(),
-        Some("--device-cua-serve") => return device_runtime::serve_cursor(),
         Some("--device-screenshot-args") => return device_screenshot::convert_request(),
         Some("--device-screenshot-result") => {
             return device_screenshot::forward(&std::env::args().nth(2).unwrap_or_default());
-        }
-        Some("--device-double-click-args") => {
-            let mut args: serde_json::Map<String, serde_json::Value> =
-                serde_json::from_reader(std::io::stdin().lock())?;
-            if args.get("button").and_then(|b| b.as_str()) == Some("left") {
-                args.remove("button");
-            }
-            serde_json::to_writer(std::io::stdout().lock(), &args)?;
-            return Ok(());
         }
         _ => {}
     }

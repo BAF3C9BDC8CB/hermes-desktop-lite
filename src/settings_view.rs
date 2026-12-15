@@ -104,7 +104,7 @@ pub(super) struct SettingsView {
     #[cfg(windows)]
     _control_subscription: Subscription,
     #[cfg(windows)]
-    pub work_setup: crate::device_workspace::dotnet::Setup,
+    pub driver_busy: bool,
     #[cfg(windows)]
     pub display_report: Option<serde_json::Value>,
     #[cfg(windows)]
@@ -162,7 +162,7 @@ impl SettingsView {
             #[cfg(windows)]
             _control_subscription: control_subscription,
             #[cfg(windows)]
-            work_setup: crate::device_workspace::dotnet::Setup::detect(),
+            driver_busy: false,
             #[cfg(windows)]
             display_report: None,
             #[cfg(windows)]
@@ -268,9 +268,8 @@ impl Desktop {
             self.pet_gallery_opened(cx);
         }
         #[cfg(windows)]
-        if page == SettingsPage::ComputerUse && !self.settings_view.work_setup.busy() {
+        if page == SettingsPage::ComputerUse && !self.settings_view.driver_busy {
             self.settings_view.display_report = None;
-            self.settings_view.work_setup = crate::device_workspace::dotnet::Setup::detect();
         }
         self.settings_view.page = page;
         if let Some(index) = self.profiles.entries.iter().position(|p| p.name == self.settings_profile()) {
@@ -886,7 +885,7 @@ impl Desktop {
                 { None::<Div> }
             })
             .when(cfg!(windows) && access_available && self.device_mode() != DeviceMode::Off && self.work_prefs().mode == crate::settings::ScreenMode::Main, |panel| {
-                panel.child(setting_row(tr("控制指针"), Some(tr("共享时高亮 Windows 鼠标；后台控件操作不会移动系统指针。")),
+                panel.child(setting_row(tr("控制指针"), Some(tr("共享时鼠标停在操作位置。独立模式下，前台操作后会尝试归位，手动移动鼠标可接管。")),
                     segments("device-pointer", [(false,tr("共享系统鼠标")), (true,tr("独立指针"))],
                         self.settings.independent_device_pointer, |this, separate, _, cx| {
                             if this.settings.independent_device_pointer != separate {

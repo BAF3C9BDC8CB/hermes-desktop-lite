@@ -109,7 +109,7 @@ internal sealed class PenCursor : IDisposable
         marker?.DestroyHandle();
     }
 
-    sealed class Marker : NativeWindow
+    internal sealed class Marker : NativeWindow
     {
         [DllImport("user32")] static extern bool SetWindowPos(nint h, nint after, int x, int y, int w, int height, uint flags);
         [DllImport("user32")] static extern bool ShowWindow(nint h, int command);
@@ -140,22 +140,23 @@ internal sealed class PenCursor : IDisposable
             position = null;
         }
 
-        internal void At(Point mouse, bool showArrow)
+        internal bool At(Point mouse, bool showArrow, uint targetDpi = 0)
         {
-            var currentDpi = Win.GetDpiForWindow(Handle);
-            if (position == mouse && dpi == currentDpi && arrow == showArrow) return;
+            var currentDpi = targetDpi == 0 ? Win.GetDpiForWindow(Handle) : targetDpi;
+            if (position == mouse && dpi == currentDpi && arrow == showArrow) return true;
             float scale = Math.Max(1, currentDpi / 96f);
             int radius = (int)Math.Ceiling(24 * scale);
             var location = new Point(mouse.X - radius, mouse.Y - radius);
             if (dpi != currentDpi || arrow != showArrow)
             {
-                if (!Draw(location, radius, scale, showArrow)) return;
+                if (!Draw(location, radius, scale, showArrow)) return false;
                 dpi = currentDpi;
                 arrow = showArrow;
             }
             const uint noSize = 1, noActivate = 0x10, show = 0x40, noOwner = 0x200;
-            if (SetWindowPos(Handle, -1, location.X, location.Y, 0, 0, noSize | noActivate | show | noOwner))
-                position = mouse;
+            if (!SetWindowPos(Handle, -1, location.X, location.Y, 0, 0, noSize | noActivate | show | noOwner)) return false;
+            position = mouse;
+            return true;
         }
 
         bool Draw(Point location, int radius, float scale, bool showArrow)
@@ -185,6 +186,26 @@ internal sealed class PenCursor : IDisposable
                 }
             }
 
+            return Present(image, location);
+        }
+
+        internal bool Render(PointerMotion motion, float scale, long now, bool arrow)
+        {
+            int radius = (int)Math.Ceiling(43 * scale);
+            var tip = Point.Round(motion.Tip);
+            var location = new Point(tip.X - radius, tip.Y - radius);
+            using var image = new Bitmap(2 * radius, 2 * radius, PixelFormat.Format32bppPArgb);
+            using (var g = Graphics.FromImage(image))
+                motion.Draw(g, new PointF(radius, radius), scale, now, arrow);
+            if (!Present(image, location)) return false;
+            if (position == null && !SetWindowPos(Handle, -1, location.X, location.Y, 0, 0, 1 | 0x10 | 0x40 | 0x200))
+                return false;
+            position = tip;
+            return true;
+        }
+
+        bool Present(Bitmap image, Point location)
+        {
             var bitmap = image.GetHbitmap(Color.FromArgb(0));
             var dc = CreateCompatibleDC(0);
             var previous = SelectObject(dc, bitmap);

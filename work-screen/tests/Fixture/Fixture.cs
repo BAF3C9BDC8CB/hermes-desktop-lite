@@ -35,6 +35,10 @@ internal sealed class Fixture : Form
         StartPosition = FormStartPosition.Manual;
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = primary;
+        bool pointerMode = Environment.GetCommandLineArgs().Contains("--pointer-mode");
+        Point origin = pointerMode ? Cursor.Position : default;
+        var endpoint = new Point(260,206);
+        TopMost = pointerMode;
         Text = "Lite Control · local test fixture";
         BackColor = Color.FromArgb(23, 48, 72);
         DoubleBuffered = true;
@@ -55,7 +59,12 @@ internal sealed class Fixture : Form
         var timeout = DateTime.UtcNow.AddMinutes(15);
         timer.Tick += (_, _) =>
         {
-            if (File.Exists(Path.Combine(folder, "close")) || DateTime.UtcNow > timeout) { Close(); return; }
+            if (File.Exists(Path.Combine(folder, "close")) || DateTime.UtcNow > timeout)
+            {
+                if (pointerMode && Cursor.Position == PointToScreen(endpoint)) Cursor.Position = origin;
+                Close(); return;
+            }
+            if (pointerMode) dirty = true;
             var freeze = Path.Combine(folder, "freeze");
             if (File.Exists(freeze))
             {
@@ -89,6 +98,8 @@ internal sealed class Fixture : Form
                 width = Width,
                 height = Height,
                 placement = WindowState.ToString(),
+                atOrigin = pointerMode && Cursor.Position == origin,
+                atEndpoint = pointerMode && Cursor.Position == PointToScreen(endpoint),
                 edit = edit.Text,
                 posted = posted.ToString(),
                 penDown, penUp, penMoves, activations, deactivations,

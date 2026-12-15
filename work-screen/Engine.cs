@@ -25,7 +25,16 @@ internal sealed partial class Engine : IAsyncDisposable
     string? instance;
     Problem? displayFailure;
     Screen? work;
-    Driver? driver;
+    readonly AgentPointer agentPointer = new();
+    bool sharedPointer;
+    PointerReturn? hoverReturn;
+    long hoverEnds;
+    internal void HidePointer() => agentPointer.Hide();
+    void FinishHover()
+    {
+        hoverReturn?.Finish();
+        hoverReturn = null;
+    }
     string? pauseReason;
     long foregroundEntries;
     bool closed;
@@ -56,7 +65,12 @@ internal sealed partial class Engine : IAsyncDisposable
                 foregroundEntries++;
         };
         hook = SetWinEventHook(3, 3, 0, onForeground, 0, 0, 0);
-        timer.Tick += (_, _) => CheckInterrupts();
+        timer.Tick += (_, _) =>
+        {
+            CheckInterrupts();
+            if (hoverReturn != null && Environment.TickCount64 >= hoverEnds) FinishHover();
+            agentPointer.CheckLayout();
+        };
         timer.Start();
     }
     void CheckInterrupts()
@@ -69,6 +83,8 @@ internal sealed partial class Engine : IAsyncDisposable
     {
         if (pauseReason != null) return;
         motion?.Cancel();
+        FinishHover();
+        agentPointer.Hide();
         pauseReason = why;
         seat = null;
         overview = null;
@@ -96,18 +112,16 @@ internal sealed partial class Engine : IAsyncDisposable
         action_observation = true,
         action_sequence = true,
         inspect_image = true,
+        inspect_tree = true,
+        foreground_input = Bridge.Label == null,
         control_patterns = true,
         virtual_display = true,
-        display_actions = new[] { "observe", "capture", "select", "click", "scroll", "drag", "right_click", "double_click", "type", "key", "sequence" },
+        display_actions = new[] { "observe", "capture", "select", "click", "hover", "scroll", "drag", "right_click", "double_click", "type", "key", "sequence" },
         work_pointer = true,
         mixed_windows = true,
         touchpad_assist = true,
         touchpad_gestures = true,
-#if LITECUA
         independent_pointer = true,
-#else
-        independent_pointer = File.Exists(Path.Combine(AppContext.BaseDirectory, "cua-driver.exe")),
-#endif
         uia = true,
         window_messages = true,
         background_path = true,
@@ -126,6 +140,7 @@ internal sealed partial class Engine : IAsyncDisposable
     {
         foreach (var target in targets.Values.Where(t => !t.Live).ToArray())
         {
+            agentPointer.Hide();
             frames.Remove(target.H);
             targets.Remove(target.H);
             target.Dispose();
@@ -182,6 +197,7 @@ internal sealed partial class Engine : IAsyncDisposable
             ok = true,
             version = Request.Version,
             running = true,
+            pointer_mode = sharedPointer ? "shared" : "independent",
             route = routeMode,
             fallback = fallback,
             display_issue = displayFailure?.Message,
@@ -201,6 +217,12 @@ internal sealed partial class Engine : IAsyncDisposable
     }
     async Task<object> Start(Request q)
     {
+        if (q.Has("pointer"))
+        {
+            FinishHover();
+            agentPointer.Hide();
+            sharedPointer = q.Need("pointer") == "shared";
+        }
         if (session == null)
         {
             requestedPad = q.Has("pad-assist");
@@ -255,6 +277,7 @@ internal sealed partial class Engine : IAsyncDisposable
                 throw displayFailure;
             }
             displayFailure = null;
+            agentPointer.BindPreview(q.Session);
             retryDisplayAfter = 0; fallback = null;
         }
 #if LITECUA
@@ -341,6 +364,11 @@ internal sealed partial class Engine : IAsyncDisposable
             throw new Problem("worker_draining", "Returning windows from the previous turn");
         Check(session == null || session == q.Session, "workspace_busy", "A different session owns this workspace");
         RetireClosedTargets();
+        if (q.Command is "move" or "release" or "return-all" or "takeback")
+        {
+            FinishHover();
+            agentPointer.Hide();
+        }
         if (q.Command is not ("peek" or "status" or "windows" or "displays") &&
             !(q.Has("display") && (q.IsInput || q.Command == "select")))
             overview = null;
@@ -356,7 +384,6 @@ internal sealed partial class Engine : IAsyncDisposable
             Describe(view, null);
             return new { ok = true, png, width = view.Area.Width, height = view.Area.Height };
         }
-        if (q.Command == "frame") return await Frame(q);
         if (q.Command == "start") return await Start(q);
         if (session == null && q.Command is "windows" or "displays" or "status") return Offline(q);
         Check(session != null, "not_started", "Use start first");
@@ -398,9 +425,9 @@ internal sealed partial class Engine : IAsyncDisposable
             var revision = t.Observe();
             if (q.Command == "inspect" && (q.Has("output") || q.Has("inline")))
                 return await InspectImage(q, t, revision);
-            object? fields = q.Command == "inspect" ? await WindowProbe.Inspect(t, q.Has("labels")) : null;
+            var inspection = q.Command == "inspect" ? await WindowProbe.Inspect(t, q.Has("labels"), q.Has("tree")) : null;
             Guard();
-            return new { ok = true, revision, target = t.Info(), fields };
+            return new { ok = true, revision, target = t.Info(), fields = inspection?.Fields, tree = inspection?.Tree };
         }
         t.Match(q);
         Present(t);
@@ -413,16 +440,11 @@ internal sealed partial class Engine : IAsyncDisposable
         if (q.Command == "cursor")
         {
             Point p = Messages.Absolute(t, Messages.PointOf(q));
-            if (driver == null)
-            {
-                var fresh = new Driver();
-                try { await fresh.Start(CancellationToken.None); driver = fresh; }
-                catch { await fresh.DisposeAsync(); throw; }
-            }
             Guard(); t.Match(q);
-            await driver.Move(p, CancellationToken.None);
-            Guard(); t.Match(q);
-            return new { ok = true, window = (long)t.H, screen_x = p.X, screen_y = p.Y, revision = t.Revision };
+            bool visible = !sharedPointer || work?.Bounds.Contains(p) == true;
+            if (visible) agentPointer.Update(t, p, PointerPhase.Move, work?.Bounds, explicitMove: true);
+            else agentPointer.Hide();
+            return new { ok = true, window = (long)t.H, screen_x = p.X, screen_y = p.Y, visible, revision = t.Revision };
         }
         return await Act(q, t);
     }
@@ -457,23 +479,26 @@ internal sealed partial class Engine : IAsyncDisposable
         return result;
     }
 
-    async Task<object> Act(Request q, Target t, List<Point>? localPath = null, nint keyboard = 0, WindowProbe? fields = null)
+    async Task<object> Act(Request q, Target t, List<Point>? localPath = null, nint keyboard = 0, WindowProbe? fields = null,
+        (Point Point, nint Handle, Rectangle Bounds)? clickedEdit = null)
     {
         // A popup may return activation to its owner as it closes. Protect
         // both windows while the application is processing the request.
         using var protection = new WorkActivation();
-        if (work != null && (t.Moved || transient.ContainsKey(t.H)))
+        if (!q.GatewayForeground && work != null && (t.Moved || transient.ContainsKey(t.H)))
         {
             if (targets.TryGetValue(GetAncestor(t.H, 3), out var owner) && owner != t && owner.Moved &&
                 owner.Live && work.Bounds.Contains(Win.Client(owner.H))) protection.Hold(owner);
             protection.Hold(t);
         }
-        return await Deliver(q, t, localPath, keyboard, fields);
+        try { return await Deliver(q, t, localPath, keyboard, fields, clickedEdit); }
+        finally { agentPointer.Release(); }
     }
 
-    async Task<object> Deliver(Request q, Target t, List<Point>? localPath, nint keyboard, WindowProbe? fields)
+    async Task<object> Deliver(Request q, Target t, List<Point>? localPath, nint keyboard, WindowProbe? fields,
+        (Point Point, nint Handle, Rectangle Bounds)? clickedEdit)
     {
-        Check(q.IsInput, "unknown_command", "Action unavailable");
+        Check(q.IsInput || q.Command is "replace" or "middle_click", "unknown_command", "Action unavailable");
         var saved = t.Current;
         long entries = foregroundEntries;
         void Verify()
@@ -484,20 +509,75 @@ internal sealed partial class Engine : IAsyncDisposable
         void Begin()
         {
             Verify();
+            if (clickedEdit is { } selected)
+                Check(Messages.Recipient(t, selected.Point) == selected.Handle && Win.Client(selected.Handle) == selected.Bounds,
+                    "target_changed", "The clicked field changed before input.");
             t.Match(q); t.Invalidate(); MayHaveActed = true;
             if (keyboard == 0 || (q.Command == "key" && q.Need("key") is "Escape" or "Tab" or "Enter")) seat = null;
         }
-        Task<(string effect, string route)> Control() => fields != null
-            ? fields.Apply(q, Begin, Verify) : WindowProbe.Act(t, q, Begin, Verify);
+        Task<(string effect, string route)> Control()
+        {
+            var center = q.Command is "invoke" or "toggle" or "choose" or "expand" or "collapse"
+                ? (fields ?? t.Probe)?.Center(q.Number("field",1)) : null;
+            void Ready()
+            {
+                Begin();
+                if (center is Point p) Feedback(new Point(p.X + saved.Client.Left, p.Y + saved.Client.Top), PointerPhase.Down);
+            }
+            return fields != null ? fields.Apply(q, Ready, Verify) : WindowProbe.Act(t, q, Ready, Verify);
+        }
         string effect;
         object? input = null;
         string route = "window_message";
-        switch (q.Command)
+        bool shared = (q.SharedPointer ?? sharedPointer) && work?.Bounds.Contains(saved.Client) != true;
+        PointerReturn? visit = null;
+        void Feedback(Point p, PointerPhase phase)
         {
+            if (pauseReason != null || closed || !q.ShowPointer) return;
+            if (shared && q.Options.GetValueOrDefault("via") != "foreground") return;
+            agentPointer.Update(t, p, phase, work?.Bounds, arrow: !shared);
+        }
+        void Position(Point p) => Feedback(p, q.Command == "drag" ? PointerPhase.Drag : PointerPhase.Down);
+        if (q.Command is "click" or "double_click" or "right_click" or "middle_click" or "drag" or "hover" or "scroll")
+            FinishHover();
+        if (q.Options.GetValueOrDefault("via") == "foreground")
+        {
+            if (q.Command is not ("key" or "type")) visit = new PointerReturn(shared);
+            bool delivered = false;
+            try
+            {
+                await ForegroundInput.Run(t, q, Begin, Verify, localPath, visit, Feedback);
+                delivered = true;
+            }
+            finally
+            {
+                if (!shared && delivered && q.Command == "hover")
+                {
+                    hoverReturn = visit;
+                    hoverEnds = Environment.TickCount64 + 1400;
+                }
+                else visit?.Finish();
+            }
+            route = "foreground";
+            effect = "unverified";
+        }
+        else switch (q.Command)
+        {
+            case "hover":
+                var point = Messages.Absolute(t, Messages.PointOf(q));
+                var child = Messages.Recipient(t, point);
+                int xy = Messages.Packed(Win.Local(child, point));
+                Begin();
+                Check(Messages.Recipient(t, point) == child, "target_changed", "Hover target changed.");
+                Messages.Send(child, 0x200, 0, xy);
+                Feedback(point, PointerPhase.Move);
+                effect = "unverified";
+                break;
             case "key": effect = await Messages.Key(t, q, Begin, Verify, keyboard); break;
             case "right_click":
-            case "double_click": effect = await Messages.Button(t, q, Begin, Verify); break;
-            case "scroll": effect = await Messages.Scroll(t, q, Begin, Verify); break;
+            case "middle_click":
+            case "double_click": effect = await Messages.Button(t, q, Begin, Verify, Feedback); break;
+            case "scroll": effect = await Messages.Scroll(t, q, Begin, Verify, Feedback); break;
             case "click":
             case "drag":
                 var points = localPath ?? (q.Command == "click" ? new List<Point> { Messages.PointOf(q) } : Stroke.Parse(q.Need("path")));
@@ -528,7 +608,7 @@ internal sealed partial class Engine : IAsyncDisposable
                         if (panel != null) await panel.Ready(CheckPanel);
                         else if (measure) await MotionStats.Baseline(CheckPanel);
                         void CheckTarget() { Verify(); Check(panel?.IsDisposed != true, "panel_closed", "Touchpad observation ended."); }
-                        input = await pointer.Perform(contacts, Begin, CheckTarget, penCursor, TrackPointer, transient.ContainsKey(t.H), stats);
+                        input = await pointer.Perform(contacts, Begin, CheckTarget, penCursor, Position, transient.ContainsKey(t.H), stats);
                         if (measure)
                         {
                             if (panel != null)
@@ -548,26 +628,29 @@ internal sealed partial class Engine : IAsyncDisposable
                     Check(t.Moved && work != null && work.Bounds.Contains(saved.Client) &&
                         instance != null && Topology.IsOwned(work, instance), "virtual_unavailable", "Pen requires a visible window on the work display.");
                     route = "work_pen";
-                    effect = await WorkPen.Draw(t, points, Begin, Verify, penCursor);
+                    effect = await WorkPen.Draw(t, points, Begin, Verify, penCursor, Position);
                 }
                 else
                 {
                     Check(method is "auto" or "message", "invalid_method", "Choose auto, message or pen.");
-                    effect = await Messages.Gesture(t, points, Begin, Verify);
+                    effect = await Messages.Gesture(t, points, Begin, Verify, Position);
                 }
                 break;
             case "toggle": case "choose": case "expand": case "collapse": case "range": case "scroll_to": case "fill":
+            case "replace":
             case "invoke": (effect, route) = await Control(); break;
             case "type":
                 string text = q.Need("text");
                 Check(text.Length is > 0 and <= 1024 && !text.Any(char.IsControl), "invalid_text", "Use a single line of up to 1024 characters");
                 var via = q.Options.GetValueOrDefault("via", "auto");
                 Check(via is "uia" or "auto" || via == "message" && !q.Has("field"), "invalid_method", "Use uia with --field or explicit message without --field");
-                if (via == "message") effect = await Messages.Type(t, text, Begin, Verify, keyboard);
+                if (clickedEdit is { } edit) (effect, route) = await WindowProbe.WriteClicked(t, edit.Handle, text, Begin);
+                else if (via == "message") effect = await Messages.Type(t, text, Begin, Verify, keyboard);
                 else (effect, route) = await Control();
                 break;
             default: throw new Problem("unknown_command", "Unrecognized input");
         }
+        agentPointer.Release();
         // Keep the normal settle interval at the boundary of a sequence.
         // Intermediate drags have already delivered their complete up/down pair.
         await Task.Delay(transient.ContainsKey(t.H) ? 280 : route switch
@@ -590,14 +673,14 @@ internal sealed partial class Engine : IAsyncDisposable
             reason = pauseReason,
             foreground_entries = foregroundEntries - entries,
             input,
-            pointer_recovery = route == "work_pen" ? penCursor.Recovery : null,
+            pointer_recovery = route == "work_pen" ? penCursor.Recovery : visit?.Result ?? (visit != null ? "deferred" : null),
             recapture_required = true
         };
     }
     async Task Shutdown()
     {
         if (closed) return;
-        closed = true; timer.Stop(); penCursor.Dispose();
+        closed = true; timer.Stop(); FinishHover(); agentPointer.Dispose(); penCursor.Dispose();
         motion?.Dispose();
 #if LITECUA
         hud?.Dispose();
@@ -612,7 +695,6 @@ internal sealed partial class Engine : IAsyncDisposable
             finally { t.Dispose(); }
         }
         targets.Clear();
-        if (driver != null) try { await driver.DisposeAsync(); } catch (Exception ex) { errors.Add(ex.Message); }
         if (instance != null)
         {
             try { await Topology.Hide(instance); }

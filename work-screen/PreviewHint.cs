@@ -6,6 +6,10 @@ internal sealed partial class PreviewWindow
     // cannot track their individual hit regions on an inactive form.
     sealed class PreviewHint : Form
     {
+        [System.Runtime.InteropServices.DllImport("user32")]
+        static extern bool ShowWindow(nint window, int mode);
+        internal new bool Visible => IsHandleCreated && ScreenLab.Native.IsWindowVisible(Handle);
+        internal new void Hide() { if (IsHandleCreated) ShowWindow(Handle, 0); }
         readonly TextFormatFlags flags = TextFormatFlags.SingleLine | TextFormatFlags.NoPadding |
             TextFormatFlags.NoPrefix | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter;
         Font? labelFont;
@@ -45,7 +49,11 @@ internal sealed partial class PreviewWindow
             int y = center.Y + owner.Unit(4);
             if (y + h > area.Bottom) y = owner.Top - h - owner.Unit(4);
             Bounds = new Rectangle(x, y, w, h);
-            Show(owner);
+            // A taskbar restore can activate the owner. Show the hint without
+            // changing the active window even when both share the UI thread.
+            Owner = owner;
+            ShowWindow(Handle, 8); // SW_SHOWNA
+            Invalidate();
             ScreenLab.Native.PinPreview(Handle);
         }
 

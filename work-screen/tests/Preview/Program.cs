@@ -25,7 +25,7 @@ internal sealed partial class PreviewWindow
             Application.DoEvents();
             Thread.Sleep(10);
         }
-        if (hint?.Visible != true || hint.Text != text || !Area.Contains(hint.Bounds) || GetForegroundWindow() != foreground) Console.WriteLine($"hover={hover}, visible={hint?.Visible}, text={hint?.Text}, bounds={hint?.Bounds}, sameFocus={foreground == GetForegroundWindow()}");
+        if (hint?.Visible != true || hint.Text != text || !Area.Contains(hint.Bounds) || GetForegroundWindow() != foreground) Console.WriteLine($"hover={hover}, visible={hint?.Visible}, text={hint?.Text}, bounds={hint?.Bounds}, focus={foreground}->{GetForegroundWindow()} viewer={Handle} hint={hint?.Handle}");
         Check(hint?.Visible == true && hint.Text == text && Area.Contains(hint.Bounds) &&
             GetForegroundWindow() == foreground, "non-activating hint for " + id + " " + text);
         if (id == "stop")
@@ -39,7 +39,6 @@ internal sealed partial class PreviewWindow
         }
     }
     [DllImport("user32")] static extern nint GetWindowDC(nint h);
-    [DllImport("user32")] static extern int ReleaseDC(nint h, nint dc);
     [DllImport("gdi32")] static extern uint GetPixel(nint dc, int x, int y);
     [DllImport("user32")] static extern nint SendMessageW(nint h, int message, nint w, nint l);
 
@@ -172,24 +171,49 @@ internal sealed partial class PreviewWindow
         Console.WriteLine("PASS " + name);
     }
     [STAThread]
-    static void Main()
+    static void Main(string[] args)
     {
+        Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
         Application.EnableVisualStyles();
+        if(args is ["--probe-motion",var session])
+        {
+            using var reader = new PointerChannel(session);
+            long gesture = 0;
+            int updates = 0;
+            var timeout = System.Diagnostics.Stopwatch.StartNew();
+            while (timeout.ElapsedMilliseconds < 15000)
+            {
+                var sample = reader.Read();
+                if (sample.Phase == PointerPhase.Drag)
+                {
+                    gesture = sample.Gesture;
+                    updates++;
+                }
+                if (sample.Phase == PointerPhase.Up && gesture > 0 && sample.Gesture == gesture && updates >= 2) return;
+                Thread.Sleep(18);
+            }
+            Environment.ExitCode = 1;
+            return;
+        }
         Environment.SetEnvironmentVariable("LITE_PREVIEW_RECT", null);
         var events = new List<string>();
         var focus = GetForegroundWindow();
         var size = new Size(1920, 1080);
-        using var w = new PreviewWindow(events.Add);
+        string label = "test-" + Guid.NewGuid().ToString("N");
+        using var output = new PointerChannel(label);
+        using var input = new PointerChannel(label);
+        using var w = new PreviewWindow(events.Add, input.Read);
         var filter = new FixturePointer(w.Handle);
         Application.AddMessageFilter(filter);
         w.ShowWork(size, ["照片"], false);
         Application.DoEvents();
         Check(w.Visible && w.Area.Contains(w.Bounds) && focus != w.Handle && GetForegroundWindow() != w.Handle, "visible on main without activation");
         Console.WriteLine(w.Bounds.ToString() + " " + w.DeviceDpi);
-        w.CheckOrder(size);
+        if (!args.Contains("--motion")) w.CheckOrder(size);
         events.Clear();
-        using (var g = Graphics.FromImage(w.Buffer(size)))
+        w.pending = new Bitmap(size.Width,size.Height,System.Drawing.Imaging.PixelFormat.Format32bppRgb);
+        using (var g = Graphics.FromImage(w.pending))
         {
             using var sample = Image.FromFile(Path.Combine("assets", "backgrounds", "summer.jpg"));
             var factor = Math.Max((float)size.Width / sample.Width, (float)size.Height / sample.Height);
@@ -197,7 +221,35 @@ internal sealed partial class PreviewWindow
             var height = sample.Height * factor;
             g.DrawImage(sample, (size.Width - width) / 2, (size.Height - height) / 2, width, height);
         }
-        w.FrameReady();
+        w.PublishFrame();
+        if (args.Contains("--motion"))
+        {
+            w.Update();
+            void Sample(int x, PointerPhase phase, long age=0)
+            {
+                long now = Environment.TickCount64 - age;
+                var sample = new PointerSample(now, 2, phase==PointerPhase.Up ? now : 0, x, 630, phase, phase!=PointerPhase.Move);
+                output.Write(sample);
+                Check(input.Read() == sample, "pointer channel " + phase);
+                w.AdvancePointer();
+            }
+            Sample(710, PointerPhase.Move);
+            var start = w.pointerMotion.Tip;
+            Sample(950, PointerPhase.Move);
+            Thread.Sleep(36);
+            w.AdvancePointer();
+            Check(w.pointerMotion.Tip.X > start.X && w.pointerMotion.Tip.X < w.Width/2, "intermediate pointer position");
+            for (int i=0;i<7;i++) { Sample(950+i*14, PointerPhase.Drag); Thread.Sleep(10); }
+            w.Save("drag");
+            Sample(1034,PointerPhase.Up,90);
+            w.Save("released");
+            Check(w.PointerLive, "release stays visible");
+            Sample(1034,PointerPhase.Up,1300);
+            Check(!w.PointerLive, "expired feedback removed");
+            w.Save("idle");
+            w.Conceal();
+            return;
+        }
         w.Save("live");
         w.CheckFrame();
         Check(w.Buttons().All(b => w.Hit(new Point(b.Box.Left + b.Box.Width / 2, b.Box.Top + b.Box.Height / 2)) == 1), "buttons remain clickable");
@@ -205,7 +257,7 @@ internal sealed partial class PreviewWindow
         w.ExpectHint("pause", w.T("暂停操作", "Pause"));
         w.ExpectHint("takeback", w.T("取回窗口并暂停", "Return windows and pause"));
         w.ExpectHint("stop", w.T("停止电脑操作", "Stop computer use"));
-        w.ExpectHint("fold", w.T("收起", "Collapse"));
+        w.ExpectHint("minimize", w.T("最小化到任务栏", "Minimize to taskbar"));
         w.ExpectHint("zoom", w.T("放大", "Enlarge"));
         w.ExpectHint("hide", w.T("隐藏预览", "Hide preview"));
         w.OnMouseLeave(EventArgs.Empty);
@@ -221,9 +273,13 @@ internal sealed partial class PreviewWindow
         w.CheckFrame();
         w.ExpectHint("zoom", w.T("还原", "Restore"));
         w.Press("zoom"); Check(w.Bounds == original, "restore original size and position after expanded resize");
-        w.Press("fold"); Check(!w.NeedsFrame && w.Height == w.Unit(Header), "collapse stops frames");
-        w.ExpectHint("fold", w.T("展开", "Expand"));
-        w.Press("fold"); Check(w.Bounds == original && w.NeedsFrame, "expand restores frame");
+        w.Press("minimize"); Check(!w.NeedsFrame && w.WindowState == FormWindowState.Minimized, "minimize stops frames");
+        w.WindowState = FormWindowState.Normal;
+        // The taskbar restore can finish after the first WM_SIZE.
+        var settling = System.Diagnostics.Stopwatch.StartNew();
+        while (settling.ElapsedMilliseconds < 420) { Application.DoEvents(); Thread.Sleep(10); }
+        Application.DoEvents();
+        Check(w.Bounds == original && w.NeedsFrame, "restore resumes preview");
         w.Press("pause");
         w.ShowWork(size, ["照片"], true);
         w.Save("paused");

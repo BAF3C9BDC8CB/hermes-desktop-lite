@@ -1,10 +1,11 @@
 # Run in an isolated interactive Windows desktop. Tests use real foreground input.
-param([Parameter(Mandatory)][string]$Driver)
+param([string]$Engine=(Join-Path $PSScriptRoot '..\..\target\work-screen\bin\lite-control.exe'))
 $ErrorActionPreference='Stop'
-$driverPath=(Resolve-Path -LiteralPath $Driver).Path
+$enginePath=(Resolve-Path -LiteralPath $Engine).Path
 $id=[Guid]::NewGuid().ToString('N')
 $folder=(New-Item -ItemType Directory -Path (Join-Path $env:TEMP "lite-click-$id")).FullName
-$pipe="\\.\pipe\lite-click-$id"
+$pipe="hermes-lite-$($id.Substring(0,16))-hcua-$id"
+$env:HERMES_LITE_OWNER="$PID"
 $env:DO_NOT_TRACK='1'
 $source=@'
 using System;
@@ -55,11 +56,11 @@ function Invoke-ClickDriver([string]$action,[hashtable]$payload) {
     $json=($payload|ConvertTo-Json -Compress).Replace('"','\"')
     $stdout=Join-Path $folder "$action.out"
     $stderr=Join-Path $folder "$action.err"
-    $proc=Start-Process -FilePath $driverPath -ArgumentList "call $action ""$json"" --socket $pipe" -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru -WindowStyle Hidden
+    $proc=Start-Process -FilePath $enginePath -ArgumentList "--gateway call $action ""$json"" --socket $pipe" -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru -WindowStyle Hidden
     if(!$proc.WaitForExit(9000)){throw "Driver timeout: $action"}
     return @{code=$proc.ExitCode;message=((Get-Content -LiteralPath $stdout -Raw -Encoding UTF8)+(Get-Content -LiteralPath $stderr -Raw -Encoding UTF8))}
 }
-$daemon=Start-Process -FilePath $driverPath -ArgumentList "serve --permission-mode standard --socket $pipe" -WindowStyle Hidden -PassThru
+$daemon=Start-Process -FilePath $enginePath -ArgumentList "--gateway serve --permission-mode standard --socket $pipe" -WindowStyle Hidden -PassThru
 try {
     Start-Sleep -Milliseconds 1200
     $start=Invoke-ClickDriver start_session @{}
@@ -94,5 +95,5 @@ try {
         }
     }
 } finally {
-    if(!$daemon.HasExited){& $driverPath stop --socket $pipe |Out-Null}
+    if(!$daemon.HasExited){& $enginePath --gateway stop --socket $pipe |Out-Null}
 }

@@ -200,6 +200,9 @@ internal sealed partial class PreviewWindow
                 var dest = new Rectangle((Width - w) / 2, area.Top + (area.Height - h) / 2, w, h);
                 if (dest.Size == frame.Size) g.DrawImageUnscaled(frame, dest.Location);
                 else g.DrawImage(frame, dest);
+                pointerBox = dest;
+                if (NeedsFrame && pointerLive)
+                    pointerMotion.Draw(g, pointerMotion.Tip, Math.Max(.75f, DeviceDpi / 120f), Environment.TickCount64);
             }
             else Label(g, paused ? T("已暂停", "Paused") : T("正在获取副屏画面", "Waiting for preview"), area, colors[1], 12, false, true);
             g.Restore(saved);

@@ -158,7 +158,7 @@ Lite ships with a desktop pet, Xiaoke (小可酱). She is more than an animated 
 
 Requires Rust 1.100, pinned by `rust-toolchain.toml`.
 
-Windows builds embed `assets/device/windows-x64.zip`. To refresh it, use `scripts/build-shared-pointer.ps1` with a checkout of the Cua revision pinned in that script, then run `python scripts/pack-device-runtime.py --driver-dir <driver-output> --git-root <git-for-windows-installation>`.
+The Windows client embeds the desktop engine and Bash utilities. Build the self-contained `lite-control.exe` package with `scripts/pack-work-screen.ps1` and the shell package with `python scripts/pack-device-runtime.py --git-root <git-for-windows-installation>`.
 
 To try UI changes on Windows, run `cargo build-ui-windows` from this directory. It uses the incremental cache and Rust’s bundled linker to build `target/debug/hermes-desktop-lite.exe`. Use `cargo build --locked` for variable inspection in a debugger.
 

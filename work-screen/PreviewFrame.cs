@@ -19,7 +19,7 @@ internal sealed partial class PreviewWindow
 
     // Downsample in the screen copy. The agent's full-resolution screenshots
     // go through a separate path and never use the preview buffers.
-    internal void ReadFrame(Rectangle area, Point? pointer = null)
+    internal void ReadFrame(Rectangle area)
     {
         int w = Math.Max(1, ClientSize.Width - Unit(2 * Inset));
         int h = Math.Max(1, ClientSize.Height - Unit(Header + Footer));
@@ -45,17 +45,6 @@ internal sealed partial class PreviewWindow
             finally { g.ReleaseHdc(dst); }
         }
         finally { ReleaseDC(0, src); }
-        if (pointer is Point p && area.Contains(p))
-        {
-            float x = (float)(p.X - area.Left) * size.Width / area.Width;
-            float y = (float)(p.Y - area.Top) * size.Height / area.Height;
-            float radius = Unit(5);
-            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            using var fill = new SolidBrush(Color.FromArgb(230, 14, 144, 173));
-            using var outline = new Pen(Color.White, Unit(1));
-            g.FillEllipse(fill, x - radius, y - radius, 2 * radius, 2 * radius);
-            g.DrawEllipse(outline, x - radius, y - radius, 2 * radius, 2 * radius);
-        }
     }
 
     static bool SamePixels(Bitmap a, Bitmap b)

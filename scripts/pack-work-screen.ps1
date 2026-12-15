@@ -28,13 +28,24 @@ if (!$Windows10Archive) {
 if ((Get-FileHash -LiteralPath $Windows10Archive).Hash -ne 'F93E7CE3D640C83C419B1B72D2C83B2D8E34D83E8B7BA11F3328A40D2DA82FA4') {
     throw 'Unexpected Windows 10 VirtualDrivers package'
 }
-dotnet publish $project -c Release -o $dest --self-contained false -p:NuGetAudit=false -p:DebugType=None -p:ContinuousIntegrationBuild=true
+dotnet publish $project -r win-x64 -c Release -o $dest --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -p:NuGetAudit=false -p:DebugType=None -p:ContinuousIntegrationBuild=true
 if ($LASTEXITCODE) { throw 'Failed to build work screen' }
 Copy-Item -LiteralPath $DriverArchive -Destination (Join-Path $dest $driverName) -Force
 Copy-Item -LiteralPath $Windows10Archive -Destination (Join-Path $dest $win10Name) -Force
 Copy-Item -LiteralPath (Join-Path $root 'work-screen\VirtualDrivers-LICENSE.txt') -Destination $dest -Force
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-$files = 'lite-control.exe','lite-control.dll','lite-control.runtimeconfig.json','lite-control.deps.json',$driverName,$win10Name,'VirtualDrivers-LICENSE.txt'
+$files = @('lite-control.exe',$driverName,$win10Name,'VirtualDrivers-LICENSE.txt')
+$assets=Get-Content -Raw (Join-Path $root 'work-screen/obj/project.assets.json') | ConvertFrom-Json
+$deps=$assets.project.frameworks.PSObject.Properties.Value.downloadDependencies
+foreach ($pack in 'Microsoft.NETCore.App.Runtime.win-x64','Microsoft.WindowsDesktop.App.Runtime.win-x64') {
+    $version=($deps | Where-Object name -eq $pack | Select-Object -First 1).version.Trim('[',']').Split(',')[0]
+    $dir=Join-Path $assets.project.restore.packagesPath "$($pack.ToLowerInvariant())/$version"
+    Get-ChildItem $dir -File | Where-Object Name -Match '^LICENSE|^THIRD-PARTY-NOTICES' | ForEach-Object {
+        $name="$pack-$($_.Name).txt"
+        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $dest $name) -Force
+        $files += $name
+    }
+}
 $temporary = "$bundle.$([guid]::NewGuid().ToString('N')).zip"
 $out = [IO.Compression.ZipFile]::Open($temporary, [IO.Compression.ZipArchiveMode]::Create)
 try {
