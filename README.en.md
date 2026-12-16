@@ -28,6 +28,7 @@ Hermes Lite connects to your own Hermes gateway from a desktop app built with Ru
 - **Themes**: 13 built-in themes, 9 of them animated, plus AI-assisted theme design. See [Live themes](#live-themes)
 - **Desktop pet**: a built-in pet, Xiaoke, driven by her own Hermes conversation. See [Desktop pet](#desktop-pet)
 - **[Windows work screen](work-screen/README.en.md)** lets Hermes use your open apps on a virtual display while you keep working on your main screen.
+- **Computer use on Linux and macOS** (preview) runs on the built-in [LiteCUA](https://github.com/hejuntt1014/LiteCUA/tree/feat/linux-macos/unix) engine. On the main screen it works in the background without taking your mouse or focus, and a panel at the top stops it at any time, as does Esc (macOS asks for Input Monitoring). Work screen only mode puts programs on a separate display (an X display on Linux, a virtual display on macOS) with a live preview.
 - **[Desktop MCP](experiments/litecua-mcp-relay/README.md)** lets you add local tools under Settings → MCP → This computer. With computer use enabled, Lite sets up the relay for supported gateway profiles, including new ones.
 - **Cross-platform**: desktop apps for Windows, macOS and Linux; mobile apps for Android and iOS
 

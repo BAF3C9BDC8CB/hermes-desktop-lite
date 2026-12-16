@@ -20,6 +20,8 @@ use gpui_component::{Root, Sizable, switch::Switch, tooltip::Tooltip};
 use std::path::{Path, PathBuf};
 
 const PREVIEW_W: f32 = 392.;
+/// The main-screen panel: the control notice and the stop button.
+const PANEL_W: f32 = 400.;
 const BAR_H: f32 = 30.;
 const FRAME_MAX: u32 = 720;
 
@@ -79,6 +81,9 @@ pub(super) struct UnixWork {
     view: Option<WeakEntity<Preview>>,
     /// Chats whose preview the user closed. It stays closed for that chat.
     dismissed: std::collections::HashSet<String>,
+    /// Chats the user stopped. The engine refuses their input until the user
+    /// sends the chat a new message.
+    stopped: std::collections::HashSet<String>,
 }
 
 impl Desktop {
@@ -95,7 +100,10 @@ impl Desktop {
     /// Show the live preview while a chat controls the work screen.
     pub(super) fn unix_screen_call(&mut self, session: &str, command: &str, cx: &mut Context<Self>) {
         let prefs = self.work_prefs();
-        if prefs.mode == ScreenMode::Main || !prefs.preview {
+        // On the main screen the panel always shows while the agent acts, as
+        // the notice does on Windows: it carries the stop button and Esc.
+        let compact = prefs.mode == ScreenMode::Main;
+        if !compact && !prefs.preview {
             return;
         }
         if screen_command::classify(command) != screen_command::Kind::Control {
@@ -107,23 +115,29 @@ impl Desktop {
         if self.device.unix.preview.is_some() || self.device.unix.dismissed.contains(session) {
             return;
         }
-        self.open_unix_preview(engine, session.to_owned(), cx);
+        self.open_unix_preview(engine, session.to_owned(), compact, cx);
     }
 
-    fn open_unix_preview(&mut self, engine: PathBuf, owner: String, cx: &mut Context<Self>) {
-        let height = PREVIEW_W * 10. / 16. + BAR_H + 2.;
+    fn open_unix_preview(&mut self, engine: PathBuf, owner: String, compact: bool, cx: &mut Context<Self>) {
+        let panel = if crate::i18n::is_english() { PANEL_W + 70. } else { PANEL_W };
+        let (width, height) = if compact { (panel, BAR_H + 2.) } else { (PREVIEW_W, PREVIEW_W * 10. / 16. + BAR_H + 2.) };
         let origin = cx
             .primary_display()
             .map(|d| {
                 let b = d.bounds();
-                point(
-                    b.origin.x + b.size.width - px(PREVIEW_W + 24.),
-                    b.origin.y + b.size.height - px(height + 64.),
-                )
+                if compact {
+                    // Top centre, where the Windows notice sits.
+                    point(b.origin.x + (b.size.width - px(width)) / 2., b.origin.y + px(40.))
+                } else {
+                    point(
+                        b.origin.x + b.size.width - px(width + 24.),
+                        b.origin.y + b.size.height - px(height + 64.),
+                    )
+                }
             })
             .unwrap_or(point(px(80.), px(80.)));
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::new(origin, size(px(PREVIEW_W), px(height))))),
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(origin, size(px(width), px(height))))),
             titlebar: None,
             focus: false,
             show: true,
@@ -142,7 +156,7 @@ impl Desktop {
         App::defer(cx, move |cx| {
             let mut created: Option<Entity<Preview>> = None;
             let result = cx.open_window(options, |window, cx| {
-                let entity = cx.new(|_| Preview::new(engine, owner.clone(), desktop.clone()));
+                let entity = cx.new(|_| Preview::new(engine, owner.clone(), compact, desktop.clone()));
                 created = Some(entity.clone());
                 cx.new(|cx| Root::new(entity, window, cx).bg(gpui::transparent_black()))
             });
@@ -160,7 +174,11 @@ impl Desktop {
     pub(super) fn close_unix_preview(&mut self, cx: &mut Context<Self>) {
         self.device.unix.view = None;
         if let Some(handle) = self.device.unix.preview.take() {
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
+            // The preview's own buttons land here while its window is being
+            // updated, so remove it once that update is over.
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            });
         }
     }
 
@@ -174,6 +192,7 @@ impl Desktop {
     /// Stop from the preview: the engine refuses further input and the chat's
     /// turn ends, as with the Windows stop button.
     fn unix_stop(&mut self, owner: String, cx: &mut Context<Self>) {
+        self.device.unix.stopped.insert(owner.clone());
         for call in self.device.running.values_mut().filter(|c| c.session == owner) {
             if let Some(cancel) = call.cancel.take() {
                 let _ = cancel.send(());
@@ -188,6 +207,45 @@ impl Desktop {
             self.stop_session(key);
         }
         cx.notify();
+    }
+
+    /// The stored key of the chat a device session belongs to.
+    fn unix_session_key(&self, owner: &str) -> Option<String> {
+        if let Some(key) = self.aliases.get(owner) {
+            return Some(key.clone());
+        }
+        self.sessions.iter().find(|(key, s)| *key == owner || s.runtime == owner).map(|(k, _)| k.clone())
+    }
+
+    /// Whether the chat's turn is still going.
+    fn unix_turn_active(&self, owner: &str) -> bool {
+        self.unix_session_key(owner)
+            .and_then(|key| self.sessions.get(&key))
+            .is_some_and(|s| s.running || s.submitting)
+    }
+
+    /// A new message from the user lifts their stop for that chat, as a new
+    /// turn does on Windows.
+    pub(in crate::app) fn unix_resume_chat(&mut self, key: &str) {
+        let owners: Vec<String> = self
+            .device
+            .unix
+            .stopped
+            .iter()
+            .filter(|owner| self.unix_session_key(owner).as_deref() == Some(key))
+            .cloned()
+            .collect();
+        let Some(engine) = self.device.host.as_ref().and_then(|h| h.litecua()).map(Path::to_owned) else {
+            return;
+        };
+        for owner in owners {
+            self.device.unix.stopped.remove(&owner);
+            self.device.unix.dismissed.remove(&owner);
+            let engine = engine.clone();
+            std::thread::spawn(move || {
+                let _ = Preview::command(&engine).args(["control", "resume", &owner]).output();
+            });
+        }
     }
 
     pub(in crate::app) fn unix_work_preferences(&self, cx: &mut Context<Self>) -> Option<Div> {
@@ -250,17 +308,128 @@ impl Desktop {
 pub(super) struct Preview {
     engine: PathBuf,
     owner: String,
+    /// The main-screen panel: no picture, the control notice and Esc.
+    compact: bool,
     desktop: WeakEntity<Desktop>,
-    file: PathBuf,
+    file: Option<PathBuf>,
     frame: Option<Arc<gpui::Image>>,
     status: Value,
     busy: bool,
+    escape: Escape,
+    watcher: Option<Arc<std::sync::Mutex<std::process::Child>>>,
+}
+
+/// The Esc watch on the real keyboard.
+#[derive(Clone, PartialEq)]
+enum Escape {
+    Off,
+    Watching,
+    /// The system did not allow it (macOS asks for Input Monitoring).
+    Unavailable(String),
+}
+
+/// A folder only this user can read, for the preview frames.
+fn private_dir() -> Option<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let base = dirs::runtime_dir().or_else(dirs::data_local_dir)?;
+    let dir = base.join("hermes-desktop-lite");
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).ok()?;
+    let meta = std::fs::symlink_metadata(&dir).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    if meta.permissions().mode() & 0o077 != 0 {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).ok()?;
+    }
+    Some(dir)
 }
 
 impl Preview {
-    fn new(engine: PathBuf, owner: String, desktop: WeakEntity<Desktop>) -> Self {
-        let file = std::env::temp_dir().join(format!("hermes-lite-preview-{}.png", std::process::id()));
-        Self { engine, owner, desktop, file, frame: None, status: Value::Null, busy: false }
+    fn new(engine: PathBuf, owner: String, compact: bool, desktop: WeakEntity<Desktop>) -> Self {
+        let file = (!compact)
+            .then(private_dir)
+            .flatten()
+            .map(|dir| dir.join(format!("preview-{}.png", std::process::id())));
+        Self {
+            engine,
+            owner,
+            compact,
+            desktop,
+            file,
+            frame: None,
+            status: Value::Null,
+            busy: false,
+            escape: Escape::Off,
+            watcher: None,
+        }
+    }
+
+    /// Watch the real keyboard for Esc while the panel shows. Keys the agent
+    /// sends do not count; the engine filters them out.
+    fn watch_escape(entity: &Entity<Self>, cx: &mut App) {
+        let (engine, running) = entity.read_with(cx, |p, _| (p.engine.clone(), p.watcher.is_some()));
+        if running {
+            return;
+        }
+        let Ok(child) = Self::command(&engine).arg("watch-escape").stdout(std::process::Stdio::piped()).spawn() else {
+            return;
+        };
+        let child = Arc::new(std::sync::Mutex::new(child));
+        entity.update(cx, |p, cx| {
+            p.watcher = Some(child.clone());
+            p.escape = Escape::Watching;
+            cx.notify();
+        });
+        let weak = entity.downgrade();
+        cx.spawn(async move |cx| {
+            let reply = loop {
+                cx.background_executor().timer(Duration::from_millis(120)).await;
+                let mut guard = match child.lock() {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+                match guard.try_wait() {
+                    Ok(None) => continue,
+                    Ok(Some(_)) => {
+                        let mut out = String::new();
+                        if let Some(mut stdout) = guard.stdout.take() {
+                            use std::io::Read;
+                            let _ = stdout.read_to_string(&mut out);
+                        }
+                        break serde_json::from_str::<Value>(out.trim()).unwrap_or_default();
+                    }
+                    Err(_) => return,
+                }
+            };
+            let _ = weak.update(cx, |p, cx| {
+                // A watcher this panel ended itself is not an Esc.
+                if !p.watcher.as_ref().is_some_and(|w| Arc::ptr_eq(w, &child)) {
+                    return;
+                }
+                p.watcher = None;
+                if reply["ok"] == true {
+                    p.escape = Escape::Off;
+                    p.send("stop", cx);
+                } else {
+                    let message = reply["message"].as_str().unwrap_or_default().to_owned();
+                    p.escape = Escape::Unavailable(message);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn end_watch(&mut self) {
+        if let Some(child) = self.watcher.take() {
+            if let Ok(mut c) = child.lock() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+        if self.escape == Escape::Watching {
+            self.escape = Escape::Off;
+        }
     }
 
     fn command(engine: &Path) -> std::process::Command {
@@ -273,34 +442,40 @@ impl Preview {
 
     /// Poll the engine for frames. The loop ends with the window.
     fn start(entity: Entity<Self>, cx: &mut App) {
+        if entity.read(cx).compact {
+            Self::watch_escape(&entity, cx);
+        }
         let weak = entity.downgrade();
         cx.spawn(async move |cx| {
             let mut idle = 0u32;
             loop {
-                let Ok((engine, file)) = weak.read_with(cx, |p, _| (p.engine.clone(), p.file.clone())) else {
+                let Ok((engine, file, compact)) = weak.read_with(cx, |p, _| (p.engine.clone(), p.file.clone(), p.compact))
+                else {
                     break;
                 };
                 let polled = cx
                     .background_executor()
                     .spawn(async move {
-                        let out = Self::command(&engine)
-                            .args(["frame", &FRAME_MAX.to_string()])
-                            .arg(&file)
-                            .output()
-                            .ok()?;
+                        let mut cmd = Self::command(&engine);
+                        match &file {
+                            Some(file) => cmd.args(["frame", &FRAME_MAX.to_string()]).arg(file),
+                            None => cmd.arg("peek"),
+                        };
+                        let out = cmd.output().ok()?;
                         let reply: Value = serde_json::from_slice(&out.stdout).ok()?;
-                        let image = (reply["ok"] == true)
-                            .then(|| std::fs::read(&file).ok())
-                            .flatten()
+                        let image = file
+                            .filter(|_| reply["ok"] == true)
+                            .and_then(|file| std::fs::read(file).ok())
                             .map(|png| Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, png)));
-                        Some((reply, image))
+                        // `peek` answers with the state itself, `frame` nests it.
+                        let status = if reply.get("status").is_some() { reply["status"].clone() } else { reply };
+                        Some((status, image))
                     })
                     .await;
                 let mut ended = false;
                 let mut calm = false;
                 let alive = weak.update(cx, |p, cx| {
-                    if let Some((reply, image)) = polled {
-                        let status = reply["status"].clone();
+                    if let Some((status, image)) = polled {
                         calm = status["paused"] == true || status["stopped"] == true;
                         // The work screen closed and no chat holds the engine.
                         ended = status["display_active"] != true && status["running"] != true;
@@ -309,13 +484,27 @@ impl Preview {
                         }
                         p.status = status;
                     }
+                    // The engine reports the chat that used it last; this
+                    // window speaks for its own chat, which the user may have stopped.
+                    let owner = p.owner.clone();
+                    if p.desktop.read_with(cx, |d, _| d.device.unix.stopped.contains(&owner)).unwrap_or(false) {
+                        p.status["stopped"] = json!(true);
+                        calm = true;
+                    }
+                    if p.compact {
+                        // The panel belongs to the chat's turn.
+                        ended = !p.desktop.read_with(cx, |d, _| d.unix_turn_active(&owner)).unwrap_or(false);
+                        if p.status["stopped"] == true {
+                            p.end_watch();
+                        }
+                    }
                     cx.notify();
                 });
                 if alive.is_err() {
                     break;
                 }
                 idle = if ended { idle + 1 } else { 0 };
-                if idle >= 8 {
+                if idle >= if compact { 3 } else { 8 } {
                     let _ = weak.update(cx, |p, cx| p.close(false, cx));
                     break;
                 }
@@ -327,7 +516,10 @@ impl Preview {
     }
 
     fn close(&mut self, by_user: bool, cx: &mut Context<Self>) {
-        let _ = std::fs::remove_file(&self.file);
+        self.end_watch();
+        if let Some(file) = &self.file {
+            let _ = std::fs::remove_file(file);
+        }
         let owner = self.owner.clone();
         let _ = self.desktop.update(cx, |this, cx| this.unix_preview_closed(&owner, by_user, cx));
     }
@@ -338,8 +530,10 @@ impl Preview {
         }
         self.busy = true;
         let engine = self.engine.clone();
+        let owner = self.owner.clone();
+        // Only this chat: another chat using the engine keeps going.
         let task = cx.background_executor().spawn(async move {
-            let _ = Self::command(&engine).args(["control", action]).output();
+            let _ = Self::command(&engine).args(["control", action, &owner]).output();
         });
         cx.spawn(async move |this, cx| {
             task.await;
@@ -350,6 +544,15 @@ impl Preview {
                 } else if action == "resume" {
                     p.status["paused"] = json!(false);
                     p.status["stopped"] = json!(false);
+                    let owner = p.owner.clone();
+                    let _ = p.desktop.update(cx, |this, _| {
+                        this.device.unix.stopped.remove(&owner);
+                    });
+                    if p.compact {
+                        if let Some(me) = this.upgrade() {
+                            cx.defer(move |cx| Preview::watch_escape(&me, cx));
+                        }
+                    }
                 } else {
                     p.status["stopped"] = json!(true);
                     let owner = p.owner.clone();
@@ -363,6 +566,15 @@ impl Preview {
 
     fn caption(&self) -> &'static str {
         let s = &self.status;
+        if self.compact {
+            return if s["stopped"] == true {
+                tr("电脑操作已停止")
+            } else if s["paused"] == true {
+                tr("电脑操作已暂停")
+            } else {
+                tr("Hermes Lite 正在控制你的电脑")
+            };
+        }
         if s["stopped"] == true {
             tr("电脑操作已停止")
         } else if s["paused"] == true {
@@ -391,6 +603,19 @@ impl Render for Preview {
             .filter(|name| !name.is_empty() && seen.insert(name.to_ascii_lowercase()))
             .collect::<Vec<_>>()
             .join(" · ");
+        // The panel names the way out; the preview names the apps it shows.
+        let (detail, detail_tip): (gpui::SharedString, Option<gpui::SharedString>) = if self.compact {
+            match &self.escape {
+                Escape::Unavailable(message) if !stopped => (
+                    tr("开启输入监控后可按 Esc 退出").into(),
+                    Some(if message.is_empty() { tr("系统未允许监听键盘").into() } else { message.clone().into() }),
+                ),
+                _ if stopped || paused => ("".into(), None),
+                _ => (tr("按 Esc 退出").into(), None),
+            }
+        } else {
+            (apps.into(), None)
+        };
         let icon = |id: &'static str, asset, label: &'static str, tint| {
             div()
                 .id(id)
@@ -428,12 +653,16 @@ impl Render for Preview {
             .child(div().mx_1().size(px(6.)).flex_none().rounded_full().bg(ink(color)))
             .child(
                 div()
+                    .id("preview-detail")
                     .min_w_0()
                     .flex_1()
                     .truncate()
                     .text_size(px(12.))
                     .text_color(ink(MUTED))
-                    .child(apps),
+                    .when_some(detail_tip, |d, tip| {
+                        d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    })
+                    .child(detail),
             )
             .when(!stopped, |bar| {
                 bar.child(if paused {
@@ -456,9 +685,23 @@ impl Render for Preview {
             )
             .child(div().mx_1().w(px(1.)).h(px(13.)).bg(ink(MUTED).alpha(0.28)))
             .child(
-                icon("preview-close", icons::TAB_CLOSE, tr("隐藏预览"), MUTED)
+                icon("preview-close", icons::TAB_CLOSE, if self.compact { tr("隐藏") } else { tr("隐藏预览") }, MUTED)
                     .on_click(cx.listener(|p, _, _, cx| p.close(true, cx))),
             );
+        if self.compact {
+            return div()
+                .size_full()
+                .rounded(px(9.))
+                .border_1()
+                .border_color(rgb(0xd5e3f3))
+                .bg(rgb(SURFACE))
+                .flex()
+                .flex_col()
+                .justify_center()
+                .overflow_hidden()
+                .child(toolbar)
+                .into_any_element();
+        }
         let body = div()
             .flex_1()
             .min_h_0()
@@ -492,5 +735,12 @@ impl Render for Preview {
             .overflow_hidden()
             .child(toolbar)
             .child(body)
+            .into_any_element()
+    }
+}
+
+impl Drop for Preview {
+    fn drop(&mut self) {
+        self.end_watch();
     }
 }

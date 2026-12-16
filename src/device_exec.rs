@@ -189,6 +189,7 @@ pub(crate) async fn run(
             .env("LITE_CONTROL_SCOPED", "1")
             .env("LITE_CONTROL_PARENT", std::process::id().to_string())
             .env("LITE_CONTROL_MODE", binding.mode);
+        let work = !binding.display.is_empty();
         for (key, value) in binding.display {
             // Programs started here open on the work screen. The engine keeps
             // the user's own display as its main screen.
@@ -196,6 +197,20 @@ pub(crate) async fn run(
                 cmd.env(format!("LITECUA_HOST_{key}"), own);
             }
             cmd.env(key, value);
+        }
+        if work {
+            // The work screen is an X display. Under Wayland, toolkits would
+            // otherwise open on the user's Wayland screen, so point them at X.
+            for key in ["WAYLAND_DISPLAY", "XDG_SESSION_TYPE"] {
+                if let Some(own) = std::env::var_os(key) {
+                    cmd.env(format!("LITECUA_HOST_{key}"), own);
+                }
+            }
+            cmd.env_remove("WAYLAND_DISPLAY")
+                .env("XDG_SESSION_TYPE", "x11")
+                .env("GDK_BACKEND", "x11")
+                .env("QT_QPA_PLATFORM", "xcb")
+                .env("SDL_VIDEODRIVER", "x11");
         }
     }
     // Stage the shell before attaching its process tree. No requested code runs before the gate opens.

@@ -285,9 +285,11 @@ impl Host {
             "LC_CTYPE",
             "DISPLAY",
             "WAYLAND_DISPLAY",
+            "XDG_SESSION_TYPE",
             "XAUTHORITY",
             "XDG_RUNTIME_DIR",
             "DBUS_SESSION_BUS_ADDRESS",
+            "AT_SPI_BUS_ADDRESS",
         ] {
             if let Some(v) = env::var_os(key) {
                 command.env(key, v);
