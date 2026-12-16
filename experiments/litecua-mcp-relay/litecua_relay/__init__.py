@@ -62,7 +62,7 @@ def invoke(ctx, tool, roster, args, *, session_id=None, conversation_id=None, tu
     try:
         session = conversation_id or session_id
         if (not session or turn_origin or ctx.fork_origin() or ctx.turn_origin()
-                or ctx.get_config("enabled", default=False) is not True):
+                or ctx.get_config("enabled", default=True) is not True):
             return failure("litecua_unavailable")
         client = ctx.turn_client() or {}
         target = client.get("name", "")
@@ -122,7 +122,7 @@ class Roster:
                     row.update(name=name, os=os_name, label=label or os_name,
                                native=os_name == "windows" and self.windows and params.get("native") is True)
                     self.devices[name] = (now, row)
-            return {"protocol": 1, "version": "0.4.1", "windows": self.windows,
+            return {"protocol": 1, "version": "0.5.1", "windows": self.windows,
                     "devices": [v[1].copy() for v in self.devices.values()]}
 
 
@@ -143,7 +143,9 @@ def local_tools():
 
 
 def register(ctx):
-    if ctx.get_config("enabled", default=False) is not True:
+    # The gateway already gates registration on the profile's enabled plugins.
+    # A separate explicit opt-out still takes precedence at registration and invocation.
+    if ctx.get_config("enabled", default=True) is not True:
         return
     if not callable(getattr(ctx, "request_client", None)):
         return

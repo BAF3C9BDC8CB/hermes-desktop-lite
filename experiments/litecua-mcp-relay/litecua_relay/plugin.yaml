@@ -1,5 +1,5 @@
 name: litecua_relay
-version: 0.4.1
+version: 0.5.1
 description: Native LiteCUA MCP tools for an authorized connected desktop.
 python_dependencies:
   - "cryptography>=44,<51"
@@ -17,5 +17,6 @@ provides_tools:
   - litecua_read
   - litecua_act
   - litecua_act_sequence
+  - litecua_task
   - litecua_release
   - litecua_finish

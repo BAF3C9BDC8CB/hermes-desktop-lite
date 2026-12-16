@@ -1,7 +1,7 @@
 {
   "tools": [
     {
-      "description": "Check driver, active display, allowed_placements, default_placement and managed windows without starting a task.",
+      "description": "Check driver, active display, allowed_placements, default_placement and managed windows without starting a task. Includes current or latest task progress.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {},
@@ -87,7 +87,7 @@
       "name": "use_window"
     },
     {
-      "description": "Get a fresh PNG and revision, optionally waiting for an after condition. Choose a window (client pixels) or virtual display (display pixels).",
+      "description": "Get a fresh PNG and revision, optionally waiting for an after condition. Choose a window (client pixels) or virtual display (display pixels). During a running batch this is a live read-only preview without a revision.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -361,7 +361,7 @@
       "name": "act"
     },
     {
-      "description": "Run predictable inputs with one window or display revision. Each item uses act arguments without target or revision. Prefer inspect then fill for forms. Check completed, one-based failed_step and the actual result. Add after=auto for a final image or wait for a named control.",
+      "description": "Run predictable inputs with one window or display revision. Each item uses act arguments without target or revision. Prefer inspect then fill for forms. Check completed, one-based failed_step and the actual result. Add after=auto for a final image or wait for a named control. For long batches use background=true. Check task_id with task before finish.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -487,6 +487,10 @@
             ],
             "type": "string"
           },
+          "background": {
+            "description": "Return a task ID immediately after validation. Keep the session open. Use task for progress, images, pause, resume, cancellation and final results.",
+            "type": "boolean"
+          },
           "crop": {
             "description": "With after, crop small changes. Add image_region.x and .y to image coordinates before acting.",
             "type": "boolean"
@@ -500,6 +504,10 @@
           "label": {
             "description": "Exact accessible name for element conditions.",
             "type": "string"
+          },
+          "notify_on_complete": {
+            "description": "Request a completion notice for a background task. Delivery depends on the client. Check task to retrieve the result.",
+            "type": "boolean"
           },
           "revision": {
             "type": "string"
@@ -522,6 +530,40 @@
         "type": "object"
       },
       "name": "act_sequence"
+    },
+    {
+      "description": "Check a sequence by task_id. Set image=true for a live preview. Pause at a gesture boundary, resume or cancel only this batch. Check state and result before acting again.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "image": {
+            "type": "boolean"
+          },
+          "operation": {
+            "enum": [
+              "status",
+              "wait",
+              "pause",
+              "resume",
+              "cancel"
+            ],
+            "type": "string"
+          },
+          "task_id": {
+            "type": "string"
+          },
+          "wait_ms": {
+            "maximum": 15000,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "task_id"
+        ],
+        "type": "object"
+      },
+      "name": "task"
     },
     {
       "description": "Restore one window. For human assistance use primary=true with its PID, then wait for the person before re-binding.",
