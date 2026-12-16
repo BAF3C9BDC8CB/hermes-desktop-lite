@@ -44,6 +44,30 @@ fn locate_driver(home: &Path) -> Option<PathBuf> {
         PathBuf::from("/usr/local/bin")]).map(|dir| dir.join("cua-driver")).find(executable))
 }
 
+/// The engine built into Lite, written out once per version next to the
+/// Windows runtime.
+#[cfg(not(windows))]
+fn bundled_litecua() -> Option<PathBuf> {
+    #[cfg(lite_engine_embedded)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        static ENGINE: &[u8] = include_bytes!(env!("LITE_UNIX_ENGINE_FILE"));
+        let dir = dirs::data_local_dir()?.join("HermesDesktopLite/runtime").join(env!("LITE_UNIX_ENGINE_ID"));
+        let file = dir.join("lite-control");
+        if file.metadata().is_ok_and(|m| m.len() == ENGINE.len() as u64) {
+            return Some(file);
+        }
+        std::fs::create_dir_all(&dir).ok()?;
+        let mut tmp = tempfile::NamedTempFile::new_in(&dir).ok()?;
+        std::io::Write::write_all(&mut tmp, ENGINE).ok()?;
+        tmp.as_file().set_permissions(std::fs::Permissions::from_mode(0o755)).ok()?;
+        tmp.persist(&file).ok()?;
+        return Some(file);
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
 /// LiteCUA's Linux and macOS engine. It speaks the cua-driver command line,
 /// so the gateway reaches it through the same adapter name.
 #[cfg(not(windows))]
@@ -52,6 +76,7 @@ fn locate_litecua() -> Option<PathBuf> {
     let executable = |path: &PathBuf| path.metadata()
         .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
     env::var_os("HERMES_LITE_UNIX_ENGINE").map(PathBuf::from).filter(|p| p.is_absolute()).into_iter()
+        .chain(bundled_litecua())
         .chain(env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join("lite-control"))))
         .chain(dirs::data_local_dir().map(|d| d.join("HermesDesktopLite/litecua/lite-control")))
         .find(executable)
