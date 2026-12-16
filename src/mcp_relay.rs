@@ -24,6 +24,8 @@ struct Turn {
     servers: Arc<Mutex<HashMap<String, (Value, Client)>>>,
     native: bool,
     screen_rpc: Option<String>,
+    #[cfg(windows)]
+    notice: Option<(String, gpui::Task<()>)>,
 }
 impl Relay {
     pub fn begin(&mut self, sid: &str, profile: &str) {
@@ -56,6 +58,7 @@ impl Relay {
     pub(super) fn release_screen(&mut self, sid: &str) {
         if let Some(t) = self.turns.get_mut(sid) {
             t.native = false;
+            t.notice = None;
             if let Ok(mut cache) = t.servers.try_lock() {
                 cache.remove("");
             }
@@ -86,6 +89,8 @@ pub(super) struct Call {
     #[cfg(windows)]
     shared: bool,
     #[cfg(windows)]
+    monitor: bool,
+    #[cfg(windows)]
     mode: crate::settings::ScreenMode,
 }
 
@@ -107,6 +112,19 @@ impl Call {
         !matches!(self.name.as_str(), "mcp_servers" | "mcp_tools" | "mcp_call")
     }
     async fn run(&self, servers: &Mutex<HashMap<String, (Value, Client)>>) -> Result<Value> {
+        // The normal stdio client owns the session. A bounded observer must never
+        // inherit its cancellation token or block behind a synchronous action.
+        #[cfg(windows)]
+        if self.monitor {
+            let route = self.route.as_ref().context("missing control session")?;
+            let host = self.host.as_ref().context("missing host")?;
+            host.prepare().await?;
+            let mut cmd = tokio::process::Command::new(host.control());
+            route.configure(&mut cmd);
+            cmd.args(["mcp", "--monitor"]);
+            let mut reader = Client::connect(Transport::pipe(cmd)?).await?;
+            return reader.call(&self.name, &self.args).await;
+        }
         let mut cache = servers.lock().await;
         let mut name = self.name.as_str();
         let mut args = &self.args;
@@ -158,7 +176,7 @@ impl Call {
                         let host = self.host.as_ref().context("missing host")?;
                         host.prepare().await?;
                         let mut command = tokio::process::Command::new(host.control());
-                        command.arg("mcp");
+                        command.args(["mcp", "--relay"]);
                         if let Some(route) = &self.route {
                             route.configure(&mut command)
                         } else {
@@ -236,6 +254,7 @@ impl Desktop {
         let profile = turn.profile.clone();
         if p["plugin"] != "litecua_relay"
             || p["name"] != "mcp.call"
+            || self.device.capabilities.setup.state(&profile)==Some(crate::app::mcp_panel::deploy::setup::State::Disabled)
             || body["target"] != self.device.relay.identity.name
             || !self.device_enabled()
             || !self.device.supported
@@ -280,6 +299,8 @@ impl Desktop {
             route: None,
             #[cfg(windows)]
             host: self.device.host.clone(),
+            #[cfg(windows)]
+            monitor: false,
             #[cfg(windows)]
             shared: !self.settings.independent_device_pointer
                 && self.work_prefs().mode == crate::settings::ScreenMode::Main,
@@ -382,7 +403,11 @@ impl Desktop {
                 call.explain(&out, "This turn is using computer_use or lite-control. Continue with that controller. This MCP action was not attempted.");
                 return;
             }
-            controlling = !discovery;
+            call.monitor = self.device.relay.native(sid)
+                && self.device.control.owns(sid)
+                && (call.name == "task"
+                    || (discovery || call.name == "capture") && self.device.relay.turns[sid].screen_rpc.is_some());
+            controlling = !discovery && !call.monitor;
             if controlling && self.device.relay.turns[sid].screen_rpc.is_some() {
                 call.explain(&out, "A control call is still running. Observe again before input.");
                 return;
@@ -423,7 +448,7 @@ impl Desktop {
                 .as_ref()
                 .and_then(|w| w.inherited_route(sid))
                 .or_else(|| self.device.main_controls.get(sid).map(|m| m.route()));
-            if controlling && self.device.relay.native(sid) && call.route.is_none() {
+            if (controlling || call.monitor) && self.device.relay.native(sid) && call.route.is_none() {
                 call.explain(&out, "Desktop paused or closing. No input was sent.");
                 return;
             }
@@ -459,6 +484,8 @@ impl Desktop {
                 field(&call.args, "tool")
             )
         };
+        #[cfg(windows)]
+        let observer = call.route.clone().filter(|_| matches!(call.name.as_str(),"act_sequence"|"task"));
         let task=self.runtime.spawn(async move{
             let start=std::time::Instant::now();
             let mut lost = false;
@@ -479,10 +506,15 @@ impl Desktop {
             if result.is_object(){ result["_lite_ms"]=json!(ms); }
             let bytes=if size>0{format!(" · {size} KiB")}else{String::new()};
             let info=format!("{} {} · {ms} ms{bytes}",if failed{"×"}else{"✓"},label.chars().take(64).collect::<String>());
-            Some((call.sid,call.id,call.key.seal(&result),info,failed,lost))
+            let progress = if matches!(call.name.as_str(),"task"|"act_sequence") && !failed {
+                serde_json::from_str::<Value>(field(&result["content"][0],"text")).ok()
+                    .filter(|v| v["task_id"].is_string() && (call.args["notify_on_complete"]==true
+                        || v.get("next").is_some() || v.get("result").is_some()))
+            } else { None };
+            Some((call.sid,call.id,call.key.seal(&result),info,failed,lost,progress))
         });
         cx.spawn_in(window, async move |view, cx| {
-            let Ok(Some((sid, id, result, info, _failed, _lost))) = task.await else {
+            let Ok(Some((sid, id, result, info, _failed, _lost, _progress))) = task.await else {
                 return;
             };
             let _ = view.update_in(cx, |this, _, _cx| {
@@ -504,6 +536,10 @@ impl Desktop {
                     }
                     _cx.notify();
                 }
+                #[cfg(windows)]
+                if let (Some(route), Some(progress)) = (observer, _progress) {
+                    this.track_desktop_task(&sid, route, progress, _cx);
+                }
                 let recent = &mut this.device.capabilities.recent;
                 recent.push_front((profile, info));
                 recent.truncate(32);
@@ -515,5 +551,50 @@ impl Desktop {
             });
         })
         .detach();
+    }
+    #[cfg(windows)]
+    fn track_desktop_task(
+        &mut self, sid: &str, route: crate::device_workspace::Route,
+        progress: Value, cx: &mut Context<Self>,
+    ) {
+        let id = field(&progress, "task_id").to_owned();
+        let Some(turn) = self.device.relay.turns.get_mut(sid) else { return };
+        if progress.get("result").is_some() {
+            if turn.notice.as_ref().is_some_and(|(key, _)| key == &id) {
+                turn.notice = None;
+            }
+            return;
+        }
+        let key = self.aliases.get(sid).map_or(sid, String::as_str);
+        let Some(session) = self.sessions.get(key) else { return };
+        if !session.running || session.runtime != sid || !turn.native { return; }
+        let generation = session.generation;
+        let profile = turn.profile.clone();
+        let sid = sid.to_owned();
+        let task_id = id.clone();
+        let (stop, mut cancel) = oneshot::channel::<()>();
+        let job = self.runtime.spawn(async move {
+            tokio::select! {
+                _ = &mut cancel => None,
+                result = route.task_report(&task_id) => result.ok(),
+            }
+        });
+        let monitor = cx.spawn(async move |view,cx| {
+            let _stop = stop;
+            let Ok(Some(v)) = job.await else {return};
+            let _ = view.update(cx, |this,_| {
+                let Some(turn)=this.device.relay.turns.get(&sid) else {return};
+                let key=this.aliases.get(&sid).unwrap_or(&sid);
+                let Some(s)=this.sessions.get(key) else{return};
+                if !s.running || s.runtime!=sid || s.generation!=generation || !turn.native
+                    || turn.profile!=profile || !this.device.control.owns(&sid)
+                    || !matches!(field(&v,"state"),"completed"|"cancelled"|"failed") {return;}
+                let text=format!("[LiteCUA] Task {} {} ({}/{}). Check litecua_task for the result before further input.",
+                    field(&v,"task_id"),field(&v,"state"),v["completed"],v["total"]);
+                this.call("session.steer",json!({"session_id":sid,"profile":profile,
+                    "execution_generation":generation,"text":text}),crate::app::Call::DesktopTaskNotice);
+            });
+        });
+        turn.notice=Some((id,monitor));
     }
 }

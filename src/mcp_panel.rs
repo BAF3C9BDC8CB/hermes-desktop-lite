@@ -555,7 +555,17 @@ impl Desktop {
                 cx,
             )));
             if panel.local {
+                use deploy::setup::State;
+                let setup = self.device.capabilities.setup.state(&scope.profile);
+                let automatic = !self.settings.desktop_relay_disabled.get(scope.gateway.device_key())
+                    .is_some_and(|m| m.contains(&scope.profile));
                 let state = match panel.relay_ready {
+                    _ if setup==Some(State::Checking) => tr("正在配置桌面 MCP…"),
+                    _ if automatic && setup==Some(State::Review) => tr("请在网关插件管理中检查桌面 MCP 的安装或更新权限。"),
+                    _ if setup==Some(State::Disabled) => tr("网关已禁用此档案的桌面 MCP。"),
+                    _ if automatic && setup==Some(State::Reload) => tr("插件已安装，等待网关重新加载。"),
+                    _ if automatic && setup==Some(State::Unsupported) => tr("当前网关不支持自动管理桌面 MCP。"),
+                    _ if automatic && setup==Some(State::Failed) => tr("暂时无法配置桌面 MCP，稍后自动重试。"),
                     None => tr("正在检测桌面 MCP…"),
                     Some(false) => tr("此档案的桌面 MCP 插件不可用。仍可测试本机服务。"),
                     Some(true) if self.device_mode() == crate::settings::DeviceMode::Off => {
@@ -564,7 +574,7 @@ impl Desktop {
                     Some(true) => tr("桌面 MCP 已连接"),
                 };
                 let mut status = div().flex().items_center().gap_2().child(state);
-                if scope.gateway.is_local() || scope.gateway.ssh_target().is_some() {
+                if setup!=Some(State::Checking) && (scope.gateway.is_local() || scope.gateway.ssh_target().is_some()) {
                     if panel.relay_ready == Some(true) {
                         let version = &panel.relay_version;
                         status = status.child(format!("v{version}"));
@@ -597,6 +607,21 @@ impl Desktop {
                         );
                     }
                 }
+                if self.device_mode()!=crate::settings::DeviceMode::Off && self.device.capabilities.enabled {
+                    let profile=scope.profile.clone();
+                    let key=scope.gateway.device_key().to_string();
+                    body=body.child(div().flex().items_center().gap_2()
+                        .child(Switch::new("auto-desktop-relay").small().checked(automatic).disabled(busy)
+                            .on_click(cx.listener(move|this, enabled:&bool,_,cx|{
+                                let set=this.settings.desktop_relay_disabled.entry(key.clone()).or_default();
+                                if *enabled {set.remove(&profile);} else {set.insert(profile.clone());}
+                                this.device.capabilities.setup.invalidate(&profile);
+                                this.persist(cx);
+                                this.ensure_desktop_relay(&profile,cx);
+                                cx.notify();
+                            })))
+                        .child(tr("为此档案自动安装和更新桌面 MCP 插件")));
+                }
                 body = body.child(status);
                 if scope.profile == self.active_profile()
                     && self.device_mode() != crate::settings::DeviceMode::Off
@@ -605,6 +630,7 @@ impl Desktop {
                         .or_else(|_| std::env::var("HOSTNAME"))
                         .unwrap_or_default();
                     let mode = if self.device.capabilities.native
+                        && setup != Some(State::Disabled)
                         && panel.relay_ready == Some(true)
                         && panel.native_tools
                     {

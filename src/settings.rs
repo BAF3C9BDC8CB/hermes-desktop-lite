@@ -21,6 +21,8 @@ pub struct Settings {
     device_gateways: BTreeSet<String>,
     pub device_modes: BTreeMap<String, DeviceMode>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub desktop_relay_disabled: BTreeMap<String, BTreeSet<String>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub work_screens: BTreeMap<String, WorkPreferences>,
     pub remote_auth: Option<RemoteAuth>,
     pub saved_gateways: BTreeMap<String, SavedGateway>,

@@ -1600,8 +1600,16 @@ impl Desktop {
             .as_ref()
             .and_then(|key| self.sessions.get(key));
         if self.visible_count == 0 {
+            let key = self.key();
+            let waiting = self.pending.iter().find_map(|(&id, call)| match call {
+                super::Call::Create { draft, skip_setup: Some(skip), .. }
+                    if draft == &key && !skip.is_closed() => Some(id),
+                _ => None,
+            });
             let label = if self.out.is_none() {
                 tr("连接远程网关后开始会话")
+            } else if waiting.is_some() {
+                tr("正在准备桌面工具…")
             } else if self.selected.is_none() {
                 tr("描述你的任务，或添加文件和图片。")
             } else if self
@@ -1627,6 +1635,18 @@ impl Desktop {
                 .text_color(ink(MUTED))
                 .text_size(px(14.))
                 .child(label)
+                .when_some(waiting, |panel, id| panel.flex_col().gap_2().child(
+                    Button::new("skip-desktop-setup").small().ghost()
+                        .label(tr("不等桌面工具，直接发送"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(super::Call::Create { skip_setup, .. }) = this.pending.get_mut(&id)
+                                && let Some(skip) = skip_setup.take()
+                            {
+                                let _ = skip.send(());
+                                cx.notify();
+                            }
+                        }))
+                ))
                 .into_any_element();
         }
         let entity = cx.entity();

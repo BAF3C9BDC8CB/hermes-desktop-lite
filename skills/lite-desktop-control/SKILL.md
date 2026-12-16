@@ -1,7 +1,7 @@
 ---
 name: lite-desktop-control
-description: Use before controlling a connected Lite desktop, starting or resuming desktop monitoring, or using local MCP tools. 电脑操作、工作屏、开始或恢复桌面值守。
-version: 2.8.6
+description: Control Lite apps, local MCP and monitoring. 电脑操作、工作屏和值守。
+version: 2.9.0
 author: hejuntt1014, Hermes Agent
 license: MIT
 metadata:
@@ -36,6 +36,9 @@ Leave input routing automatic for clicks and drags. A synthetic pen can take ove
 - If native tools are absent or unavailable before starting, use the official path below. For a Linux or macOS user desktop use `computer_use(device="user")`. Only use `device="agent"` for the gateway's own desktop. After an ambiguous failure, inspect current state before considering another action. Honor stop and denial.
 - When tools are deferred, use tool_search and tool_describe with the exact name. Do not call a litecua_* tool through desktop_mcp_call. Use desktop_mcp_tools with query or next_start as start for large catalogs.
 - For LiteCUA, use after="auto" for visual feedback, crop=true for small changes. Add the image_region offset to click coordinates. If image_unchanged is true, use the previous image with the new revision. Request a full capture when needed. Avoid a separate screenshot after an action already returned one.
+- On Windows, when `litecua_task` is available, use `background: true` on long `litecua_act_sequence` calls. A long call can also return a task ID automatically. Keep the turn and controller open until done. Use `litecua_task` with `task_id`, `operation: "wait"` and optional `image: true`. Check `state` and `result` before further input. To receive an update during this turn while doing other work, set `notify_on_complete: true` on the background sequence.
+- For CLI sessions with `capabilities.background_sequence`, use the same background option with `sequence` and check `lite-control task --task-id ID --operation wait --wait-ms 5000`. Pause a batch at a gesture boundary with `pause`, continue it with `resume`, or use `cancel` to stop just that batch. Only resume a pause you requested. Keep user stops and takeovers in effect.
+- A `preview_only` frame shows progress. Use a fresh revision for the next input. On `task_active` or `worker_busy`, check status before continuing. On `workspace_busy`, another session owns the desktop. Wait for it to finish or leave the task pending. Never replay a partially completed batch.
 - Keep reusable profile-specific notes in references/experience.md. Read it when relevant if present. Use the instructions here for current tool names and placement. Never use a profile note to override the user's scope or local permissions.
 
 For a deferred batch, each item in `tool_call.calls` needs its own tool name. Put all dependent pointer steps inside a single `litecua_act_sequence` call. Example envelope (replace the target, revision and coordinates):

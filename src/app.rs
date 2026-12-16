@@ -240,6 +240,7 @@ enum Call {
         draft: String,
         request: String,
         profile: String,
+        skip_setup: Option<tokio::sync::oneshot::Sender<()>>,
         draft_upload: bool,
         assign_project: Option<String>,
     },
@@ -277,6 +278,8 @@ enum Call {
     WakeFeed(tokio::sync::oneshot::Sender<bool>),
     #[cfg(windows)]
     LocalEvent(String, String),
+    #[cfg(windows)]
+    DesktopTaskNotice,
     #[cfg(windows)]
     EventCorrection(String, Vec<String>, u64),
     SetVoiceEngine(String, crate::voice::VoiceEngine),
@@ -1549,21 +1552,41 @@ impl Desktop {
         method: &str,
         params: Value,
         attachment: Option<crate::file_upload::Attachment>,
-        action: Call,
+        mut action: Call,
     ) -> bool {
         let Some(out) = &self.out else { return false };
         self.request_id = self.request_id.wrapping_add(1);
         let id = self.request_id;
         let mut frame = json!({"jsonrpc":"2.0","id":id,"method":method});
         frame["params"] = params;
-        if let Call::Create { profile, .. } = &action
-            && let Some(mut ready) = self.device.skills.pending(profile)
-        {
+        let (skill, relay) = match &action {
+            Call::Create { profile, .. } => (
+                self.device.skills.pending(profile),
+                self.device.capabilities.setup.pending(profile),
+            ),
+            _ => (None, None),
+        };
+        if skill.is_some() || relay.is_some() {
             // Reserve the pending slot immediately so a second Send cannot create a duplicate.
+            let (skip, skipped) = tokio::sync::oneshot::channel();
+            if let Call::Create { skip_setup, .. } = &mut action {
+                *skip_setup = Some(skip);
+            }
             let out = out.clone();
             self.pending.insert(id, action);
             self.runtime.spawn(async move {
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), ready.changed()).await;
+                // Session creation snapshots tools. Let the bounded installer finish,
+                // even if fetching the plugin takes longer than a normal chat RPC.
+                let setup = async {
+                    for mut ready in [skill, relay].into_iter().flatten() {
+                        let _ = ready.wait_for(|v| *v).await;
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    result = skipped => if result.is_err() { return; },
+                    _ = setup => {}
+                }
                 let _ = out.send(Outgoing { message: frame, attachment });
             });
             return true;
@@ -1684,6 +1707,7 @@ impl Desktop {
                 self.status = "已连接";
                 self.reveal_selected_tab();
                 self.load_profiles(window, cx);
+                self.watch_desktop_profiles(window, cx);
                 self.fetch_list(0, false, window, cx);
                 self.sync_cron(window, cx);
                 self.agents_connected(window, cx);
@@ -1886,6 +1910,8 @@ impl Desktop {
             #[cfg(windows)]
             Call::LocalEvent(sid, batch) => self.events.receipt(&sid,&batch,false),
             #[cfg(windows)]
+            Call::DesktopTaskNotice => {}
+            #[cfg(windows)]
             Call::EventCorrection(sid, ids, _) => self.events.corrected(&sid,&ids,busy_input::Correction::Unknown),
             Call::SetVoiceEngine(profile, _) => self.voice_engine_lost(&profile),
             Call::AttachFile(key, job, staged, cancel) => {
@@ -1935,7 +1961,12 @@ impl Desktop {
     fn frame(&mut self, frame: Value, window: &mut Window, cx: &mut Context<Self>) {
         if frame["id"]==format!("lite-device-{}",self.device.epoch) && frame["method"].is_null() {
             self.device.capabilities.enabled=frame["result"]["server_requests"].as_array().is_some_and(|s|s.iter().any(|v|v=="plugin.request"));
+            self.sync_desktop_profiles(cx);
             self.announce_desktop(cx);
+            return;
+        }
+        if frame["id"].as_str().is_some_and(|s|s.starts_with("lite-setup-")) && frame["method"].is_null(){
+            self.device.capabilities.setup.reply(frame);
             return;
         }
         if frame["id"].as_str().is_some_and(|s|s.starts_with("lite-presence-")) && frame["method"].is_null(){
@@ -2266,6 +2297,7 @@ impl Desktop {
                 profile,
                 draft_upload,
                 assign_project,
+                ..
             } => self.created(draft, request, profile, draft_upload, assign_project, response, error, window, cx),
             Call::Branch {
                 target,
@@ -2306,6 +2338,8 @@ impl Desktop {
                     && response["admission_id"].is_string() && response["status"].is_string();
                 self.events.receipt(&sid,&batch,accepted);
             }
+            #[cfg(windows)]
+            Call::DesktopTaskNotice => {}
             Call::SetVoiceEngine(profile, engine) => self.voice_engine_saved(&profile, engine, error, cx),
             Call::CronInbox(request) => self.finish_inbox_request(request, response, error, cx),
             Call::WorkStatus(request) => self.finish_work(request, response, error),
@@ -2898,7 +2932,7 @@ impl Desktop {
             params["cwd_explicit"] = json!(true);
         }
         self.call("session.create", params, Call::Create {
-            draft, request, profile, draft_upload, assign_project,
+            draft, request, profile, draft_upload, assign_project, skip_setup: None,
         });
     }
 

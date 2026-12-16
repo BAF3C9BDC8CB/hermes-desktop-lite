@@ -105,6 +105,22 @@ impl Desktop {
             })
     }
 
+    pub(super) fn watch_desktop_profiles(&mut self,window:&mut Window,cx:&mut Context<Self>){
+        let Some(out)=self.out.as_ref().map(|s|s.downgrade()) else{return};
+        cx.spawn_in(window,async move|view,cx|{
+            loop{
+                cx.background_executor().timer(std::time::Duration::from_secs(60)).await;
+                let keep=view.update_in(cx,|this,window,cx|{
+                    if !out.upgrade().is_some_and(|s|this.out.as_ref().is_some_and(|current|s.same_channel(current))){return false;}
+                    if this.device.supported && this.device_mode()!=crate::settings::DeviceMode::Off {
+                        this.load_profiles(window,cx);
+                    }
+                    true
+                });
+                if !matches!(keep,Ok(true)){return;}
+            }
+        }).detach();
+    }
     pub(super) fn load_profiles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(gateway) = self.gateway.clone() else {
             return;
@@ -157,6 +173,8 @@ impl Desktop {
                         this.device.skills.invalidate(&old.name);
                         this.device.capabilities.checked.remove(&old.name);
                         if !entries.iter().any(|p|p.name==old.name && p.path==old.path){
+                            this.device.capabilities.setup.invalidate(&old.name);
+                            this.device.capabilities.versions.remove(&old.name);
                             this.device.relay.forget_profile(&old.name);
                             if let Some(g)=&this.gateway {super::mcp_panel::local::retire(g,&old.name,None);}
                         }
@@ -166,6 +184,7 @@ impl Desktop {
                 let serving_changed = this.profiles.serving != serving;
                 this.terminals.resolve_serving_profile(&serving);
                 this.profiles.serving = serving;
+                this.sync_desktop_profiles(cx);
                 this.sync_profile_editor(window, cx);
                 this.sync_tab_sidebar(window, cx);
                 if serving_changed {
@@ -443,7 +462,12 @@ impl Desktop {
         self.device.relay.forget_profile(old);
         self.device.capabilities.checked.remove(old);
         self.device.capabilities.versions.remove(old);
+        self.device.capabilities.setup.invalidate(old);
         if let Some(g)=self.gateway.as_ref(){
+            if let Some(disabled)=self.settings.desktop_relay_disabled.get_mut(g.device_key())
+                && disabled.remove(old) && let Some(new)=new {
+                disabled.insert(new.to_owned());
+            }
             super::mcp_panel::local::retire(g,old,new);
         }
         let serving = self.profiles.serving.clone();

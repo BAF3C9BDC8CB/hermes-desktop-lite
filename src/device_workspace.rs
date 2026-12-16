@@ -280,6 +280,19 @@ impl Route {
         Ok(v)
     }
 
+    pub(crate) async fn task_report(&self, id: &str) -> Result<Value> {
+        loop {
+            let mut cmd = self.helper();
+            cmd.args(["task", "--task-id", id, "--operation", "wait", "--wait-ms", "12000"]);
+            let out = tokio::time::timeout(Duration::from_secs(16), cmd.output()).await??;
+            let v: Value = serde_json::from_slice(&out.stdout)?;
+            ensure!(v["ok"] == true && v["task_id"] == id, "Task unavailable");
+            if v.get("result").is_some() {
+                return Ok(v);
+            }
+        }
+    }
+
     pub(crate) async fn watch(
         &self,
         host: Arc<Host>,
