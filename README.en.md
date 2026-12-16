@@ -28,6 +28,7 @@ Hermes Lite connects to your own Hermes gateway from a desktop app built with Ru
 - **Themes**: 13 built-in themes, 9 of them animated, plus AI-assisted theme design. See [Live themes](#live-themes)
 - **Desktop pet**: a built-in pet, Xiaoke, driven by her own Hermes conversation. See [Desktop pet](#desktop-pet)
 - **[Windows work screen](work-screen/README.en.md)** lets Hermes use your open apps on a virtual display while you keep working on your main screen.
+- **[Desktop MCP](experiments/litecua-mcp-relay/README.md)** lets you add local tools under Settings → MCP → This computer. With computer use enabled, Lite sets up the relay for supported gateway profiles, including new ones.
 - **Cross-platform**: desktop apps for Windows, macOS and Linux; mobile apps for Android and iOS
 
 Bug reports and feature requests go to [Issues](https://github.com/hejuntt1014/hermes-desktop-lite/issues).

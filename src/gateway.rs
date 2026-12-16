@@ -1322,6 +1322,30 @@ impl Gateway {
         Ok((socket, ready, version))
     }
 
+    // Installation can involve a Git fetch and a dependency sync. Use the
+    // existing login on a separate socket so chat, cancellation and device
+    // replies keep flowing during a slow install. Never open a login dialog.
+    pub(crate) async fn manage_desktop_plugin(&self, params: Value) -> Result<Value> {
+        let (mut ws, _, _) = self.open_socket(None).await?;
+        let request=json!({"jsonrpc":"2.0","id":1,"method":"plugins.manage","params":params});
+        ws.send(Message::Text(request.to_string().into())).await?;
+        while let Some(message) = ws.next().await {
+            match message? {
+                Message::Text(text) => {
+                    let frame: Value = serde_json::from_str(&text)?;
+                    if frame["id"] == 1 && frame["method"].is_null() {
+                        let _ = ws.close(None).await;
+                        return Ok(frame);
+                    }
+                }
+                Message::Ping(_) => ws.flush().await?,
+                Message::Close(_) => break,
+                _ => {}
+            }
+        }
+        bail!("Plugin management connection closed")
+    }
+
     async fn password_socket_ticket(
         &self,
         sign_in: Option<&mpsc::UnboundedSender<Update>>,

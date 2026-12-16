@@ -4,7 +4,14 @@ Hermes 通过当前网关连接调用发起会话的电脑。每个档案可独�
 
 ## 安装
 
-本地和 SSH 网关可在「设置 → MCP → 这台电脑」为选中的档案安装或卸载插件。Lite 会检查托管副本的版本，只更新内容完整且已启用的旧副本。网关端需要 Python 3、Hermes CLI 和可写的插件目录。普通 HTTP 连接由网关管理员在网关主机上安装。
+在「设置 → 网关连接 → 电脑使用」允许访问后，Lite 会检查当前网关的普通档案。连接、重连和新建档案时会自动配置。通过其他客户端或命令行新建的档案通常在一分钟内发现。内置宠物的专用档案不参与自动安装。
+
+在「设置 → MCP → 这台电脑」选择档案，查看连接状态或关闭该档案的自动安装和更新。关闭自动配置会保留已安装的插件。网关已禁用的插件不会被自动启用。插件加载后，新会话可使用桌面工具。
+
+首次发送消息时，如果 Lite 还在准备桌面工具，会等配置结束再创建会话。选择「不等桌面工具，直接发送」可立即开始聊天，安装会在后台继续。已有会话保留创建时的工具列表。各档案的本机 MCP 服务和凭据分别保存。
+
+- 本地和 SSH 网关使用随 Lite 打包的插件。需要 Python 3、Hermes CLI 和可写的插件目录。自动更新只替换内容完整且已启用的托管副本。
+- HTTP 和 HTTPS 网关使用当前登录和网关的 `plugins.manage` 接口。网关需要能从 GitHub 获取指定提交的插件目录。网关要求审核、禁止安装或锁定旧版本时，Lite 保留现有配置。无法访问 GitHub 时也可以使用下方的命令行安装包。
 
 网关需支持 `plugin.request`，官方稳定版从 v1.0.3 开始提供。旧网关仍可通过 `computer_use` 使用桌面。
 
@@ -51,7 +58,7 @@ uv run --no-project probe.py --hermes 'C:\src\hermes-agent' --exe 'C:\src\LiteCU
 
 在 Windows 上可选用 `uv run --no-project probe.py --fixture-window` 验证真实的窗口图像和输入。先在 LiteCUA 仓库执行 `dotnet build work-screen/tests/Fixture -c Release`。脚本会新开一个测试窗，核对该窗口的 PNG、执行一次后台点击并验证按下和松开次数，再次截图后退出。此模式只截取测试窗，网关仍在内存中运行。
 
-- 真实的 LiteCUA 调用仅有初始化、`tools/list` 和 `tools/call status`。脚本核对全部 12 个工具的名称、说明和参数，输出不包含设备信息。
+- 真实的 LiteCUA 调用仅有初始化、`tools/list` 和 `tools/call status`。脚本核对工具目录中的名称、说明和参数，输出不包含设备信息。
 - `fixture_mcp.py` 用子进程返回合成的 1×1 PNG，验证从 MCP 图像块到 Hermes `_multimodal` 的回传。另一个阻塞请求只有在收到匹配的 `notifications/cancelled` 后才正常退出。
 - `loopback.py` 在内存中加载固定提交的官方 `request_client`、`ask_session_client`、`ask_transport` 和 `resolve`，对 WebSocket 帧双向编解码。Profile、会话、发起端、授权与中断信号由实验提供。测试覆盖同一会话的两个窗口、不同 Profile 下同名会话、重放、错端、停用、断开与取消。未启动完整 Hermes 服务，也未验证网络鉴权、模型视觉能力或实际窗口操作。
 
@@ -62,4 +69,6 @@ uv run --no-project probe.py --hermes 'C:\src\hermes-agent' --exe 'C:\src\LiteCU
 3. `authorized(profile, session, tool)` 由客户端读取现有的本地授权和当前发起回合状态，缺省拒绝。外部参数不能选择客户端、可执行文件或授权。切换会话或 Profile、撤销授权、停用、回合结束、断线时宿主应调用 `await bridge.close()` 并丢弃实例。重连需重新声明身份。Python 验证程序使用独立授权数据。
 4. 插件通过 `ctx.turn_client()` 和 `ctx.session_viewers()` 筛选唯一发起端，缺失或重复时拒绝。每条连接以临时 X25519 公钥编码为名称。每次调用用独立密钥和 AES-GCM 封装参数与结果，绑定会话和双方公钥。其他窗口只收到路由信息与密文，返回 `4404` 后网关继续询问。错误、超时、断线不重试。客户端名称可自报，不能证明回合身份。仍需信任已认证的网关，并在本地核验当前回合和设备权限。共享会话中的最终工具输出遵循 Hermes 自身的可见性规则。
 
-一次只允许一个在途请求。客户端超时 20 秒，插件超时 25 秒，MCP 请求上限 128 KiB、响应上限 4 MiB，每条连接最多 4096 次调用。取消按请求 ID 发给 MCP，随后关闭标准输入并回收进程。取消不能撤销已发生的操作。图像仅支持单个 PNG，未实现模型能力探测、缩放或历史预算管理。
+Windows 客户端按顺序执行输入。执行期间可以用 `litecua_windows`、`litecua_status`、`litecua_capture` 查看进度。带有 `preview_only` 的截图只能用于观察。输入前请先获取新的 revision。
+
+长批次可在 `litecua_act_sequence` 设置 `background: true`。收到 `task_id` 后用 `litecua_task` 查询、等待、暂停、继续或取消。同一轮对话内可用 `notify_on_complete: true` 接收完成提醒。结束会话或主动停止会释放控制权。取消不会撤销已完成的操作。

@@ -17,7 +17,8 @@ const CONTENT: &str = include_str!("../skills/lite-desktop-control/SKILL.md");
 
 // Recognize only exact revisions whose guidance is included in CONTENT.
 // The second 2.0.0 variant adds screenshot coordinates and draft verification.
-const BUNDLED: [&str; 23] = [
+const BUNDLED: [&str; 24] = [
+    "af0729e6af0be3e4a3e346abc5725d6e842a4937ec818cbffc23530723672f2e",
     "4a183099bc07301be20023921a8a697a4d1319769c306b4bf695b60625dc3d2a",
     "8f7076f275269bfbe978ff3011981a83d192a94fad3007f97d8ac529f92b46cf",
     "1a72b3ddebbea372716a8c9750ff903e7a733d84dbc848b02065a1f46c11681a",
@@ -168,6 +169,7 @@ impl Desktop {
     }
 
     pub(super) fn sync_profile_skill(&mut self, profile: &str, cx: &mut Context<Self>) {
+        self.ensure_desktop_relay(profile,cx);
         self.begin_sync(profile, false, cx);
     }
     fn begin_sync(&mut self, profile: &str, manual: bool, cx: &mut Context<Self>) {
@@ -239,7 +241,12 @@ impl Desktop {
                 cx.background_executor()
                     .timer(Duration::from_secs(31))
                     .await;
-                let _ = view.update(cx, |this, cx| this.sync_work_skill(cx));
+                let _ = view.update(cx, |this, cx| {
+                    if this.device.skills.0.get(&profile)
+                        .is_some_and(|e| e.finished.same_channel(&signal.subscribe())) {
+                        this.begin_sync(&profile, false, cx);
+                    }
+                });
             }
         })
         .detach();

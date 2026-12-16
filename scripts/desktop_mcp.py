@@ -20,10 +20,14 @@ def deploy(request):
                               stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace").stdout.strip()
 
     config = Path(call("config", "path").splitlines()[-1])
-    if not config.is_absolute() or not config.is_file() or config.name != "config.yaml":
+    if not config.is_absolute() or not config.parent.is_dir() or config.name != "config.yaml":
         raise RuntimeError("profile unavailable")
     if profile != "default" and config.parent.name != profile:
         raise RuntimeError("profile mismatch")
+    if request["action"] == "ensure":
+        if (config.parent / "plugins" / "litecua_relay").exists():
+            return "present"
+        request = {**request, "action": "install"}
     base = config.parent / "plugins"
     base.mkdir(mode=0o700, exist_ok=True)
     folder = base / "litecua_relay"

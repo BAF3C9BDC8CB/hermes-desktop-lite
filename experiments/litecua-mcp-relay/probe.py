@@ -75,7 +75,7 @@ async def check_window(args, routing):
     register(ctx)
     viewer = Viewer(ctx, NativeMCP(args.exe), {"start","use_window","act","capture","finish"}, routing)
     with tempfile.TemporaryDirectory() as folder:
-        app = subprocess.Popen([str(path), folder, "--topmost"], creationflags=subprocess.CREATE_NO_WINDOW)
+        app = subprocess.Popen([str(path), folder, "--primary", "--topmost"], creationflags=subprocess.CREATE_NO_WINDOW)
         try:
             state = Path(folder) / "state.json"
             async with asyncio.timeout(8):
@@ -99,7 +99,7 @@ async def check_window(args, routing):
             assert app.poll() is None
             result = json.loads(await ctx.call(viewer, "act", {"action":"click", "window":window,
                               "revision":revision, "x":85, "y":170}))
-            assert result["ok"]
+            assert result["ok"], result.get("code", result.get("error", "click failed"))
             again = await ctx.call(viewer, "capture", {"window":window})
             assert verify_picture(again) != revision
             final = json.loads(state.read_text(encoding="utf-8-sig"))
@@ -123,7 +123,7 @@ async def probe(args):
     assert not ctx.tools
     ctx.enabled = True
     register(ctx)
-    assert len(ctx.tools) == len(catalog()) + 3 == 15
+    assert len(ctx.tools) == len(catalog()) + 3 and "litecua_task" in ctx.tools
     other = Context("profile-two", "chat")
     other.enabled = True
     register(other)
@@ -139,10 +139,10 @@ async def probe(args):
         assert not first.frames and not native.frames
         status = json.loads(await ctx.call(native, "status"))
         assert status.get("ok") is True, status.get("error", "native status failed")
-        assert len(native.bridge.mcp.names) == 12
+        assert set(native.bridge.mcp.names) == {tool["name"] for tool in catalog()}
         assert first.declined == 1 and first.bridge.mcp.process is None and not foreign.frames
         assert "status" not in json.dumps(first.frames)
-        print("PASS  real LiteCUA stdio initialize / tools/list (12) / tools/call status")
+        print("PASS  real LiteCUA stdio initialize / tools/list / tools/call status")
         print("PASS  disabled, missing origin, duplicate labels, viewer 4404 and profile isolation")
         picture = await ctx.call(first, "capture", {"window": 1})
         assert picture["_multimodal"] and picture["content"][1]["image_url"]["url"] == "data:image/png;base64," + PIXEL

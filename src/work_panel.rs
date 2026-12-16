@@ -295,7 +295,7 @@ impl Desktop {
                         Event::Hide => work.show_preview = false,
                         Event::Bounds(rect) => work.preview_bounds = Some(rect),
                         Event::Status(s) => {
-                            if s["code"] == "waiting" {
+                            if s["code"] == "waiting" || s["code"] == "worker_busy" {
                                 return true;
                             }
                             if !work.busy && !work.unavailable && work.status == s {
@@ -303,12 +303,10 @@ impl Desktop {
                                 return true;
                             }
                             if s["ok"] == false {
-                                if work.running && s["code"] == "workspace_busy" {
-                                    let owner = work.owner.clone();
-                                    this.device.release_control(&owner);
-                                    this.device.close_workspace();
-                                    cx.notify();
-                                    return false;
+                                if s["code"] == "workspace_busy" {
+                                    // A different owner can subsequently go idle. That is
+                                    // not a stop acknowledgement for this turn.
+                                    work.running = false;
                                 }
                                 work.unavailable = true;
                                 work.status = s.clone();
@@ -441,7 +439,7 @@ impl Desktop {
         let paused = w.paused;
         let showing = w.show_preview;
         let mut seen = std::collections::HashSet::new();
-        let apps = w.status["windows"]
+        let mut apps = w.status["windows"]
             .as_array()
             .into_iter()
             .flatten()
@@ -449,6 +447,13 @@ impl Desktop {
             .filter(|name| !name.is_empty() && seen.insert(name.to_ascii_lowercase()))
             .collect::<Vec<_>>()
             .join(" · ");
+        let task = &w.status["task"];
+        if let (Some(done), Some(total)) = (task["completed"].as_u64(), task["total"].as_u64())
+            && total > 1
+            && matches!(task["state"].as_str(), Some("running" | "pausing" | "paused" | "cancelling"))
+        {
+            apps = format!("{done}/{total}  {apps}");
+        }
         let same_chat = self.selected.as_ref().is_some_and(|key| {
             key == &w.owner
                 || self.aliases.get(&w.owner) == Some(key)

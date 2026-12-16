@@ -4,7 +4,10 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{collections::HashMap, process::Stdio};
 use tokio::io::AsyncWriteExt;
 
-pub(super) const VERSION: &str = "0.4.1";
+#[path = "mcp_setup.rs"]
+pub(in crate::app) mod setup;
+
+pub(super) const VERSION: &str = "0.5.1";
 pub(super) fn outdated(version: &str) -> bool {
     let parse = |s: &str| {
         s.split('.')
@@ -32,22 +35,50 @@ fn program(profile: &str, action: &str, cli: Option<std::path::PathBuf>) -> Stri
     format!("{INSTALL}\nimport base64\nprint(deploy(json.loads(base64.b64decode('{data}'))))\n")
 }
 
+// Prefer the environment that owns the selected CLI. A desktop app may not
+// inherit an activated shell, and a PATH entry can be a Python store shim.
+fn installer_python(cli: &std::path::Path) -> std::path::PathBuf {
+    let python = if cfg!(windows) { "python.exe" } else { "python3" };
+    let Some(bin) = cli.parent() else { return python.into() };
+    if let Some(root) = bin.parent()
+        && root.join("pyvenv.cfg").is_file() && bin.join(python).is_file()
+    {
+        return bin.join(python);
+    }
+    #[cfg(windows)]
+    if let Some(home) = dirs::data_local_dir().map(|p| p.join("hermes"))
+        && bin == home.join("bin")
+    {
+        for env in [".venv", "venv"] {
+            let path = home.join("hermes-agent").join(env).join("Scripts").join(python);
+            if path.is_file() {
+                return path;
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir(home.join("tools"))
+            && let Some(path) = entries.flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("python-3."))
+                .map(|e| e.path().join(python))
+                .filter(|p| p.is_file())
+                .max()
+        {
+            return path;
+        }
+    }
+    python.into()
+}
+
 async fn deploy(scope: Scope, action: &'static str) -> Result<bool> {
-    let local = scope.gateway.is_local();
-    let mut cmd = if let Some(target) = scope.gateway.ssh_target() {
-        target.relay_installer()
+    let (mut cmd, cli) = if let Some(target) = scope.gateway.ssh_target() {
+        (target.relay_installer(), None)
     } else {
-        ensure!(local, "Requires a local or SSH gateway");
-        let mut c = tokio::process::Command::new(if cfg!(windows) { "python" } else { "python3" });
+        ensure!(scope.gateway.is_local(), "Requires a local or SSH gateway");
+        let cli = crate::local_gateway::hermes_command().context("Hermes CLI")?;
+        let mut c = tokio::process::Command::new(installer_python(&cli));
         #[cfg(windows)]
         c.creation_flags(0x08000000);
-        c.arg("-");
-        c
-    };
-    let cli = if local {
-        Some(crate::local_gateway::hermes_command().context("Hermes CLI")?)
-    } else {
-        None
+        c.args(["-I", "-X", "utf8", "-"]);
+        (c, Some(cli))
     };
     let mut child = cmd
         .stdin(Stdio::piped())
@@ -63,11 +94,20 @@ async fn deploy(scope: Scope, action: &'static str) -> Result<bool> {
         .await?;
     let result = child.wait_with_output().await?;
     ensure!(result.status.success(), "Installer failed");
+    let state = String::from_utf8_lossy(&result.stdout);
+    ensure!(
+        matches!(
+            state.trim(),
+            "ready" | "installed" | "reload_required" | "removed"
+        ),
+        "Installer did not activate the plugin"
+    );
     Ok(String::from_utf8_lossy(&result.stdout).trim() == "reload_required")
 }
 
 #[derive(Default)]
 pub(in crate::app) struct Capabilities {
+    pub setup: setup::Setup,
     pub enabled: bool,
     pub native: bool,
     pub peers: Vec<String>,
@@ -97,6 +137,9 @@ impl Desktop {
             cap.peers.clear();
             cap.transit = None;
             cap.checked.remove(&profile);
+        }
+        if cap.setup.state(&profile) == Some(setup::State::Disabled) {
+            return;
         }
         if cap
             .checked
@@ -141,32 +184,8 @@ impl Desktop {
         };
         let r = &frame["result"];
         let version = r["version"].as_str().unwrap_or_default().to_string();
-        let changed = cap
-            .versions
-            .insert(profile.clone(), version.clone())
-            .as_ref()
-            != Some(&version);
-        // Only update previously opted-in managed copies; a disabled plugin never answers.
-        let older = outdated(&version);
-        if changed
-            && older
-            && r["protocol"] == 1
-            && let Some(g) = self
-                .gateway
-                .clone()
-                .filter(|g| g.is_local() || g.ssh_target().is_some())
-        {
-            let scope = Scope {
-                local: true,
-                gateway: g,
-                profile: profile.clone(),
-            };
-            self.runtime.spawn(async move {
-                let _ =
-                    tokio::time::timeout(Duration::from_secs(180), deploy(scope, "update")).await;
-            });
-        }
-        if profile != self.active_profile() {
+        cap.versions.insert(profile.clone(), version);
+        if cap.setup.state(&profile) == Some(setup::State::Disabled) || profile != self.active_profile() {
             return;
         }
         let cap = &mut self.device.capabilities;
@@ -199,6 +218,9 @@ impl Desktop {
         let Some(scope) = panel.scope.clone() else {
             return;
         };
+        let host_key = scope.gateway.device_key().to_string();
+        let profile = scope.profile.clone();
+        self.device.capabilities.setup.invalidate(&profile);
         let jobs = self.runtime.clone();
         panel.notice = Some(tr("正在管理桌面 MCP 插件…").into());
         let job = cx.spawn_in(window, async move |view, cx| {
@@ -208,6 +230,27 @@ impl Desktop {
                 })
                 .await;
             let _ = view.update_in(cx, |this, w, cx| {
+                if this
+                    .gateway
+                    .as_ref()
+                    .is_none_or(|g| g.device_key() != host_key)
+                {
+                    return;
+                }
+                if matches!(result, Ok(Ok(Ok(_)))) {
+                    let set = this
+                        .settings
+                        .desktop_relay_disabled
+                        .entry(host_key)
+                        .or_default();
+                    if action == "remove" {
+                        set.insert(profile.clone());
+                    } else {
+                        set.remove(&profile);
+                    }
+                    this.persist(cx);
+                }
+                this.device.capabilities.setup.invalidate(&profile);
                 let panel = &mut this.settings_view.mcp;
                 panel.job = None;
                 panel.notice = Some(

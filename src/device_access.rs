@@ -330,7 +330,7 @@ impl Desktop {
         let detail = format!(
             "{}\n\n{}",
             endpoint,
-            tr("总是允许后，此网关可以访问本机文件、运行命令和控制屏幕。")
+            tr("允许电脑使用后，Lite 会为网关档案自动配置桌面 MCP 插件。选择「总是允许」后，网关可访问本机文件、运行命令和控制屏幕。")
         );
         let prompt = device_dialog(
             window,

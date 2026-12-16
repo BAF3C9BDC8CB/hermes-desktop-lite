@@ -28,6 +28,7 @@ Hermes Lite 是连接自建 Hermes 网关的第三方客户端，提供桌面端
 - **主题**：内置 13 套主题，其中 9 套带实时动画。支持由 AI 设计新主题，详见[动态主题](#动态主题)
 - **桌面宠物**：内置桌面宠物「小可酱」，由独立的 Hermes 会话驱动，详见[桌面宠物养成](#桌面宠物养成)
 - **[Windows 工作屏](work-screen/README.md)** 让 Hermes 在副屏操作已打开的应用，你可以继续使用主屏。
+- **[桌面 MCP](experiments/litecua-mcp-relay/README.md)** 在「设置 → MCP → 这台电脑」添加本机工具。开启电脑使用后，Lite 会为支持的网关档案自动配置桥接插件，包括新建的档案。
 - **跨平台**：桌面端支持 Windows、macOS、Linux，移动端支持 Android、iOS
 
 问题反馈与功能建议请提交 [Issue](https://github.com/hejuntt1014/hermes-desktop-lite/issues)。
