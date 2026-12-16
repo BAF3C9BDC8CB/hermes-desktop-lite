@@ -200,7 +200,6 @@ impl Desktop {
                 panel.notice = None;
             }
             Ok(Reply::Toggled) => {
-                #[cfg(windows)]
                 if key=="lite-desktop-control" {
                     self.device.skills.invalidate(&panel.profile);
                 }

@@ -533,9 +533,9 @@ impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.schedule_cache_tick(cx);
         self.sync_mcp_scope(window, cx);
+        self.announce_desktop(cx);
         self.sync_provider_scope(window, cx);
         self.sync_skills_scope(window, cx);
-        #[cfg(windows)]
         self.sync_work_skill(cx);
         self.sync_toolsets_scope(window, cx);
         self.sync_messaging_scope(window, cx);
@@ -583,7 +583,10 @@ impl Render for Desktop {
         });
         let pet_layer = (showing_chat && !self.control_panel_open()).then(|| self.pane_pet.clone());
         #[cfg(windows)]
-        let work_panel = self.work_panel(window, cx);
+        let work_panel = match (self.control_status(cx), self.work_panel(window, cx)) {
+            (Some(status), Some(panel)) => Some(div().flex_none().flex().flex_col().child(status).child(panel)),
+            (status, panel) => status.or(panel),
+        };
         #[cfg(not(windows))]
         let work_panel: Option<Div> = None;
         let snow_on = |surface| winter.then(|| crate::ambience::anchor(surface));

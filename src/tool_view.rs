@@ -377,6 +377,29 @@ fn badge(value: impl Into<SharedString>, error: bool) -> Div {
 }
 
 fn tool_title(tool: &Tool) -> SharedString {
+    if tool.name.as_ref() == "tool_call"
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(tool.args.as_ref())
+    {
+        let calls = v["calls"].as_array().map(Vec::as_slice).unwrap_or(std::slice::from_ref(&v));
+        let mut labels = Vec::new();
+        for item in calls {
+            let Some(name) = ["name", "tool", "tool_name"].iter().find_map(|k| item[*k].as_str())
+                .filter(|s| s.starts_with("litecua_") || s.starts_with("desktop_mcp_"))
+            else { break };
+            let arguments = &item["arguments"];
+            let label = if name == "desktop_mcp_call"
+                && let (Some(server), Some(method)) = (arguments["server"].as_str(), arguments["tool"].as_str())
+            {
+                format!("{server} · {method}")
+            } else {
+                name.to_owned()
+            };
+            labels.push(label);
+        }
+        if !labels.is_empty() && labels.len() == calls.len() {
+            return labels.join(" / ").into();
+        }
+    }
     let label = match tool.name.as_ref() {
         "terminal" | "execute_code" if tool.done => tr("已运行"),
         "terminal" | "execute_code" => tr("正在运行"),

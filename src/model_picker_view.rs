@@ -383,9 +383,11 @@ impl Desktop {
             })
             .or_else(|| self.profile_model(self.active_profile()))
             .or_else(|| {
-                (self.active_profile() == self.profiles.serving)
-                    .then(|| self.model_controls.defaults.model.clone())
-                    .flatten()
+                self.model_controls
+                    .defaults
+                    .get(self.active_profile())?
+                    .model
+                    .clone()
             })
     }
 
@@ -401,44 +403,67 @@ impl Desktop {
             .and_then(|workspace| workspace.draft_launch.get(&self.key()))
             .and_then(|launch| launch.speed.as_deref())
             .or_else(|| {
-                (self.active_profile() == self.profiles.serving)
-                    .then_some(self.model_controls.defaults.speed.as_deref())
-                    .flatten()
+                self.model_controls
+                    .defaults
+                    .get(self.active_profile())?
+                    .speed
+                    .as_deref()
             })
             .map_or("", speed_word)
     }
 
-    fn shown_effort(&self) -> (Option<String>, Option<String>) {
-        if let Some(session) = self
+    fn default_effort(&self) -> &str {
+        self.model_controls
+            .defaults
+            .get(self.active_profile())
+            .and_then(|defaults| defaults.effort.as_deref())
+            .filter(|value| !value.is_empty())
+            .unwrap_or("medium")
+    }
+
+    fn shown_effort(&self, model: Option<&ModelChoice>) -> (Option<String>, Option<String>) {
+        let Some(model) = model else {
+            return (None, None);
+        };
+        if self.menu_catalog().is_some_and(|catalog| {
+            catalog
+                .models
+                .iter()
+                .any(|entry| entry.reasoning == Some(false) && entry.matches(model))
+        }) {
+            return (None, None);
+        }
+        let (effort, wire) = if let Some(session) = self
             .selected
             .as_ref()
             .and_then(|key| self.sessions.get(key))
         {
-            return (
+            (
                 session
                     .next_effort
                     .clone()
                     .or_else(|| (!session.effort.is_empty()).then(|| session.effort.to_string())),
                 (session.next_effort.is_none() && !session.effort_on_wire.is_empty())
                     .then(|| session.effort_on_wire.to_string()),
-            );
-        }
-        (
-            self.workspace()
-                .and_then(|workspace| workspace.draft_launch.get(&self.key()))
-                .and_then(|launch| launch.effort.clone())
-                .or_else(|| {
-                    (self.active_profile() == self.profiles.serving)
-                        .then(|| self.model_controls.defaults.effort.clone())
-                        .flatten()
-                }),
-            None,
-        )
+            )
+        } else {
+            (
+                self.workspace()
+                    .and_then(|workspace| workspace.draft_launch.get(&self.key()))
+                    .and_then(|launch| launch.effort.clone()),
+                None,
+            )
+        };
+        let current = effort
+            .filter(|value| !value.is_empty())
+            .or_else(|| wire.clone())
+            .unwrap_or_else(|| self.default_effort().to_owned());
+        (Some(current), wire)
     }
 
     pub(super) fn model_pills(&self, enabled: bool, cx: &mut Context<Self>) -> Div {
         let model = self.shown_model();
-        let (effort, wire) = self.shown_effort();
+        let (effort, wire) = self.shown_effort(model.as_ref());
         let effort_label = effort
             .as_deref()
             .map(|effort| {
@@ -617,7 +642,7 @@ impl Desktop {
         let query = search.read(cx).value().trim().to_lowercase();
         let tokens: Vec<_> = query.split_whitespace().collect();
         let active = self.shown_model();
-        let (effort, _) = self.shown_effort();
+        let (effort, _) = self.shown_effort(active.as_ref());
         let speed = self.shown_speed();
         let mut rows = Vec::new();
         let mut pinned = Vec::new();
@@ -741,17 +766,11 @@ impl Desktop {
         let choice = entry.map_or_else(|| model.clone(), |entry| entry.choice.clone());
         let preference = self.model_preference(&choice);
         let (effort, wire) = if is_active {
-            self.shown_effort()
+            self.shown_effort(Some(model))
         } else {
             (preference.effort, None)
         };
-        let default_effort = self
-            .model_controls
-            .defaults
-            .effort
-            .as_deref()
-            .filter(|effort| *effort != "none")
-            .unwrap_or("medium");
+        let default_effort = self.default_effort();
         let current_effort = effort.as_deref().unwrap_or(default_effort);
         let speed = if is_active {
             self.shown_speed()
@@ -773,7 +792,11 @@ impl Desktop {
             panel = panel.child(section_title(tr("选项")));
             if thinking_toggle {
                 let enable_effort = if current_effort == "none" {
-                    default_effort
+                    if default_effort == "none" {
+                        "medium"
+                    } else {
+                        default_effort
+                    }
                 } else {
                     current_effort
                 }

@@ -5,6 +5,8 @@ use crate::app::{
     busy_input::{self, BusyInputMode, Correction},
 };
 use crate::local_events::{Pipe, Request, error};
+use crate::settings::StagedImage;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::VecDeque, path::PathBuf};
@@ -40,6 +42,12 @@ struct Event {
     id: String,
     hash: [u8; 32],
     data: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    jpeg: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    picture: Option<StagedImage>,
+    #[serde(default)]
+    image_unavailable: bool,
     accepted: bool,
     #[serde(default)]
     uncertain: bool,
@@ -99,6 +107,39 @@ impl Inbox {
         }
         self.inbox.retain(|e| e.channel != id);
     }
+    fn add_pictures(&self, params: &mut Value, text_only: bool) {
+        // The correction RPCs only accept text. Give them a gateway-side image
+        // reference immediately, without delaying an urgent correction to the next turn.
+        let mut text = params["text"].as_str().unwrap().to_owned();
+        let mut attachments = Vec::new();
+        for id in &self.batch {
+            let Some(event) = self.inbox.iter().find(|e| e.id == *id && e.data.is_some()) else {
+                continue;
+            };
+            if let Some(picture) = &event.picture {
+                if text_only {
+                    text.push_str(&format!(
+                        "\n{id}: Inspect the event snapshot with vision_analyze: {}",
+                        picture.path
+                    ));
+                } else {
+                    attachments.push(picture);
+                    text.push_str(&format!(
+                        "\nImage {} belongs to event {id}.",
+                        attachments.len()
+                    ));
+                }
+            } else if event.image_unavailable {
+                text.push_str(&format!(
+                    "\n{id}: Snapshot unavailable. Inspect the current chat."
+                ));
+            }
+        }
+        params["text"] = json!(text);
+        if !attachments.is_empty() {
+            params["attachments"] = json!(attachments);
+        }
+    }
     fn prepare(&mut self) {
         if !self.batch.is_empty() {
             return;
@@ -152,7 +193,7 @@ impl Inbox {
         let key = field(body, "key");
         match op {
             "capabilities" => {
-                json!({"ok":true,"version":2,"local_events":true,"max_bytes":32768,"scope":"session","python":"lite-event python","durable_queue":true,"batch_max":8,"expiry":"unix_seconds"})
+                json!({"ok":true,"version":2,"local_events":true,"max_bytes":32768,"image_jpeg":262144,"scope":"session","python":"lite-event python","durable_queue":true,"batch_max":8,"expiry":"unix_seconds"})
             }
             "list" | "status" => json!({"ok":true,"channels":self.channels,"expires":self.expires,
             "pending":self.inbox.iter().filter(|e|e.data.is_some()).map(|e|json!({"id":e.id,"channel":e.channel,"accepted":e.accepted,"uncertain":e.uncertain})).collect::<Vec<_>>()}),
@@ -195,6 +236,8 @@ impl Inbox {
                 };
                 if op == "ack" {
                     event.data = None;
+                    event.jpeg = None;
+                    event.picture = None;
                     event.uncertain = false;
                     event.accepted = true;
                     if self.batch.contains(&event.id)
@@ -240,7 +283,31 @@ impl Inbox {
                 {
                     self.inbox.remove(i);
                 }
+                let jpeg = body
+                    .get("image_jpeg")
+                    .and_then(Value::as_str)
+                    .filter(|s| {
+                        s.len() <= 349528
+                            && self
+                                .inbox
+                                .iter()
+                                .filter_map(|e| e.jpeg.as_ref())
+                                .map(String::len)
+                                .sum::<usize>()
+                                + s.len()
+                                <= 3 * 1024 * 1024
+                            && STANDARD.decode(s).is_ok_and(|b| {
+                                b.len() <= 262144
+                                    && b.starts_with(&[0xff, 0xd8, 0xff])
+                                    && b.ends_with(&[0xff, 0xd9])
+                            })
+                    })
+                    .map(str::to_owned);
                 self.inbox.push_back(Event {
+                    image_unavailable: body.get("image_jpeg").is_some_and(|v| !v.is_null())
+                        && jpeg.is_none(),
+                    jpeg,
+                    picture: None,
                     id: id.clone(),
                     channel: channel.into(),
                     hash,
@@ -663,6 +730,89 @@ impl Desktop {
             })
             .collect()
     }
+    fn upload_event_pictures(&mut self, sid: &str, cx: &mut Context<Self>) -> bool {
+        let Some(gateway) = self.gateway.clone() else {
+            return false;
+        };
+        let b = self.events.bindings.get_mut(sid).unwrap();
+        let inbox = &b.snapshot.inbox;
+        let Some(first) = inbox.inbox.iter().find(|e| e.queued()) else {
+            return false;
+        };
+        let images: Vec<_> = inbox
+            .inbox
+            .iter()
+            .filter(|e| e.queued() && e.channel == first.channel)
+            .take(8)
+            .filter_map(|e| Some((e.id.clone(), e.jpeg.clone()?)))
+            .collect();
+        if images.is_empty() {
+            return false;
+        }
+        let sid = sid.to_owned();
+        let epoch = self.device.epoch;
+        let profile = b.snapshot.profile.clone();
+        let ticket = Uuid::new_v4();
+        b.resolving = Some(ticket);
+        let task = self.runtime.spawn(async move {
+            let mut jobs = tokio::task::JoinSet::new();
+            for (id, raw) in images {
+                let gateway = gateway.clone();
+                let profile = profile.clone();
+                jobs.spawn(async move {
+                    let name = format!("{id}.jpg");
+                    let url = format!("data:image/jpeg;base64,{raw}");
+                    let picture = tokio::time::timeout(
+                        Duration::from_secs(8),
+                        crate::media::upload_chat_image(&gateway, &profile, &name, &url, None),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                    (id, picture)
+                });
+            }
+            let mut results = Vec::new();
+            while let Some(Ok(result)) = jobs.join_next().await {
+                results.push(result);
+            }
+            results
+        });
+        cx.spawn(async move |view, cx| {
+            let results = task.await.unwrap_or_default();
+            let _ = view.update(cx, |this, cx| {
+                let Some(b) = this.events.bindings.get_mut(&sid) else {
+                    return;
+                };
+                if b.resolving != Some(ticket) {
+                    return;
+                }
+                b.resolving = None;
+                if this.device.epoch != epoch {
+                    return;
+                }
+                for (id, picture) in results {
+                    if let Some(event) = b
+                        .snapshot
+                        .inbox
+                        .inbox
+                        .iter_mut()
+                        .find(|e| e.id == id && e.queued() && e.jpeg.is_some())
+                    {
+                        event.image_unavailable = picture.is_none();
+                        event.picture = picture;
+                        event.jpeg = None;
+                    }
+                }
+                if b.commit() {
+                    this.pump_events(&sid, cx);
+                }
+            });
+        })
+        .detach();
+        true
+    }
+
     fn pump_events(&mut self, sid: &str, cx: &mut Context<Self>) {
         let Some(b) = self.events.bindings.get_mut(sid) else {
             return;
@@ -679,7 +829,7 @@ impl Desktop {
         {
             return;
         }
-        if !self.event_can_send(sid) {
+        if !self.event_can_send(sid) || self.upload_event_pictures(sid, cx) {
             return;
         }
         let b = self.events.bindings.get_mut(sid).unwrap();
@@ -771,6 +921,7 @@ impl Desktop {
         let correction = route
             .filter(|_| !queue_retry)
             .and_then(|(generation, mode)| mode.correction(s, sid, generation));
+        inbox.add_pictures(&mut params, correction.is_some() || !self.canonical);
         if let Some(method) = correction {
             params.as_object_mut().unwrap().remove("submission_id");
             params["execution_generation"] = json!(s.generation);
@@ -872,6 +1023,36 @@ mod tests {
     }
     fn offer(inbox: &mut Inbox, ch: &str, i: usize) -> Value {
         inbox.handle(&json!({"op":"emit","channel":ch,"key":i.to_string(),"data":{"body":"PRIVATE_EVENT","i":i},"session_id":"other"}))
+    }
+    #[test]
+    fn pictures_follow_event_identity_and_do_not_leak_into_event_text() {
+        let (mut inbox, ch) = fixture();
+        let data = json!({"kind":"order"});
+        let id = inbox.handle(
+            &json!({"op":"emit","channel":ch,"key":"photo","data":data,"image_jpeg":"/9j/2Q=="}),
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        inbox.prepare();
+        let event = inbox.inbox.front_mut().unwrap();
+        assert_eq!(event.jpeg.take().as_deref(), Some("/9j/2Q=="));
+        event.picture = Some(StagedImage {
+            path: "/tmp/e.jpg".into(),
+            mime: "image/jpeg".into(),
+        });
+        let mut prompt = wake("a", "s", &inbox.batch);
+        inbox.add_pictures(&mut prompt, false);
+        assert_eq!(prompt["attachments"][0]["path"], "/tmp/e.jpg");
+        assert_eq!(inbox.handle(&json!({"op":"read","id":id}))["data"], data);
+        let mut steer = wake("a", "s", &inbox.batch);
+        inbox.add_pictures(&mut steer, true);
+        assert!(
+            steer.get("attachments").is_none()
+                && steer["text"].as_str().unwrap().contains("/tmp/e.jpg")
+        );
+        inbox.handle(&json!({"op":"ack","id":id}));
+        assert!(inbox.inbox.front().unwrap().picture.is_none());
     }
     #[test]
     fn offline_batches_are_bounded_idempotent_and_scoped() {

@@ -1,5 +1,5 @@
 # PowerShell 7. Run on Windows with a built Lite client. Only -Virtual starts the IDD.
-param([switch]$Virtual, [string]$Lite, [switch]$SystemDpi, [switch]$WindowsPipe,
+param([switch]$Virtual, [string]$Lite, [switch]$SystemDpi, [switch]$WindowsPipe, [string]$Engine,
     [ValidateSet('independent','shared')][string]$PointerMode)
 if ($Virtual -and $PointerMode) { throw 'Use an in-place fixture for foreground pointer tests.' }
 $ErrorActionPreference='Stop'
@@ -30,6 +30,7 @@ $shim=Join-Path $dir 'cua-driver'
 foreach($zip in 'windows-x64.zip','work-screen-x64.zip'){
     [IO.Compression.ZipFile]::ExtractToDirectory((Join-Path $root "assets\device\$zip"),$dir)
 }
+if ($Engine) { Copy-Item -LiteralPath $Engine -Destination $tool -Force }
 $source=[IO.File]::ReadAllText((Join-Path $root 'src\device_cua_windows.sh'))
 [IO.File]::WriteAllText($shim,$source.Replace([string][char]13,'').Replace('@bundle-id@',$id.Substring(0,16)))
 $env:LITE_GATEWAY_SHARED_POINTER=if($PointerMode -eq 'shared'){'1'}else{'0'}
@@ -79,6 +80,12 @@ try{
     Assert-Bridge ($viaPipe.ok -and $viaPipe.diagnostic.state -eq $check.state) 'accept UTF-8 BOM in piped requests'
     $available=Run-Local windows --app LiteControlFixture --titles
     Assert-Bridge ($available.windows.window -contains $hwnd -and !(Run-Local status).running -and $closed.WaitOne(0)) 'listing choices does not start a workspace'
+    if ($WindowsPipe) {
+        # Simulate a cached session after Lite restarted, before a new daemon is available.
+        $probe = & $bash --noprofile --norc -c 'exec 2>&1; "$@"' sh (Get-BashPath $shim) call list_windows '{}' --socket $socket
+        Assert-Bridge ($LASTEXITCODE -ne 0 -and $probe[0] -eq 'cua-driver daemon is not running.' -and
+            ($probe[-1] | ConvertFrom-Json).transport_closed) 'missing endpoint signals a recoverable discovery failure'
+    }
     $daemon=Start-Process -FilePath $bash -ArgumentList @('--noprofile','--norc',('"'+(Get-BashPath $shim)+'"'),'serve','--permission-mode','standard','--socket',$socket) -WindowStyle Hidden -PassThru
     for($i=0;$i -lt 16;$i++){
         & $bash --noprofile --norc (Get-BashPath $shim) status --socket $socket 2>$null | Out-Null
@@ -117,6 +124,12 @@ try{
     }
     $shot=Join-Path $env:TEMP "hermes-cua-shot-$($id.Substring(0,12)).png"
     if (!$Virtual) {
+        Push-Location $env:TEMP
+        try {
+            $short=Run-Driver get_window_state @{pid=$sample.Id;window_id=$hwnd;max_elements=1;max_depth=1;screenshot_out_file=(Split-Path -Leaf $shot)}
+            Assert-Bridge (!$short.isError -and ($short.screenshot_png_b64 -or (Test-Path -LiteralPath $shot))) 'gateway screenshot basename reaches native capture'
+            if (Test-Path -LiteralPath $shot) { Remove-Item -LiteralPath $shot }
+        } finally { Pop-Location }
         # Older gateways pass the declared Bash temp path inside the driver's JSON.
         $legacy=Run-Driver get_window_state @{pid=$sample.Id;window_id=$hwnd;tree_format='elements';screenshot_out_file=(Get-BashPath $shot)}
         Assert-Bridge (!$legacy.isError -and ($legacy.screenshot_png_b64 -or (Test-Path -LiteralPath $shot))) 'Bash temp destination reaches native screenshot driver'
@@ -307,6 +320,12 @@ try{
         Assert-Bridge ($blocked.isError -and $blocked.code -eq 'stale_observation') 'takeback invalidates coordinates after local resume'
         $reading=Run-Driver get_window_state @{pid=$sample.Id;window_id=$hwnd;include_screenshot=$false;tree_format='elements'}
         Assert-Bridge ($reading.elements.Count -gt 0 -and (Run-Local status).route -eq 'work') 'smart capture on work display'
+        $before = Get-Content -LiteralPath $state -Raw | ConvertFrom-Json
+        $bring = Run-Driver bring_to_front @{pid=$sample.Id;window_id=$hwnd}
+        $press = Run-Driver click @{pid=$sample.Id;window_id=$hwnd;x=130;y=164;delivery_mode='foreground'}
+        $after = Get-Content -LiteralPath $state -Raw | ConvertFrom-Json
+        Assert-Bridge ($bring.code -eq 'work_screen_only' -and $press.code -eq 'work_screen_only' -and
+            $before.activations -eq $after.activations -and $before.downs -eq $after.downs) 'smart mode rejects work-screen activation before changing focus'
         $null=Run-Local return-all
         $null=Run-Local start --virtual
         $moved=Run-Local move --pid $sample.Id --window $hwnd --display virtual
@@ -317,10 +336,13 @@ try{
     $env:LITE_CONTROL_SESSION="lite-$([Guid]::NewGuid().ToString('N'))"
     $next=[Threading.EventWaitHandle]::new($false,[Threading.EventResetMode]::ManualReset,"Local\HermesLite-End-$env:LITE_CONTROL_SESSION")
     try {
+        $env:LITE_CONTROL_MODE=if($Virtual){'work'}else{'smart'}
         $fresh=Run-Local start
         Assert-Bridge ($closed.WaitOne(1500)) 'window restoration may proceed after display cleanup'
-        Assert-Bridge ($fresh.running -and !$fresh.paused -and !$fresh.display_active -and !$fresh.windows.Count) 'fresh workspace per turn'
+        Assert-Bridge ($fresh.running -and !$fresh.paused -and !$fresh.windows.Count) 'fresh workspace per turn'
+        Assert-Bridge ($fresh.control_mode -eq $env:LITE_CONTROL_MODE -and $fresh.display_active -eq [bool]$Virtual) 'bare start follows the desktop policy'
         if($Virtual){
+            Assert-Bridge ($fresh.route -eq 'work' -and @($fresh.displays | Where-Object owned_virtual).Count -eq 1) 'work-only start owns an extended display'
             $final=Get-Content -LiteralPath $state -Raw | ConvertFrom-Json
             Assert-Bridge ($initial.x -eq $final.x -and $initial.y -eq $final.y) 'turn end restored target'
         }

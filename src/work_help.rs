@@ -91,7 +91,7 @@ impl Desktop {
         let Some(w) = self.device.work.as_mut() else {
             return;
         };
-        if w.closing || w.return_pending || !self.device.screen_turns.contains(&w.owner) {
+        if w.closing || w.return_pending || !self.device.control.owns(&w.owner) {
             return;
         }
         // Only mirror an outstanding question. Showing or closing the card must

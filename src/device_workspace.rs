@@ -75,7 +75,7 @@ pub(crate) async fn close_idle_display() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CMONITORS};
     // Windows 10 sometimes reattaches an empty virtual monitor at login.
     // The helper verifies ownership, layout, windows and the worker mutex.
-    if driver_installed() && unsafe { GetSystemMetrics(SM_CMONITORS) } > 1 {
+    if !cfg!(feature = "litedisplay") && driver_installed() && unsafe { GetSystemMetrics(SM_CMONITORS) } > 1 {
         let _ = driver_command("--close-idle-display").await;
     }
 }
@@ -181,11 +181,60 @@ pub(crate) struct Route {
     mode: ScreenMode,
 }
 
+/// Keep the same turn when a main-screen CLI client opens a work display.
+pub(crate) struct MainControl {
+    route: Route,
+    lifetime: Arc<Lifetime>,
+    observing: bool,
+}
+
+impl MainControl {
+    pub(crate) fn new(host: &Host, session: &str) -> Result<Self> {
+        let route = Route::new(host.control(), Uuid::new_v4(), session, ScreenMode::Main);
+        Self::for_route(route)
+    }
+
+    fn for_route(route: Route) -> Result<Self> {
+        let lifetime = Arc::new(Lifetime::new(&route.label)?);
+        Ok(Self {
+            route,
+            lifetime,
+            observing: false,
+        })
+    }
+
+    pub(crate) fn route(&self) -> Route {
+        self.route.clone()
+    }
+
+    pub(crate) fn observe_once(&mut self) -> Option<std::sync::Weak<Lifetime>> {
+        if self.observing {
+            return None;
+        }
+        self.observing = true;
+        Some(Arc::downgrade(&self.lifetime))
+    }
+
+    pub(crate) fn owns_display(&self, lifetime: &Arc<Lifetime>) -> bool {
+        Arc::ptr_eq(&self.lifetime, lifetime) && !lifetime.display_closed()
+    }
+
+    pub(crate) fn into_workspace(self) -> (Route, Arc<Lifetime>) {
+        (self.route, self.lifetime)
+    }
+}
+
+impl Drop for Lifetime {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
 impl Route {
-    pub(crate) fn new(host: &Host, epoch: Uuid, owner: &str, mode: ScreenMode) -> Self {
+    pub(crate) fn new(exe: PathBuf, epoch: Uuid, owner: &str, mode: ScreenMode) -> Self {
         Self {
             label: session_label(epoch, owner),
-            exe: host.control(),
+            exe,
             mode,
         }
     }
@@ -197,10 +246,10 @@ impl Route {
             .env("LITE_CONTROL_BIN", shell_path(&self.exe))
             .env(
                 "LITE_CONTROL_MODE",
-                if self.mode == ScreenMode::Work {
-                    "work"
-                } else {
-                    "smart"
+                match self.mode {
+                    ScreenMode::Work => "work",
+                    ScreenMode::Smart => "smart",
+                    ScreenMode::Main => "main",
                 },
             )
             .env("DOTNET_DISABLE_GUI_ERRORS", "1");
@@ -340,6 +389,39 @@ fn session_label(epoch: Uuid, owner: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn main_display_transfers_once_and_keeps_its_turn_alive() {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::{
+            Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+            System::Threading::{ResetEvent, WaitForSingleObject},
+        };
+        let main = || MainControl::for_route(Route {
+            label: session_label(Uuid::new_v4(), "chat"),
+            exe: PathBuf::new(),
+            mode: ScreenMode::Main,
+        }).unwrap();
+        let mut control = main();
+        let label = control.route().label;
+        let end = Lifetime::event(&label, "End", false).unwrap();
+        let closed = Lifetime::event(&label, "Closed", true).unwrap();
+        let observer = control.observe_once().unwrap();
+        assert!(control.observe_once().is_none());
+        let lifetime = observer.upgrade().unwrap();
+        assert!(!control.owns_display(&lifetime));
+        unsafe { ResetEvent(closed.as_raw_handle()) };
+        assert!(control.owns_display(&lifetime));
+        assert!(!main().owns_display(&lifetime));
+        drop(lifetime);
+        let (route, workspace) = control.into_workspace();
+        assert_eq!(route.label, label);
+        let state = || unsafe { WaitForSingleObject(end.as_raw_handle(), 0) };
+        assert_eq!(state(), WAIT_TIMEOUT);
+        drop(workspace);
+        assert_eq!(state(), WAIT_OBJECT_0);
+        assert!(observer.upgrade().is_none());
+    }
+
     #[test]
     fn ending_one_turn_does_not_end_the_next() {
         use std::os::windows::io::AsRawHandle;

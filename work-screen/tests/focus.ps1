@@ -1,4 +1,4 @@
-# Interactive opt-in: run.ps1 -Virtual -Focus. Use a normal pen recipient
+# Interactive opt-in: run.ps1 -Virtual -Focus. Use a normal drawing window
 # and a separate primary window to detect even momentary losses of focus.
 # -Pointer also samples the locator. Leave the mouse still on the primary.
 function Start-ProbeWindow([string]$name, [string]$options) {
@@ -32,7 +32,7 @@ try {
         $motion='M 52 175 '+('Q 170 225 365 152 L 52 175 '*3)
         $pen=Start-Process -FilePath $tool -WindowStyle Hidden -RedirectStandardOutput "$canvasDir\stroke.log" -PassThru -ArgumentList @('drag','--via','pen','--session',$session,'--window',$canvas.window,'--revision',$probe.revision,'--path',('"'+$motion+'"'))
         for($i=0;$i -lt 100 -and !$pen.HasExited;$i++){
-            if((Get-Content "$canvasDir\state.json" -Raw | ConvertFrom-Json).penMoves -gt 2){break}
+            if((Get-Content "$canvasDir\state.json" -Raw | ConvertFrom-Json).moves -gt 2){break}
             Start-Sleep -Milliseconds 50
         }
         Set-Content "$deskDir\sample-pointer" test
@@ -40,7 +40,7 @@ try {
             Start-Sleep -Milliseconds 950
             $midStroke=Get-Content "$deskDir\state.json" -Raw | ConvertFrom-Json
             $inkState=Get-Content "$canvasDir\state.json" -Raw | ConvertFrom-Json
-            Assert-Condition ($inkState.penDown -eq 1 -and $inkState.penUp -eq 0) 'sampling during a held pen contact'
+            Assert-Condition ($inkState.downs -eq 1 -and $inkState.ups -eq 0 -and !$inkState.penDown) 'sampling during an isolated drag'
             Assert-Condition ($midStroke.pointerSamples -ge 4 -and $midStroke.pointerVisible -eq $midStroke.pointerSamples) 'composited mouse locator is visible throughout contact'
         } finally {
             Remove-Item -LiteralPath "$deskDir\sample-pointer"
@@ -55,7 +55,7 @@ try {
     $mainState=Get-Content "$deskDir\state.json" -Raw | ConvertFrom-Json
     $canvasState=Get-Content "$canvasDir\state.json" -Raw | ConvertFrom-Json
     Assert-Condition ($front.window -eq $desk.window -and $mainState.deactivations -eq $desk.deactivations) 'primary keeps focus during contact and release'
-    Assert-Condition (!$canvas.noActivate -and !$canvasState.noActivate -and $canvasState.penDown -eq 2 -and $canvasState.penUp -eq 2 -and $canvasState.penMoves -gt 0) 'ordinary window receives pen gestures and recovers its activation style'
+    Assert-Condition (!$canvas.noActivate -and !$canvasState.noActivate -and $canvasState.downs -eq 2 -and $canvasState.ups -eq 2 -and $canvasState.moves -gt 0 -and !$canvasState.penDown) 'ordinary window receives isolated gestures and keeps its activation style'
     $null=Run-Tool release --window $canvas.window
     $restored=Get-Content "$canvasDir\state.json" -Raw | ConvertFrom-Json
     Assert-Condition ($restored.width -eq $canvas.width -and $restored.height -eq $canvas.height) 'fit restores original size'

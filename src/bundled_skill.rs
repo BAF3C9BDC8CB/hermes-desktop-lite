@@ -5,6 +5,8 @@ use reqwest::Method;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+#[path = "skill_merge.rs"]
+mod skill_merge;
 const ENDPOINT: &str = "api/skills/content";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +77,9 @@ async fn reconcile(
     let mut query = vec![("name", name.to_owned())];
     query.extend(scope.clone());
     let read = || gateway.api(Method::GET, ENDPOINT, &query, None);
+    let baseline = skill_merge::baseline(gateway, profile, name);
+    let bundled = content;
+    let mut next = content.to_owned();
     let method = match read().await {
         Ok(reply) => {
             let rows = gateway.api(Method::GET, "api/skills", &scope, None).await?;
@@ -93,11 +98,30 @@ async fn reconcile(
             let Some(raw) = reply["content"].as_str() else {
                 return Ok(Outcome::Preserved);
             };
-            if normalized(raw) == normalized(content) {
+            if normalized(raw) == normalized(bundled) {
+                if create {
+                    skill_merge::remember(baseline.as_ref(), bundled);
+                }
                 return Ok(Outcome::Ready);
             }
             if !known_old(raw) {
-                return Ok(Outcome::Customized);
+                if !create {
+                    return Ok(Outcome::Customized);
+                }
+                let Some(base) = baseline
+                    .as_ref()
+                    .and_then(|p| std::fs::read_to_string(p).ok())
+                else {
+                    return Ok(Outcome::Customized);
+                };
+                let Some(merged) = skill_merge::merge(&base, raw, bundled) else {
+                    return Ok(Outcome::Customized);
+                };
+                next = merged;
+                if normalized(&next) == normalized(raw) {
+                    skill_merge::remember(baseline.as_ref(), bundled);
+                    return Ok(Outcome::Ready);
+                }
             }
             if read().await?["content"] != reply["content"] {
                 return Ok(Outcome::Preserved);
@@ -119,7 +143,7 @@ async fn reconcile(
             method.clone(),
             url,
             &scope,
-            Some(json!({"name":name,"profile":profile,"content":content})),
+            Some(json!({"name":name,"profile":profile,"content":next})),
         )
         .await;
     if result.as_ref().is_err_and(missing_skill_api) {
@@ -133,8 +157,11 @@ async fn reconcile(
     ensure!(
         back["content"]
             .as_str()
-            .is_some_and(|raw| normalized(raw) == normalized(content)),
+            .is_some_and(|raw| normalized(raw) == normalized(&next)),
         "Skill verification failed"
     );
+    if create {
+        skill_merge::remember(baseline.as_ref(), bundled);
+    }
     Ok(Outcome::Ready)
 }

@@ -152,10 +152,14 @@ impl Desktop {
                 (left.name != serving, &left.name).cmp(&(right.name != serving, &right.name))
             });
             let _ = view.update_in(cx, |this, window, cx| {
-                #[cfg(windows)]
                 for old in &this.profiles.entries {
                     if !entries.iter().any(|p|p.name == old.name && p.path == old.path && p.skill_count == old.skill_count) {
                         this.device.skills.invalidate(&old.name);
+                        this.device.capabilities.checked.remove(&old.name);
+                        if !entries.iter().any(|p|p.name==old.name && p.path==old.path){
+                            this.device.relay.forget_profile(&old.name);
+                            if let Some(g)=&this.gateway {super::mcp_panel::local::retire(g,&old.name,None);}
+                        }
                     }
                 }
                 this.profiles.entries = entries;
@@ -436,9 +440,14 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.device.relay.forget_profile(old);
+        self.device.capabilities.checked.remove(old);
+        self.device.capabilities.versions.remove(old);
+        if let Some(g)=self.gateway.as_ref(){
+            super::mcp_panel::local::retire(g,old,new);
+        }
         let serving = self.profiles.serving.clone();
         let owns = |profile: &str| profile == old || (profile.is_empty() && old == serving);
-        #[cfg(windows)]
         self.device.skills.invalidate(old);
         #[cfg(windows)]
         self.events.forget(old);
@@ -458,6 +467,8 @@ impl Desktop {
         if let Some(name) = new {
             for id in sessions {
                 if let Some(session) = self.sessions.get_mut(&id).filter(|s| owns(&s.profile)) {
+                    #[cfg(windows)]
+                    self.device.end_screen_session(&session.runtime, &id);
                     session.profile = name.to_owned();
                     session.attached = false;
                     session.seq = 0;

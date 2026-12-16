@@ -26,6 +26,25 @@ fn path_entries() -> impl Iterator<Item = PathBuf> {
         .into_iter()
 }
 
+#[cfg(not(windows))]
+fn locate_driver(home: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let executable = |path: &PathBuf| path.metadata()
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+    let tools = env::var_os("HERMES_HOME").map(PathBuf::from)
+        .filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".hermes")).join("tools");
+    let binary = if cfg!(target_os = "macos") { "CuaDriver.app/Contents/MacOS/cua-driver" } else { "cua-driver" };
+    std::fs::read_dir(tools).into_iter().flatten().flatten().filter_map(|entry| {
+        let name = entry.file_name();
+        let version = name.to_str()?.strip_prefix("cua-driver-")?.split('-').next()?
+            .split('.').map(str::parse::<u32>).collect::<Result<Vec<_>, _>>().ok()?;
+        let file = entry.path().join(binary);
+        executable(&file).then_some((version, file))
+    }).max_by_key(|(v,_)| v.clone()).map(|(_,file)| file)
+    .or_else(|| path_entries().chain([home.join(".local/bin"), PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin")]).map(|dir| dir.join("cua-driver")).find(executable))
+}
+
 fn locate_shell() -> Option<PathBuf> {
     #[cfg(windows)]
     {
@@ -85,7 +104,7 @@ impl Host {
     pub fn detect(_independent_pointer: bool) -> Option<Self> {
         let home = dirs::home_dir()?;
         #[cfg(not(windows))]
-        let engine = None::<PathBuf>;
+        let engine = locate_driver(&home);
         #[cfg(windows)]
         let runtime_dir = crate::device_runtime::directory()?;
         #[cfg(windows)]
@@ -130,6 +149,19 @@ impl Host {
     }
 
     pub fn declaration(&self, id: &str, mode: &str) -> Value {
+        #[cfg(windows)]
+        let hostname = {
+            use windows_sys::Win32::System::SystemInformation::{ComputerNameNetBIOS, GetComputerNameExW};
+            // Launchers may supply a minimal environment. Use the OS identity in that case too.
+            let mut buf = [0_u16; 256];
+            let mut len = buf.len() as u32;
+            if unsafe { GetComputerNameExW(ComputerNameNetBIOS, buf.as_mut_ptr(), &mut len) } != 0 && len > 0 {
+                String::from_utf16_lossy(&buf[..len as usize])
+            } else {
+                env::var("COMPUTERNAME").unwrap_or_else(|_| "localhost".into())
+            }
+        };
+        #[cfg(not(windows))]
         let hostname = env::var("COMPUTERNAME")
             .or_else(|_| env::var("HOSTNAME"))
             .ok()
@@ -164,6 +196,7 @@ impl Host {
             "USER",
             "LOGNAME",
             "USERNAME",
+            "COMPUTERNAME",
             "USERPROFILE",
             "SYSTEMROOT",
             "WINDIR",

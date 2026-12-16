@@ -211,7 +211,6 @@ impl Desktop {
         {
             let profile = self.tab_profile(tab).to_owned();
             let launch = workspace.draft_launch.get(key).cloned().unwrap_or_default();
-            #[cfg(windows)]
             self.sync_profile_skill(&profile, cx);
             self.create_chat(
                 key.to_owned(),

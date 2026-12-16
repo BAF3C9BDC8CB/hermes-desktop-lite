@@ -820,8 +820,8 @@ impl Desktop {
                 self.profile_editor.notice = Some(tr("配置档案已下载").into());
             }
             Some(ProfileResult::Selected(name)) => {
-                #[cfg(windows)]
                 self.device.skills.invalidate(&name);
+                self.device.capabilities.checked.remove(&name);
                 if action == ProfileAction::Rename && name != target {
                     self.change_profile_identity(target, Some(&name), window, cx);
                 }

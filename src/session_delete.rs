@@ -141,7 +141,10 @@ impl Desktop {
         self.history_reads.remove(id);
         self.aliases.retain(|_, key| key != id);
         #[cfg(windows)]
-        if let Some(s) = self.sessions.get(id) { self.events.remove(&s.runtime); }
+        if let Some(s) = self.sessions.get(id) {
+            self.events.remove(&s.runtime);
+            self.device.end_screen_session(&s.runtime, id);
+        }
         if let Some(upload) = self.sessions.remove(id).and_then(|s| s.upload) {
             upload.cancel.cancel();
         }

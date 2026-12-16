@@ -12,7 +12,7 @@
 
 Rust 依赖的具体版本记录在 [Cargo.lock](Cargo.lock) 中，各依赖适用其自身的许可证。
 
-Windows 桌面控制引擎使用 Microsoft .NET 8 和 Windows Desktop Runtime，许可与第三方声明随运行包提供。Bash、MSYS 和命令行工具来自 [Git for Windows 2.52.0.windows.1](https://github.com/git-for-windows/git/releases/tag/v2.52.0.windows.1)，相关许可、版本和源码入口随工具释放到用户缓存。
+Windows 桌面控制引擎由 [LiteCUA](https://github.com/hejuntt1014/LiteCUA) 提供，许可与第三方声明随运行包提供。Bash、MSYS 和命令行工具来自 [Git for Windows 2.52.0.windows.1](https://github.com/git-for-windows/git/releases/tag/v2.52.0.windows.1)，相关许可、版本和源码入口随工具释放到用户缓存。
 
 Windows GPT-Live 使用 [LiveKit Rust SDK 的 libwebrtc 绑定](https://github.com/livekit/rust-sdks)和 [WebRTC 原生库](https://github.com/livekit/rust-sdks/releases/tag/webrtc-a545de4)。许可见 [LiveKit](assets/voice/LICENSE-livekit)和 [WebRTC 及其第三方依赖](assets/voice/LICENSE-webrtc.md)。
 

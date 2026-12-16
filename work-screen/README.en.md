@@ -49,7 +49,7 @@ Append `--after auto` to a local `lite-control` input for a settled frame and a 
 
 The preview shows the agent pointer, clicks and a short drag trail. Feedback fades when idle. On the primary display, independent mode returns the mouse after foreground gestures if you have left it untouched. Shared mode leaves it at the endpoint. Background control actions leave the Windows pointer in place.
 
-Windows 11 24H2 and newer can detect compatible precision touchpads. During a work-screen touch gesture, Lite can compensate for suppressed cursor movement, left clicks and vertical two-finger scrolling. Compensation targets the active client and may be unavailable in apps that ignore window messages.
+Lite can compensate for missing movement, clicks, physical drags and vertical scrolling on compatible precision touchpads during work-screen touch input.
 
 After handing off a window, use `computer_use` capture with `app="screen"` and `mode="vision"` to see the whole work display, including menus and dialogs. Recapture the target window before window input. Display and window images have different coordinate origins.
 
@@ -61,3 +61,18 @@ Use `lite-control inspect` for accessible controls. For a work-screen stroke use
 - **Stop** Press Esc or click **Stop** to end computer use and close the work screen. You can uninstall the driver in **Computer use**.
 
 Both screens share the Windows session, system input and clipboard. The preview stays local. Screenshots requested by the model go to the gateway and can include other windows or notifications. The work screen setting does not restrict authorized terminal and file tools.
+
+## LiteDisplay lab build
+
+Use a Windows test machine with a separately installed LiteDisplay protocol 1 driver. From the desktop client checkout, build with the LiteDisplay 0.7.0 SDK in an isolated profile.
+
+```powershell
+.\scripts\pack-work-screen.ps1 -LiteCUA ..\..\..\LiteCUA -LiteDisplaySdk ..\..\..\LiteDisplay
+cargo --config "profile.litedisplay.inherits='release'" build --profile litedisplay --features litedisplay --locked --bin hermes-desktop-lite
+```
+
+Run the client under `target/litedisplay` and choose work-screen-only control. The driver check verifies the interface. Starting a work session also requires an extended display and a first frame. Keep the test console awake and unlocked. End all work sessions before switching builds.
+
+## Build
+
+The Windows client embeds `assets/device/work-screen-x64.zip`. To rebuild the engine, use PowerShell 7, the Windows x64 MSVC Rust toolchain and a checkout of [LiteCUA](https://github.com/hejuntt1014/LiteCUA). Run `./scripts/pack-work-screen.ps1 -LiteCUA <path-to-LiteCUA>` from the desktop client repository before building the client. The script verifies and embeds the signed display drivers for Windows 10 and 11.

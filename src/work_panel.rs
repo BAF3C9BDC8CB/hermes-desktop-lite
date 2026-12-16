@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     app::settings_view::{segments, setting_row},
-    device_workspace::{Event, Route},
+    device_workspace::{Event, Lifetime, Route},
     settings::{ScreenMode, WorkPreferences},
 };
 use crate::{
@@ -45,7 +45,8 @@ impl Workspace {
             .then(|| self.route.clone())
     }
     pub(super) fn on_main(&self) -> bool {
-        self.status["route"] == "main" && !self.paused
+        self.running && !self.paused && self.status["route"] == "main"
+            && (self.has_targets() || self.status["fallback"].is_string())
     }
     pub(super) fn work_origin(&self) -> Option<(i32, i32)> {
         let display = self.status["displays"]
@@ -81,6 +82,9 @@ impl Workspace {
         }
     }
     fn caption(&self) -> &'static str {
+        if self.status["code"] == "workspace_busy" {
+            return tr("其他会话正在使用工作屏");
+        }
         if self.unavailable || (!self.on_main() && self.status["display_issue"].is_string()) {
             return tr("工作屏不可用");
         }
@@ -90,7 +94,7 @@ impl Workspace {
         if self.paused {
             return tr("工作屏已暂停");
         }
-        if self.status["route"] == "main" {
+        if self.on_main() {
             return tr("主屏控制");
         }
         if self.has_targets() {
@@ -110,6 +114,46 @@ impl Drop for Workspace {
 }
 
 impl Desktop {
+    // The worker resets Closed only after opening its own display. Observe
+    // that signal even during a long-running shell command or JSON request.
+    pub(super) fn observe_main_display(
+        &self,
+        session: String,
+        observer: std::sync::Weak<Lifetime>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |view, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(120)).await;
+                let Some(lifetime) = observer.upgrade() else { return };
+                if lifetime.display_closed() {
+                    continue;
+                }
+                let done = view.update_in(cx, |this, window, cx| {
+                    let Some(control) = this.device.main_controls.get(&session) else {
+                        return true;
+                    };
+                    if !control.owns_display(&lifetime) {
+                        return false;
+                    }
+                    if this.device.work.is_some() {
+                        return false;
+                    }
+                    let Some(control) = this.device.main_controls.remove(&session) else {
+                        return true;
+                    };
+                    let (route, lifetime) = control.into_workspace();
+                    this.open_workspace(&session, route, lifetime, true, window, cx);
+                    true
+                });
+                if !matches!(done, Ok(false)) {
+                    return;
+                }
+            }
+        }).detach();
+    }
+
     pub(super) fn work_route(
         &self,
         session: &str,
@@ -122,7 +166,7 @@ impl Desktop {
         if mode == ScreenMode::Main {
             return Ok(None);
         }
-        Ok(Some(Route::new(host, Uuid::new_v4(), session, mode)))
+        Ok(Some(Route::new(host.control(), Uuid::new_v4(), session, mode)))
     }
     pub(super) fn bind_work_screen(
         &mut self,
@@ -132,12 +176,24 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> bool {
         if let Some(w) = &self.device.work {
-            return w.owner == session && !w.paused && !w.closing;
+            return w.inherited_route(session).is_some();
         }
         let Ok(lifetime) = crate::device_workspace::Lifetime::new(&route.label) else {
             return false;
         };
-        let lifetime = Arc::new(lifetime);
+        self.open_workspace(session, route, Arc::new(lifetime), false, window, cx);
+        true
+    }
+
+    fn open_workspace(
+        &mut self,
+        session: &str,
+        route: Route,
+        lifetime: Arc<Lifetime>,
+        running: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (cleanup, start) = oneshot::channel();
         self.await_display_close(start, lifetime.clone(), route.label.clone(), cx);
         self.device.work = Some(Workspace {
@@ -155,12 +211,11 @@ impl Desktop {
             cleanup: Some(cleanup),
             return_pending: false,
             paused: false,
-            running: false,
+            running,
             closing: false,
         });
         self.watch_work(window, cx);
         cx.notify();
-        true
     }
     fn await_display_close(
         &self,
@@ -248,10 +303,20 @@ impl Desktop {
                                 return true;
                             }
                             if s["ok"] == false {
+                                if work.running && s["code"] == "workspace_busy" {
+                                    let owner = work.owner.clone();
+                                    this.device.release_control(&owner);
+                                    this.device.close_workspace();
+                                    cx.notify();
+                                    return false;
+                                }
                                 work.unavailable = true;
+                                work.status = s.clone();
                             }
                             if s["ok"] == true && !work.busy {
                                 if s["running"] == false && work.running && !work.closing {
+                                    let owner = work.owner.clone();
+                                    this.device.release_control(&owner);
                                     this.device.close_workspace();
                                     this.device.indicator = None;
                                     cx.notify();
@@ -261,7 +326,7 @@ impl Desktop {
                                 work.paused = s["paused"] == true;
                                 work.unavailable = false;
                                 work.status = s;
-                                if work.on_main() && !this.device.screen_turns.is_empty() {
+                                if work.on_main() && this.device.control.owner.is_some() {
                                     this.open_control_panel(window);
                                 } else if this.device.restoring.is_none() {
                                     this.device.panel = None;
@@ -318,10 +383,8 @@ impl Desktop {
         }
         if verb == "stop" {
             w.closing = true;
-            if self.device.screen_turns.contains(&owner) {
-                self.device.stopped.insert(owner.clone());
-            }
-            if self.device.screen_turns.contains(&owner)
+            self.device.stop_waiting();
+            if self.device.control.owns(&owner)
                 && let Some(key) = self
                     .sessions
                     .iter()
@@ -330,6 +393,7 @@ impl Desktop {
             {
                 self.stop_session(key);
             }
+            self.device.stop_screen_turn(&owner, "");
         }
         let task = self.runtime.spawn(async move {
             host.prepare().await?;
@@ -376,11 +440,13 @@ impl Desktop {
         let w = self.device.work.as_ref()?;
         let paused = w.paused;
         let showing = w.show_preview;
+        let mut seen = std::collections::HashSet::new();
         let apps = w.status["windows"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|row| row["app"].as_str())
+            .filter(|name| !name.is_empty() && seen.insert(name.to_ascii_lowercase()))
             .collect::<Vec<_>>()
             .join(" · ");
         let same_chat = self.selected.as_ref().is_some_and(|key| {
@@ -451,7 +517,7 @@ impl Desktop {
                     .text_color(ink(MUTED))
                     .child(if same_chat { apps } else { String::new() }),
             )
-            .when(w.status["route"] != "main", |bar| {
+            .when(!w.on_main() && w.status["display_active"] == true, |bar| {
                 bar.child(
                     icon(
                         "toggle-preview",
@@ -532,13 +598,14 @@ impl Desktop {
                         ),
                     ),
             );
-        } else if w.status["route"] == "main" {
-            let reason = match w.status["fallback"].as_str() {
-                Some("driver_required") => tr("工作屏驱动未安装，正在使用主屏"),
-                Some("window_unavailable") => tr("窗口无法移到副屏，正在原位操作"),
-                Some("desktop_request") => tr("本次请求使用主屏桌面"),
-                _ => tr("副屏未就绪，智能调度使用原窗口"),
-            };
+        } else if w.on_main() && self.work_prefs().mode == ScreenMode::Smart
+            && let Some(reason) = match w.status["fallback"].as_str() {
+                Some("driver_required") => Some(tr("工作屏驱动未安装，正在使用主屏")),
+                Some("window_unavailable") => Some(tr("窗口无法移到副屏，正在原位操作")),
+                Some("desktop_request") => Some(tr("本次请求使用主屏桌面")),
+                _ => None,
+            }
+        {
             strip = strip.child(
                 div()
                     .px_3()
@@ -570,7 +637,7 @@ impl Desktop {
         let prefs = self
             .settings
             .work_screens
-            .entry(g.url.to_string())
+            .entry(g.device_key().to_owned())
             .or_default();
         let before = *prefs;
         change(prefs);
@@ -593,6 +660,11 @@ impl Desktop {
     }
 
     pub(in crate::app) fn driver_preferences(&self, cx: &mut Context<Self>) -> Div {
+        if cfg!(feature = "litedisplay") {
+            return div().w_full()
+                .child(setting_row(tr("工作屏驱动"), Some("LiteDisplay"), self.display_check_button(cx)))
+                .children(self.display_diagnosis(cx));
+        }
         let installed = crate::device_workspace::driver_installed();
         let busy = self.settings_view.driver_busy;
         let btn = control(
@@ -678,18 +750,16 @@ impl Desktop {
                 .child(div().text_size(px(13.)).child(tr("本地事件监听")))
                 .children(channels);
         }
-        if prefs.mode != ScreenMode::Main {
-            rows = rows.child(setting_row(
-                tr("实时预览"),
-                Some(tr("在主屏显示可拖动、可调整大小的独立预览窗")),
-                Switch::new("work-preview")
-                    .small()
-                    .checked(prefs.preview)
-                    .on_click(cx.listener(|this, b: &bool, w, cx| {
-                        this.set_work_pref(|p| p.preview = *b, w, cx)
-                    })),
-            ));
-        }
+        rows = rows.child(setting_row(
+            tr("实时预览"),
+            Some(tr("工作屏开启时，在主屏显示独立预览窗")),
+            Switch::new("work-preview")
+                .small()
+                .checked(prefs.preview)
+                .on_click(cx.listener(|this, b: &bool, w, cx| {
+                    this.set_work_pref(|p| p.preview = *b, w, cx)
+                })),
+        ));
         rows = rows.child(setting_row(
             tr("自动同步电脑控制技能"),
             Some(self.work_skill_status()),
@@ -699,7 +769,7 @@ impl Desktop {
                 .gap_2()
                 .when(self.can_extend_work_skill(), |row| {
                     row.child(
-                        control("work-skill-extend", tr("补充事件说明"))
+                        control("work-skill-extend", tr("补充工具说明"))
                             .on_click(cx.listener(|this, _, _, cx| this.extend_work_skill(cx))),
                     )
                 })

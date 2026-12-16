@@ -74,6 +74,13 @@ impl Target {
         command
     }
 
+    pub(crate) fn relay_installer(&self) -> Command {
+        let mut cmd=self.command();
+        cmd.args(["-oClearAllForwardings=yes","--",&self.host(),
+            "sh -c 'export PATH=\"$HOME/.local/bin:$PATH\"; exec python3 -'"]);
+        cmd
+    }
+
     pub async fn ensure(&self) -> Result<Value> {
         let mut command = self.command();
         command.args(["-oClearAllForwardings=yes", "--", &self.host(),

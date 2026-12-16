@@ -7,6 +7,8 @@ use gpui::{
     AnyElement, Context, Div, Entity, FocusHandle, FontWeight, ListOffset, Stateful, Subscription,
     Window, div, prelude::*, px,
 };
+#[cfg(not(windows))]
+use gpui_component::Disableable;
 use gpui_component::{
     Sizable,
     button::{Button, ButtonCustomVariant, ButtonVariants},
@@ -860,7 +862,7 @@ impl Desktop {
 
     fn computer_use_preferences(&self, cx: &mut Context<Self>) -> Div {
         let local = self.gateway.as_ref().is_some_and(|gateway| gateway.is_local());
-        let access_available = self.device.supported && self.gateway.is_some() && !local;
+        let access_available = self.device.supported && self.gateway.is_some();
         div().flex().flex_col().gap_3()
             .when(!access_available, |panel| {
                 let note = if local {
@@ -873,7 +875,7 @@ impl Desktop {
             .when(access_available, |panel| {
                 panel.child(setting_row(
                     tr("允许访问这台电脑"),
-                    self.device_dependency_note().or(Some(tr("授权范围包括本机文件、终端和屏幕操作。"))),
+                    self.device_dependency_note().or(Some(tr("授权范围包括本机文件、终端、屏幕操作和已启用的本机 MCP 服务。"))),
                     segments("device-access", [(DeviceMode::Off, tr("关闭")), (DeviceMode::Ask, tr("每次询问")), (DeviceMode::Always, tr("总是允许"))],
                         self.device_mode(), |this, mode, _, cx| this.set_device_mode(mode, cx), cx),
                 ))
@@ -920,8 +922,37 @@ impl Desktop {
                     ]
                 }
                 #[cfg(not(windows))]
-                { Vec::<Div>::new() }
+                {
+                    if access_available && self.device_mode()!=DeviceMode::Off && self.device.host.as_ref().is_some_and(|h| h.engine.is_none()) {
+                        let busy=self.device.install_status==Some("正在安装…");
+                        vec![setting_row("Cua Driver", Some(tr(self.device.install_status.unwrap_or("需要本机 Hermes CLI，或将 cua-driver 加入 PATH。"))),
+                            panel_action("install-cua-driver",cx).label(tr("安装驱动")).disabled(busy).on_click(cx.listener(|this,_,_,cx|this.install_cua(cx))))]
+                    }else{vec![]}
+                }
             })
+    }
+
+    #[cfg(not(windows))]
+    fn install_cua(&mut self,cx:&mut Context<Self>){
+        let Some(bin)=crate::local_gateway::hermes_command() else {
+            self.device.install_status=Some("未找到本机 Hermes CLI。");cx.notify();return;
+        };
+        self.device.install_status=Some("正在安装…");
+        let epoch=self.device.epoch;
+        let task=self.runtime.spawn(async move{
+            tokio::process::Command::new(bin).args(["pm","install","cua-driver"])
+                .stdin(std::process::Stdio::null()).output().await.is_ok_and(|r|r.status.success())
+        });
+        cx.spawn(async move |view,cx|{
+            let ok=task.await.unwrap_or(false);
+            let _=view.update(cx,|this,cx|{
+                if this.device.epoch!=epoch{return}
+                if ok { this.device_connected(true); }
+                this.device.install_status=Some("未找到可执行的 cua-driver，请检查本机 Hermes 安装。");
+                cx.notify();
+            });
+        }).detach();
+        cx.notify()
     }
 }
 

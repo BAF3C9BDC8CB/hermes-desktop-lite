@@ -8,6 +8,9 @@ description = "A lightweight Rust and GPUI desktop client for Hermes Agent"
 license = "MIT"
 repository = "https://github.com/hejuntt1014/hermes-desktop-lite"
 
+[features]
+litedisplay = []
+
 [dependencies]
 hermes-client-core = { path = "crates/hermes-client-core" }
 hermes-terminal = { path = "crates/hermes-terminal" }
@@ -20,6 +23,11 @@ ogg = "0.9"
 opus = { package = "opus2", version = "0.4", default-features = false, features = ["backend-mousiki"] }
 rodio = { version = "0.21", default-features = false, features = ["playback", "mp3", "wav", "vorbis", "flac"] }
 sha2 = "0.11"
+sha2-relay = { package = "sha2", version = "0.10" }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+aes-gcm = "0.10"
+data-encoding = "2"
+hkdf = "0.12"
 anyhow = "1"
 dirs = "6"
 futures-util = "0.3"
@@ -35,6 +43,8 @@ regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+similar = "2.7"
+which = "8"
 sys-locale = "0.3.2"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util", "fs", "process"] }

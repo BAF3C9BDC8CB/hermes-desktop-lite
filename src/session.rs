@@ -176,6 +176,25 @@ pub struct QueuedTurn {
     pub text: SharedString,
     pub sequence: u64,
     pub can_replace: bool,
+    pub automation: bool,
+}
+
+impl QueuedTurn {
+    pub(crate) fn preview(&self) -> SharedString {
+        if self.automation && self.text.starts_with("[IMPORTANT: Background process ") {
+            let mut lines = self.text.lines();
+            let header = lines.next().unwrap_or_default();
+            if let Some(command) = lines.next().and_then(|line|line.strip_prefix("Command: ")) {
+                let status = if header.contains("(exit code 0)") {
+                    tr("后台命令已完成")
+                } else {
+                    tr("后台命令已结束")
+                };
+                return format!("{status} · {}", command.chars().take(120).collect::<String>()).into();
+            }
+        }
+        self.text.clone()
+    }
 }
 
 #[derive(Clone)]
@@ -690,7 +709,7 @@ impl Session {
             self.project_inflight(inflight);
             let queued = string(&response["queued"], "user");
             if !queued.is_empty() {
-                self.record_queue(String::new(), queued.to_owned().into(), u64::MAX, false);
+                self.record_queue(String::new(), queued.to_owned().into(), u64::MAX, false, false);
             }
             let error = string(inflight, "error");
             if !error.is_empty() {
@@ -1018,6 +1037,7 @@ impl Session {
                         body,
                         item["sequence"].as_u64().unwrap_or(u64::MAX),
                         can_replace,
+                        item["automation"] == true || matches!(string(item,"display_kind"), "process_complete" | "async_delegation_complete" | "internal_notification"),
                     );
                 }
                 "started" if item["steering"] != true => {
@@ -1047,6 +1067,7 @@ impl Session {
         text: SharedString,
         sequence: u64,
         can_replace: bool,
+        automation: bool,
     ) {
         self.queued.retain(|entry| entry.id != id);
         self.queued.push(QueuedTurn {
@@ -1054,6 +1075,7 @@ impl Session {
             text,
             sequence,
             can_replace,
+            automation,
         });
         self.queued.sort_by_key(|entry| entry.sequence);
     }

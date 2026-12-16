@@ -22,7 +22,17 @@ mod work_panel;
 #[path = "event_channels.rs"]
 pub(super) mod event_channels;
 
+#[path = "mcp_relay.rs"]
+mod relay;
+
 type Sender = mpsc::UnboundedSender<Outgoing>;
+
+#[cfg(windows)]
+#[path = "screen_command.rs"]
+mod screen_command;
+#[cfg(windows)]
+#[path = "screen_queue.rs"]
+mod screen_queue;
 struct Grant {
     session: String,
     expiry: Instant,
@@ -39,12 +49,17 @@ struct Running {
 #[derive(Default)]
 pub(super) struct DeviceAccess {
     pub supported: bool,
+    pub(super) relay: relay::Relay,
+    #[cfg(not(windows))]
+    pub(super) install_status: Option<&'static str>,
     pub(super) epoch: Uuid,
-    #[cfg(windows)]
     pub(super) skills: super::work_skill::Sync,
     #[cfg(windows)]
     work: Option<work_panel::Workspace>,
-    host: Option<Arc<Host>>,
+    #[cfg(windows)]
+    main_controls: HashMap<String, crate::device_workspace::MainControl>,
+    pub(super) host: Option<Arc<Host>>,
+    pub(super) capabilities:super::mcp_panel::deploy::Capabilities,
     prompt: bool,
     grants: HashMap<String, Grant>,
     running: HashMap<String, Running>,
@@ -55,7 +70,7 @@ pub(super) struct DeviceAccess {
     #[cfg(windows)]
     restoring: Option<String>,
     #[cfg(windows)]
-    screen_turns: std::collections::HashSet<String>,
+    control: screen_queue::Control,
     #[cfg(windows)]
     stopped: std::collections::HashSet<String>,
 }
@@ -133,21 +148,36 @@ fn device_dialog(
 #[cfg(windows)]
 impl DeviceAccess {
     pub(super) fn end_screen_session(&mut self, runtime: &str, stored: &str) {
-        if self.work.as_ref().is_some_and(|w| w.owner == runtime || w.owner == stored) {
-            for call in self.running.values_mut().filter(|call| call.screen && (call.session == runtime || call.session == stored)) {
-                if let Some(cancel) = call.cancel.take() { let _ = cancel.send(()); }
-            }
-            self.close_workspace();
-            self.indicator = None;
-        }
+        self.grants.retain(|_, grant| grant.session != runtime && grant.session != stored);
         self.finish_screen_turn(runtime, stored);
     }
 
     pub(super) fn finish_screen_turn(&mut self, runtime: &str, stored: &str) {
-        self.stopped.remove(runtime);
-        self.stopped.remove(stored);
-        let finished = self.screen_turns.remove(runtime) | self.screen_turns.remove(stored);
-        if finished && let Some(work) = self.work.as_mut().filter(|w| w.owner == runtime || w.owner == stored) {
+        for sid in [runtime, stored].into_iter().filter(|sid| !sid.is_empty()) {
+            self.relay.end(sid);
+            self.stopped.remove(sid);
+            self.release_control(sid);
+        }
+    }
+
+    pub(super) fn stop_screen_turn(&mut self, runtime: &str, stored: &str) {
+        for sid in [runtime, stored].into_iter().filter(|sid| !sid.is_empty()) {
+            self.stopped.insert(sid.to_owned());
+            self.relay.end(sid);
+            self.release_control(sid);
+        }
+    }
+
+    fn release_control(&mut self, sid: &str) {
+        self.control.cancel(sid);
+        self.main_controls.remove(sid);
+        if !self.control.owns(sid) { return; }
+        self.control.owner = None;
+        self.relay.release_screen(sid);
+        for call in self.running.values_mut().filter(|call| call.screen && call.session == sid) {
+            if let Some(cancel) = call.cancel.take() { let _ = cancel.send(()); }
+        }
+        if let Some(work) = self.work.as_mut().filter(|w| w.owner == sid) {
             work.finish_turn();
         }
         self.hide_if_idle();
@@ -163,9 +193,15 @@ impl DeviceAccess {
     }
 
     fn hide_if_idle(&mut self) {
-        if self.screen_turns.is_empty() && !self.running.values().any(|call| call.screen) {
+        // Another chat's main-screen turn must not keep this worker alive.
+        if self.work.as_ref().is_some_and(|w| w.unused()
+            && !self.running.values().any(|call| call.screen && call.session == w.owner))
+        {
+            self.close_workspace();
+        }
+        if self.control.owner.is_none() && !self.running.values().any(|call| call.screen) {
             self.indicator = None;
-            if self.work.as_ref().is_none_or(|w| w.unused()) {
+            if self.work.is_none() {
                 self.close_workspace();
             }
         }
@@ -187,19 +223,15 @@ impl Desktop {
             let _ = view.update_in(cx, |this, window, cx| {
                 if this.device.indicator.as_ref().is_none_or(|i| i.id != id) { return; }
                 this.device.indicator = None;
+                this.device.stop_waiting();
                 if this.device.work.is_some() {
                     this.work_command("stop", window, cx);
-                } else {
-                    let users = &this.device.screen_turns;
-                    this.device.stopped.extend(users.iter().cloned());
-                    for call in this.device.running.values_mut().filter(|c| c.screen) {
-                        if let Some(cancel) = call.cancel.take() { let _ = cancel.send(()); }
-                    }
-                    let keys = this.sessions.iter()
-                        .filter(|(key, s)| users.contains(*key) || users.contains(&s.runtime))
-                        .map(|(k, _)| k.clone()).collect::<Vec<_>>();
-                    this.device.panel = None;
-                    for key in keys { this.stop_session(key); }
+                } else if let Some(owner) = this.device.control.owner.clone() {
+                    let key = this.sessions.iter()
+                        .find(|(key, s)| **key == owner || s.runtime == owner)
+                        .map(|(k, _)| k.clone());
+                    this.device.stop_screen_turn(&owner, "");
+                    if let Some(key) = key { this.stop_session(key); }
                 }
                 cx.notify();
             });
@@ -259,16 +291,15 @@ impl Desktop {
     }
 
     pub(super) fn work_prefs(&self) -> crate::settings::WorkPreferences {
-        self.gateway.as_ref().filter(|g| !g.is_local())
-            .and_then(|g| self.settings.work_screens.get(g.url.as_str()).copied()).unwrap_or_default()
+        self.gateway.as_ref()
+            .and_then(|g| self.settings.work_screens.get(g.device_key()).copied()).unwrap_or_default()
     }
 
 
     pub(super) fn device_mode(&self) -> DeviceMode {
         self.gateway
             .as_ref()
-            .filter(|g| !g.is_local())
-            .and_then(|g| self.settings.device_modes.get(g.url.as_str()).copied())
+            .and_then(|g| self.settings.device_modes.get(g.device_key()).copied())
             .unwrap_or(DeviceMode::Off)
     }
 
@@ -285,7 +316,7 @@ impl Desktop {
             || self
                 .settings
                 .device_modes
-                .contains_key(gateway.url.as_str())
+                .contains_key(gateway.device_key())
         {
             return;
         }
@@ -325,12 +356,12 @@ impl Desktop {
 
     pub(super) fn set_device_mode(&mut self, mode: DeviceMode, cx: &mut Context<Self>) {
         let Some(gateway) = &self.gateway else { return };
-        if gateway.is_local() || !self.device.supported {
+        if !self.device.supported {
             return;
         }
         self.settings
             .device_modes
-            .insert(gateway.url.to_string(), mode);
+            .insert(gateway.device_key().to_owned(), mode);
         if self.settings.device_id.is_empty() {
             self.settings.device_id = Uuid::new_v4().to_string();
         }
@@ -346,7 +377,10 @@ impl Desktop {
     pub(super) fn device_connected(&mut self, supported: bool) {
         // Dropping the cancellation senders stops active process trees, even on reconnect to the same URL.
         #[cfg(windows)]
-        self.device.close_workspace();
+        {
+            self.device.stop_waiting();
+            self.device.close_workspace();
+        }
         self.device = DeviceAccess {
             #[cfg(windows)]
             panel: self.device.panel.take(),
@@ -356,7 +390,7 @@ impl Desktop {
             epoch: Uuid::new_v4(),
             ..Default::default()
         };
-        if !supported || self.gateway.as_ref().is_none_or(|g| g.is_local()) {
+        if !supported || self.gateway.is_none() {
             return;
         }
         if self.settings.device_id.is_empty() {
@@ -379,9 +413,16 @@ impl Desktop {
             }
         }
         if let Some(out) = &self.out {
+            let mut params=json!({"server_requests":true,"device":descriptor});
+            if self.device_enabled(){params["client"]=json!({"name":self.device.relay.identity.name,"kind":"desktop"});}
             let _ = out.send(json!({"jsonrpc":"2.0","id":format!("lite-device-{}",self.device.epoch),
-                "method":"client.capabilities","params":{"server_requests":true,"device":descriptor}}).into());
+                "method":"client.capabilities","params":params}).into());
         }
+    }
+
+    #[cfg(windows)]
+    fn screen_session<'a>(&'a self, sid: &'a str) -> &'a str {
+        self.sessions.get(sid).map(|s| s.runtime.as_str()).filter(|s| !s.is_empty()).unwrap_or(sid)
     }
 
     pub(super) fn device_request(
@@ -417,10 +458,16 @@ impl Desktop {
                     .is_some_and(|g| g.session == session);
                 if owned {
                     self.device.grants.remove(key);
+                    #[cfg(windows)]
+                    self.device.control.cancel_grant(key);
                 }
                 answer(&out, id, json!({"released":owned}));
             }
             "device.cancel" => {
+                #[cfg(windows)]
+                let runtime = self.screen_session(session).to_owned();
+                #[cfg(windows)]
+                let session = runtime.as_str();
                 let cancel = self
                     .device
                     .running
@@ -428,6 +475,12 @@ impl Desktop {
                     .filter(|r| r.session == session)
                     .and_then(|r| r.cancel.take());
                 let stopped = cancel.is_some_and(|c| c.send(()).is_ok());
+                #[cfg(windows)]
+                let stopped = self.device.control.cancel_exec(session, field(p, "exec_id")) || stopped;
+                #[cfg(windows)]
+                if stopped && self.device.running.get(field(p, "exec_id")).is_some_and(|r| r.screen) {
+                    self.device.release_control(session);
+                }
                 answer(&out, id, json!({"cancelled":stopped}));
             }
             "device.exec" => self.execute_device(out, id, p, window, cx),
@@ -537,9 +590,14 @@ impl Desktop {
             .device
             .grants
             .get(field(p, "grant"))
-            .is_some_and(|g| g.session == session)
+            .is_some_and(|g| g.session == session && g.expiry > Instant::now())
         {
             refuse(&out, id, 4403, "Missing or expired grant for this chat.");
+            return;
+        }
+        #[cfg(windows)]
+        if self.device.control.has_exec(&exec) {
+            refuse(&out, id, 4403, "Execution ID already waiting.");
             return;
         }
         if exec.is_empty() || self.device.running.contains_key(&exec) {
@@ -555,10 +613,17 @@ impl Desktop {
             return;
         };
         #[cfg(windows)]
-        let screen = (script.command.contains("cua-driver") && script.command.contains("--socket"))
-            || script.command.contains("lite-control");
+        let runtime = self.screen_session(session).to_owned();
         #[cfg(windows)]
-        let route = if screen {
+        let session = runtime.as_str();
+        #[cfg(windows)]
+        let kind = screen_command::classify(&script.command);
+        #[cfg(windows)]
+        let screen = kind == screen_command::Kind::Control;
+        // Keep the configured display policy even for discovery, but only claim
+        // a controller and start the preview when a request actually needs one.
+        #[cfg(windows)]
+        let route = if kind != screen_command::Kind::Other {
             match self.work_route(session, &host) {
                 Ok(route) => route,
                 Err(reason) => {
@@ -572,8 +637,40 @@ impl Desktop {
             self.device.work.as_ref().and_then(|w| w.inherited_route(session))
         };
         #[cfg(windows)]
+        if screen && self.device.relay.native(session) {
+            // This is a controller conflict, not a missing executable or a failed grant.
+            answer(&out, id, json!({
+                "output": "controller_conflict: This command was not run. Use litecua_capture for a fresh image or the last MCP action's image. Do not switch to a shell command, start a server or upload a screenshot.",
+                "exit_code": 1,
+                "truncated": false
+            }));
+            return;
+        }
+        #[cfg(windows)]
         if screen && self.device.stopped.contains(session) {
             refuse(&out, id, 4403, "Computer use was stopped by the user.");
+            return;
+        }
+        #[cfg(windows)]
+        if screen && self.screen_turn_ended(session) {
+            refuse(&out, id, 4403, "Desktop turn ended. No input sent.");
+            return;
+        }
+        #[cfg(windows)]
+        if screen && self.device.control_busy(session) {
+            if screen_command::interrupt(&script.command) {
+                self.device.control.cancel(session);
+                refuse(&out, id, 4403, "Control wait cancelled. No active screen for this chat.");
+                return;
+            }
+            self.wait_for_exec(out, id, p, &script, window, cx);
+            return;
+        }
+        #[cfg(windows)]
+        if screen && self.device.control.needs_observation(session)
+            && !screen_command::observation(&script.command)
+        {
+            refuse(&out, id, 4403, "Observe the desktop again before input. No command was run.");
             return;
         }
         #[cfg(windows)]
@@ -587,19 +684,48 @@ impl Desktop {
         let input = screen && ![" call get_window_state ", " call get_desktop_state ", " call list_apps ",
             " call list_windows ", " call start_session ", " serve ", " mcp "]
             .iter().any(|read| script.command.contains(read));
+        // Scope the CLI even when the main-screen panel handles the UI. Never
+        // use a model-provided label to select another chat's running worker.
+        #[cfg(windows)]
+        let route = if route.is_none() && self.work_prefs().mode == crate::settings::ScreenMode::Main {
+            if screen
+                && let std::collections::hash_map::Entry::Vacant(slot) =
+                    self.device.main_controls.entry(session.to_owned())
+            {
+                let Ok(control) = crate::device_workspace::MainControl::new(&host, session) else {
+                    refuse(&out, id, 4500, "Cannot bind this desktop session.");
+                    return;
+                };
+                slot.insert(control);
+            }
+            self.device.main_controls.get(session).map(|control| control.route()).or_else(|| {
+                (kind == screen_command::Kind::Discovery).then(|| crate::device_workspace::Route::new(
+                    host.control(), Uuid::new_v4(), session, crate::settings::ScreenMode::Main))
+            })
+        } else {
+            route
+        };
+        #[cfg(windows)]
+        let acquiring = screen && !self.device.control.owns(session)
+            && !self.device.running.values().any(|r| r.screen && r.session == session);
         #[cfg(windows)]
         if screen {
             // The model may spend several seconds inspecting a frame before its next input.
-            self.device.screen_turns.insert(session.to_owned());
+            let expiry = self.device.grants[field(p, "grant")].expiry;
+            self.claim_control(session, Some(expiry), window, cx);
             self.show_control_signal(window, cx);
-            if route.is_none() && self.device.panel.is_none() {
-                self.open_control_panel(window);
-                cx.notify();
+            if let Some(control) = self.device.main_controls.get_mut(session) {
+                if let Some(observer) = control.observe_once() {
+                    self.observe_main_display(session.to_owned(), observer, window, cx);
+                }
+                if self.device.panel.is_none() {
+                    self.open_control_panel(window);
+                    cx.notify();
+                }
+                if input && let Some(panel) = &mut self.device.panel {
+                    panel.begin_call();
+                }
             }
-            if input && route.is_none() && let Some(panel) = &mut self.device.panel {
-                panel.begin_call();
-            }
-
         }
         let (cancel, stop) = oneshot::channel();
         self.device.running.insert(
@@ -615,7 +741,9 @@ impl Desktop {
         );
         let epoch = self.device.epoch;
         #[cfg(windows)]
-        let endpoint = self.event_endpoint(session, field(p,"profile"), cx);
+        let endpoint = self.event_endpoint(field(p,"session_id"), field(p,"profile"), cx);
+        #[cfg(windows)]
+        let session = session.to_owned();
         let job = self.runtime.spawn(device_exec::run(
             host, script,
             #[cfg(windows)]
@@ -635,6 +763,12 @@ impl Desktop {
                 if screen {
                     if input && this.device.work.is_none() && let Some(panel) = &mut this.device.panel {
                         panel.end_call();
+                    }
+                    if this.device.control.owns(&session)
+                        && !this.device.running.values().any(|r| r.screen)
+                        && screen_command::released(result.as_ref().ok().and_then(|r| r.as_ref().ok()), acquiring)
+                    {
+                        this.device.release_control(&session);
                     }
                     this.device.hide_if_idle();
                     _cx.notify();

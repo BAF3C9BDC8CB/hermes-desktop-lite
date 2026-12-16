@@ -17,11 +17,7 @@ pub(crate) fn directory() -> Option<PathBuf> {
 
 pub(crate) fn prepare(dir: &Path) -> Result<()> {
     extract(dir, BUNDLE, false)?;
-    extract(
-        dir,
-        include_bytes!("../assets/device/work-screen-x64.zip"),
-        true,
-    )
+    extract(dir, include_bytes!(env!("LITE_WORK_BUNDLE")), true)
 }
 
 fn extract(dir: &Path, bytes: &[u8], verify: bool) -> Result<()> {

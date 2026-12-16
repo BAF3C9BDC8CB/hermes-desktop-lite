@@ -178,6 +178,23 @@ pub(crate) async fn run(
 exec 2>&1
 [ -z "$1" ] || cd -- "$1" || exit 126
 shift
+# pyenv-win passes inline Python through cmd.exe. Resolve the selected
+# interpreter in the caller's cwd before passing code with shell metacharacters.
+if [[ "$OSTYPE" == msys* && "$(type -P python)" == */pyenv-win/shims/python ]]; then
+    function python {
+        local shim exe
+        if [[ "${1-}" == -c ]] && shim=$(type -P python) && [[ "$shim" == */pyenv-win/shims/python ]] &&
+            exe=$("${shim%/shims/python}/bin/pyenv" which python 2>/dev/null); then
+            exe=${exe%$'\r'}
+            if [[ "$exe" == *python.exe && -f "$exe" ]]; then
+                "$exe" "$@"
+                return $?
+            fi
+        fi
+        command python "$@"
+    }
+    export -f python
+fi
 # Old session snapshots can replace PATH with an expired adapter directory.
 # Export the override so the driver's nested watchdog shell uses it as well.
 if [ -n "${HERMES_LITE_GATEWAY_CLI:-}" ]; then

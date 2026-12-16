@@ -26,7 +26,14 @@ fn main() {
         use sha2::{Digest, Sha256};
         let runtime = "assets/device/windows-x64.zip";
         println!("cargo:rerun-if-changed={runtime}");
-        let workspace = "assets/device/work-screen-x64.zip";
+        let workspace = if cfg!(feature = "litedisplay") {
+            "target/litedisplay/work-screen-x64.zip"
+        } else {
+            "assets/device/work-screen-x64.zip"
+        };
+        let work_path = std::path::Path::new(workspace).canonicalize()
+            .expect("Pack the selected work screen engine with scripts/pack-work-screen.ps1 first");
+        println!("cargo:rustc-env=LITE_WORK_BUNDLE={}", work_path.display());
         println!("cargo:rerun-if-changed={workspace}");
         let mut bytes = std::fs::read(runtime).expect("read bundled Windows device runtime");
         bytes.extend(std::fs::read(workspace).expect("read work screen package"));

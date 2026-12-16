@@ -77,6 +77,10 @@ use background_view::BackgroundView;
 mod settings_view;
 #[path = "auto_archive.rs"]
 mod auto_archive;
+#[path = "mcp_transport.rs"]
+mod mcp_transport;
+#[path = "mcp_cipher.rs"]
+mod mcp_cipher;
 #[path = "mcp_panel.rs"]
 mod mcp_panel;
 #[path = "provider_panel.rs"]
@@ -180,7 +184,6 @@ use gateway_panel::GatewayPanel;
 mod device_access;
 #[path = "bundled_skill.rs"]
 mod bundled_skill;
-#[cfg(windows)]
 #[path = "work_skill.rs"]
 mod work_skill;
 
@@ -1256,6 +1259,8 @@ impl Desktop {
         };
         let active = workspace.active_tab.clone();
         let mut closed_active = None;
+        #[cfg(windows)]
+        let mut closed_sessions = Vec::new();
         for (position, tab) in std::mem::take(&mut workspace.tabs).into_iter().enumerate() {
             let close = match scope {
                 TabClose::Current | TabClose::Deleted => position == index,
@@ -1263,6 +1268,10 @@ impl Desktop {
                 TabClose::Right => position > index,
                 TabClose::All => true,
             };
+            #[cfg(windows)]
+            if close && let Some(key) = &tab.session {
+                closed_sessions.push(key.clone());
+            }
             if !close {
                 workspace.tabs.push(tab);
             } else if active.as_deref() == Some(tab.id.as_str()) {
@@ -1276,6 +1285,8 @@ impl Desktop {
             draft.profile = profile;
             workspace.tabs.push(draft);
         }
+        #[cfg(windows)]
+        closed_sessions.retain(|key| !workspace.tabs.iter().any(|tab| tab.session.as_ref() == Some(key)));
         if let Some(tab) = closed_active {
             if !matches!(scope, TabClose::Deleted) {
                 workspace.remember_closed(tab);
@@ -1287,6 +1298,16 @@ impl Desktop {
         } else {
             self.persist(cx);
             cx.notify();
+        }
+        #[cfg(windows)]
+        for key in closed_sessions {
+            if let Some(session) = self.sessions.get(&key) {
+                if session.running || session.submitting {
+                    self.device.stop_screen_turn(&session.runtime, &key);
+                } else {
+                    self.device.end_screen_session(&session.runtime, &key);
+                }
+            }
         }
     }
 
@@ -1535,7 +1556,6 @@ impl Desktop {
         let id = self.request_id;
         let mut frame = json!({"jsonrpc":"2.0","id":id,"method":method});
         frame["params"] = params;
-        #[cfg(windows)]
         if let Call::Create { profile, .. } = &action
             && let Some(mut ready) = self.device.skills.pending(profile)
         {
@@ -1805,7 +1825,7 @@ impl Desktop {
                     if this.active_profile() != owner {
                         return;
                     }
-                    this.model_controls.defaults = defaults;
+                    this.model_controls.defaults.insert(owner, defaults);
                     if this
                         .shown_model()
                         .is_some_and(|model| session_status::is_codex(&model.provider))
@@ -1913,6 +1933,23 @@ impl Desktop {
     }
 
     fn frame(&mut self, frame: Value, window: &mut Window, cx: &mut Context<Self>) {
+        if frame["id"]==format!("lite-device-{}",self.device.epoch) && frame["method"].is_null() {
+            self.device.capabilities.enabled=frame["result"]["server_requests"].as_array().is_some_and(|s|s.iter().any(|v|v=="plugin.request"));
+            self.announce_desktop(cx);
+            return;
+        }
+        if frame["id"].as_str().is_some_and(|s|s.starts_with("lite-presence-")) && frame["method"].is_null(){
+            self.desktop_presence(&frame,cx);
+            return;
+        }
+        if frame["id"].as_str().is_some_and(|s|s.starts_with("lite-relay-")) && frame["method"].is_null(){
+            self.relay_status(&frame,cx);
+            return;
+        }
+        if frame["method"] == "plugin.request" {
+            self.plugin_request(&frame,window,cx);
+            return;
+        }
         if frame["method"] == "display.install.sudo" && !frame["id"].is_null() {
             self.screen_sudo_request(&frame, window, cx);
             return;
@@ -1945,6 +1982,13 @@ impl Desktop {
             let event = &frame["params"];
             let sid = string(event, "session_id");
             let kind = string(event, "type");
+            if kind == "request.cancel" && event["payload"]["method"]=="plugin.request" {
+                #[cfg(windows)]
+                self.device.cancel_mcp(sid, &event["payload"]["id"]);
+                #[cfg(not(windows))]
+                self.device.relay.cancel(sid,&event["payload"]["id"].to_string());
+                return;
+            }
             if kind.starts_with("display.")
                 || (kind == "request.cancel" && event["payload"]["method"] == "display.install.sudo")
             {
@@ -2015,6 +2059,7 @@ impl Desktop {
                 .get(sid)
                 .cloned()
                 .unwrap_or_else(|| sid.to_owned());
+            if kind=="session.reclaimed" { self.device.relay.end(sid); }
             // Only live socket events can open Screen. Snapshot and reconnect
             // replay go through the session reducer without this side effect.
             if kind == "tool.start" {
@@ -2042,7 +2087,7 @@ impl Desktop {
             };
             #[cfg(windows)]
             if kind == "session.reclaimed" {
-                self.device.end_screen_session(sid, &key);
+                self.device.end_screen_session(&session.runtime, &key);
             }
             if matches!(kind, "session.replay_gap" | "session.reclaimed") {
                 session.attached = false;
@@ -2101,9 +2146,10 @@ impl Desktop {
             let peer_prompt = (!self.canonical && kind == "message.start" && session.seq > old_seq)
                 .then(|| session.missing_prompt_sequence().map(|seq| (session.runtime.clone(), session.profile.clone(), seq)))
                 .flatten();
-            #[cfg(windows)]
             if kind == "message.complete" && !session.running {
-                self.device.finish_screen_turn(sid, &key);
+                self.device.relay.end(sid);
+                #[cfg(windows)]
+                self.device.finish_screen_turn(&session.runtime, &key);
             }
             let completed = was_running && !session.running && kind == "message.complete";
             if self.selected.as_deref() == Some(key.as_str()) {
@@ -2545,7 +2591,7 @@ impl Desktop {
             #[cfg(windows)]
             self.events.remove(&old_runtime);
             #[cfg(windows)]
-            self.device.end_screen_session(&old_runtime, "");
+            self.device.end_screen_session(&old_runtime, key);
             self.aliases.remove(&old_runtime);
         }
         if response["messages_omitted"] != true && response["hydrating"] != true {
@@ -2724,7 +2770,6 @@ impl Desktop {
                 },
             );
             self.persist(cx);
-            #[cfg(windows)]
             self.sync_profile_skill(&profile, cx);
             self.create_chat(draft, request, profile, launch, false);
             cx.notify();
@@ -3041,6 +3086,7 @@ impl Desktop {
             };
             session.live.push(Row::User(row));
         }
+        self.device.relay.begin(&session.runtime,&session.profile);
         if !self.call(
             "prompt.submit",
             params,
@@ -3114,6 +3160,7 @@ impl Desktop {
                 string(response, "admission_id").to_owned(),
                 prepared.display_text().into(),
                 response["sequence"].as_u64().unwrap_or(u64::MAX),
+                false,
                 false,
             );
         } else if !session.refresh && matches!(status, "started" | "streaming") {
@@ -3201,6 +3248,10 @@ impl Desktop {
         if self.canonical {
             params["execution_generation"] = json!(session.generation);
         }
+        #[cfg(windows)]
+        self.device.stop_screen_turn(&session.runtime, &key);
+        #[cfg(not(windows))]
+        self.device.relay.end(&session.runtime);
         self.call("session.interrupt", params, Call::Stop(key));
     }
 

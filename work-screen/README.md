@@ -41,7 +41,7 @@ Lite 使用 Windows 当前用户的数据保护功能保存通道和未处理内
 
 使用 `lite-control inspect` 查看控件。画布操作默认按控件选择输入方式，例如 `lite-control drag --window HWND --revision REV --path "M 40 80 Q 60 20 100 80"`。每笔使用最新截图的坐标和版本号。显式指定模拟笔可能影响系统鼠标。工作屏找不到弹窗时，可以列出各屏幕的窗口，核对所属程序。智能调度允许同一任务同时使用主屏窗口和工作屏窗口。
 
-Windows 11 24H2 及以上版本会自动检测兼容的精确式触摸板。工作屏触控期间，Lite 可补偿被系统抑制的单指移动、左键点击及双指纵向滚动。点击和滚动只发往主屏当前活动窗口的客户区。忽略窗口消息的应用可能无法响应。
+工作屏运行时，Lite 可为兼容的精确式触控板补偿丢失的移动、点击、按压拖动和双指纵向滚动。
 
 - **查看进度**　拖动预览窗可以移动它，拖动边角可以调整大小。隐藏预览后任务继续运行，可从聊天工具条重新打开。
 - **人工协助**　需要登录或验证时，Hermes 可以把指定窗口交给你。请在应用中完成操作，再点「已完成，继续」。其他窗口仍可留在工作屏。
@@ -58,6 +58,19 @@ Windows 11 24H2 及以上版本会自动检测兼容的精确式触摸板。工�
 
 `inspect` 会列出每个控件支持的操作。可以读取文本或表格单元格，设置开关、选择列表项、展开节点或调节数值。`fill` 一次填写最多八个空字段，逐项检查结果。中断时保留已填内容，提交前单独核对。
 
+## LiteDisplay 联调
+
+仅用于已单独安装 LiteDisplay 驱动的 Windows 测试机。使用 LiteDisplay 0.7.0 SDK 与协议 1 驱动。普通构建使用 VirtualDrivers。
+
+在 Hermes Desktop Lite 仓库根目录运行以下 PowerShell 命令。独立构建目录为 `target/litedisplay`。
+
+```powershell
+.\scripts\pack-work-screen.ps1 -LiteCUA ..\..\..\LiteCUA -LiteDisplaySdk ..\..\..\LiteDisplay
+cargo --config "profile.litedisplay.inherits='release'" build --profile litedisplay --features litedisplay --locked --bin hermes-desktop-lite
+```
+
+在「设置 → 网关连接 → 电脑使用」检测 LiteDisplay，选择「仅工作屏」后开始测试。驱动检测只验证设备接口。实际开屏时还需确认扩展屏和首帧。若超时，请检查测试机是否已亮屏并解锁。更换版本前先结束工作屏会话。
+
 ## 兼容与构建
 
 主屏和工作屏使用 Lite 的本地控制引擎。网关通过 `cua-driver` 兼容命令访问 `lite-control.exe`。该命令支持服务启停、工具发现、会话管理、截图、控件令牌和输入操作。令牌绑定当前会话、目标窗口和观察版本。窗口移动、重新截图或会话结束后，请使用新观察结果。
@@ -66,7 +79,7 @@ Windows 11 24H2 及以上版本会自动检测兼容的精确式触摸板。工�
 
 标准设备链路使用 `client.capabilities`、`device.authorize` 和 `device.exec`。网关保留自己的前台审批和工具权限。扩展能力通过本机 `lite-control` 命令调用。预览在本机渲染，工作屏与网关的远端 Screen 查看器相互独立。
 
-Rust 构建直接嵌入 `assets/device/work-screen-x64.zip`。重新构建助手需要 PowerShell 7 和 .NET 8 SDK。构建脚本会下载并校验两个官方 x64 驱动包的 SHA-256。Windows 10 使用 [24.12.24](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/tag/24.12.24)，Windows 11 使用 [26.12.3](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/tag/26.12.3)。离线构建时可通过 `-Windows10Archive` 和 `-DriverArchive` 指定各自的压缩包。
+Rust 客户端直接嵌入 `assets/device/work-screen-x64.zip`。重建控制引擎需要 PowerShell 7、Rust MSVC x64 和 [LiteCUA 源码](https://github.com/hejuntt1014/LiteCUA)。运行 `scripts/pack-work-screen.ps1 -LiteCUA <源码目录>`。脚本校验并嵌入 Windows 10 和 11 的签名驱动。离线构建可通过 `-Windows10Archive` 和 `-DriverArchive` 指定本地压缩包。
 
 在 Lite 仓库根目录运行以下命令。
 

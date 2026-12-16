@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use tokio::{runtime::Handle, sync::mpsc, time};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async,
-    tungstenite::{Error as WebSocketError, Message, client::IntoClientRequest},
+    tungstenite::{Error as WebSocketError, Message, client::IntoClientRequest, protocol::CloseFrame},
 };
 use url::Url;
 
@@ -165,6 +165,46 @@ impl fmt::Display for ConnectionRefused {
 
 impl std::error::Error for ConnectionRefused {}
 
+fn check_close(frame: Option<CloseFrame>) -> Result<()> {
+    if frame.is_some_and(|f| matches!(u16::from(f.code), 1008 | 4401 | 4403)) {
+        return Err(ConnectionRefused(tr("网关拒绝了此认证")).into());
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Reconnect {
+    online_once: bool,
+    failures: u32,
+}
+
+impl Reconnect {
+    fn connected(&mut self) {
+        self.online_once = true;
+        self.failures = 0;
+    }
+
+    fn next_delay(&mut self, local: bool) -> Option<Duration> {
+        self.failures = self.failures.saturating_add(1);
+        // A local ticket broker pins one process and loopback port. A replacement
+        // instance must be discovered by a new local connection.
+        if local && self.failures >= 7 {
+            return None;
+        }
+        // A new address may be wrong. Give a cold gateway two minutes to start.
+        if !self.online_once && self.failures >= 14 {
+            return None;
+        }
+        let seconds = match self.failures {
+            1..=4 => 1 << (self.failures - 1),
+            5..=13 => 12,
+            14..=19 => 30,
+            _ => 60,
+        };
+        Some(Duration::from_secs(seconds))
+    }
+}
+
 #[derive(Clone)]
 pub struct Gateway {
     pub url: Url,
@@ -307,6 +347,10 @@ impl Gateway {
             && self.auth == other.auth
             && self.token == other.token
             && self.local.is_some() == other.local.is_some()
+    }
+
+    pub(crate) fn device_key(&self) -> &str {
+        if self.is_local() { "local" } else if let Some(target)=self.ssh_target(){ target.url.as_str() } else { self.url.as_str() }
     }
 
     pub fn is_local(&self) -> bool {
@@ -1159,30 +1203,29 @@ impl Gateway {
     }
 
     async fn run(self, tx: mpsc::UnboundedSender<Update>) {
-        let mut failures = 0_u32;
+        let mut reconnect = Reconnect::default();
         loop {
-            let result = self.socket(&tx, &mut failures).await;
+            let result = self.socket(&tx, &mut reconnect).await;
             let (reason, denied) = match result {
                 Ok(false) => return,
                 Ok(true) => (tr("连接已断开").to_owned(), false),
                 Err(error) => {
-                    let denied = error.is::<ConnectionRefused>();
+                    let denied = error.is::<ConnectionRefused>()
+                        || error.downcast_ref::<reqwest::Error>().is_some_and(|err| {
+                            matches!(err.status(), Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN))
+                        });
                     (error.to_string(), denied)
                 }
             };
-            failures = failures.saturating_add(1);
-            let delay = Duration::from_secs(1 << (failures - 1).min(4));
-            if tx
-                .send(Update::Offline {
-                    reason,
-                    retry: !denied && failures < 7,
-                })
-                .is_err()
-                || denied
-                || failures >= 7
+            let delay = if denied { None } else { reconnect.next_delay(self.is_local()) };
+            // Offline tears down active device calls and resets the UI. Only report
+            // a transition, including a terminal failure after a period of retries.
+            if (!reconnect.online_once || reconnect.failures == 1 || delay.is_none())
+                && tx.send(Update::Offline { reason, retry: delay.is_some() }).is_err()
             {
                 return;
             }
+            let Some(delay) = delay else { return };
             time::sleep(delay).await;
         }
     }
@@ -1259,14 +1302,10 @@ impl Gateway {
                             return Ok(value["params"]["payload"].clone());
                         }
                     }
-                    Message::Close(close)
-                        if close.as_ref().is_some_and(|close| {
-                            matches!(u16::from(close.code), 1008 | 4401 | 4403)
-                        }) =>
-                    {
-                        return Err(ConnectionRefused(tr("网关拒绝了此认证")).into());
+                    Message::Close(close) => {
+                        check_close(close)?;
+                        break;
                     }
-                    Message::Close(_) => break,
                     Message::Ping(_) => socket.flush().await.map_err(websocket_failure)?,
                     _ => {}
                 }
@@ -1289,14 +1328,14 @@ impl Gateway {
     ) -> Result<String> {
         let bearer = match (self.bearer().await?, sign_in) {
             (Some(bearer), _) => bearer,
-            (None, Some(tx)) => self.login(tx).await?,
+            (None, Some(tx)) => self.interactive_login(tx).await?,
             (None, None) => return Err(ConnectionRefused(tr("请先在浏览器完成网关登录")).into()),
         };
         let mut response = self.request_ws_ticket(&bearer).await?;
         if response.status() == StatusCode::UNAUTHORIZED {
             let next = match (self.refresh_bearer(Some(&bearer)).await?, sign_in) {
                 (Some(bearer), _) => bearer,
-                (None, Some(tx)) => self.login(tx).await?,
+                (None, Some(tx)) => self.interactive_login(tx).await?,
                 (None, None) => {
                     return Err(ConnectionRefused(tr("远程登录已过期，请重新登录")).into());
                 }
@@ -1322,6 +1361,12 @@ impl Gateway {
             .context(tr("网关未返回连接票据"))
     }
 
+    async fn interactive_login(&self, tx: &mpsc::UnboundedSender<Update>) -> Result<String> {
+        self.login(tx).await.map_err(|err| {
+            anyhow::Error::new(ConnectionRefused(tr("登录未获授权"))).context(err.to_string())
+        })
+    }
+
     async fn request_ws_ticket(&self, bearer: &str) -> Result<reqwest::Response> {
         Ok(self
             .http
@@ -1345,8 +1390,10 @@ impl Gateway {
         Ok(version)
     }
 
-    async fn socket(&self, tx: &mpsc::UnboundedSender<Update>, failures: &mut u32) -> Result<bool> {
-        let (mut socket, ready, version) = self.open_socket(Some(tx)).await?;
+    async fn socket(&self, tx: &mpsc::UnboundedSender<Update>, reconnect: &mut Reconnect) -> Result<bool> {
+        // Silent renewals are fine; only an initial connection may request a browser login.
+        let sign_in = (!reconnect.online_once).then_some(tx);
+        let (mut socket, ready, version) = self.open_socket(sign_in).await?;
         let capability_id = "lite-capabilities";
         let capabilities = json!({"jsonrpc":"2.0", "id":capability_id,
             "method":"client.capabilities", "params":{"server_requests":true}});
@@ -1373,7 +1420,10 @@ impl Gateway {
                         }
                         early_frames.push(value);
                     }
-                    Message::Close(_) => break,
+                    Message::Close(close) => {
+                        check_close(close)?;
+                        break;
+                    }
                     Message::Ping(_) => socket.flush().await?,
                     _ => {}
                 }
@@ -1397,7 +1447,7 @@ impl Gateway {
             .to_owned();
         let canonical = ready["session_authority"] == true;
         let heartbeat = ready["heartbeat"] == true;
-        *failures = 0;
+        reconnect.connected();
         if tx
             .send(Update::Online {
                 out,
@@ -1458,7 +1508,11 @@ impl Gateway {
                                             upload_acks.send_replace(offset);
                                         }
                                     }
-                                    Some(Message::Close(_)) | None => return Ok(true),
+                                    Some(Message::Close(close)) => {
+                                        check_close(close)?;
+                                        return Ok(true);
+                                    }
+                                    None => return Ok(true),
                                     _ => {}
                                 }
                             }
@@ -1487,7 +1541,10 @@ impl Gateway {
                                 return Ok(false);
                             }
                         }
-                        Message::Close(_) => return Ok(true),
+                        Message::Close(close) => {
+                            check_close(close)?;
+                            return Ok(true);
+                        }
                         Message::Ping(_) => writer.flush().await?,
                         _ => {}
                     }

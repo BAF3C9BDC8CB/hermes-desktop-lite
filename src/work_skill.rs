@@ -17,7 +17,15 @@ const CONTENT: &str = include_str!("../skills/lite-desktop-control/SKILL.md");
 
 // Recognize only exact revisions whose guidance is included in CONTENT.
 // The second 2.0.0 variant adds screenshot coordinates and draft verification.
-const BUNDLED: [&str; 15] = [
+const BUNDLED: [&str; 23] = [
+    "4a183099bc07301be20023921a8a697a4d1319769c306b4bf695b60625dc3d2a",
+    "8f7076f275269bfbe978ff3011981a83d192a94fad3007f97d8ac529f92b46cf",
+    "1a72b3ddebbea372716a8c9750ff903e7a733d84dbc848b02065a1f46c11681a",
+    "4dc46e753a42a7e184484a087581b6b00726cace97023842126536176ccb8dda",
+    "f584417e2b4595213031308f29710b6145390a2d1df7341c9125ac2b838894ce",
+    "82bdfcfed21dff2d56c9174d4cd71f067171b361f10a5eaf882d09cec1353fdd",
+    "c7a184433fed0027925c9c4b85094eca1c1ece2f5afbef319ff6e4e2e9edf8f2",
+    "8193ccc6a42f53f03ef6efeb75ecb4d23024e563f83bc9b9cc8d97ba8c14b117",
     "9af8af4acac61c6fafb4959e9339d82b98e592729c8cefe84ae15fa7415fecfa",
     "594d0a89056fbc22bedad605a39506b990e0873cd240633862e713eaf2302ee5",
     "8384a45d4106c573b2b646f08f39fd6ba4c6dbffa3faaca9872f573bef0bfb14",
@@ -78,15 +86,14 @@ fn supplement(raw: &str) -> Option<String> {
     if !raw
         .lines()
         .any(|l| l.trim() == "name: lite-desktop-control")
-        || raw.contains(EVENTS_HEADING)
-        || raw.contains("lite-event capabilities")
+        || (raw.contains("litecua_status") && raw.contains("desktop_mcp_servers"))
     {
         return None;
     }
     let section = CONTENT
         .split_once(EVENTS_HEADING)?
         .1
-        .split_once("## Prerequisites")?
+        .split_once("## Windows compatibility path")?
         .0
         .trim();
     // Update only the unmodified old discovery line. All local instructions stay verbatim.
@@ -99,7 +106,11 @@ fn supplement(raw: &str) -> Option<String> {
             1,
         );
     }
-    Some(format!("{content}\n\n{EVENTS_HEADING}\n\n{section}\n"))
+    if !raw.contains(EVENTS_HEADING) && !raw.contains("lite-event capabilities"){
+        content.push_str(&format!("\n\n{EVENTS_HEADING}\n\n{section}"));
+    }
+    let routing=CONTENT.split_once("## Identify the connected desktop")?.1.split_once("## When to Use")?.0.trim();
+    Some(format!("{content}\n\n## Identify the connected desktop\n\n{routing}\n"))
 }
 async fn sync(gateway: &Gateway, profile: &str) -> Result<State> {
     let mut extendable = false;
@@ -242,10 +253,10 @@ impl Desktop {
             .get(self.active_profile())
             .map(|e| e.state)
         {
-            Some(State::Extendable) => tr("保留自定义内容，可补充本地事件用法"),
+            Some(State::Extendable) => tr("已保留自定义内容，可补充桌面工具说明"),
             Some(State::Ready) => tr("技能已就绪，新对话可用"),
             Some(State::Syncing) => tr("正在同步电脑控制技能"),
-            Some(State::Preserved) => tr("保留当前配置档案的技能设置"),
+            Some(State::Preserved) => tr("已保留此档案的技能设置和自定义内容"),
             Some(State::Unavailable) => tr("网关不支持技能同步，可使用标准控制"),
             Some(State::Failed) => tr("技能同步失败，标准控制仍可用"),
             None => tr("首次使用时同步至当前对话的配置档案"),

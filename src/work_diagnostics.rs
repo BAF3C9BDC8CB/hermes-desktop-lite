@@ -73,7 +73,11 @@ impl Desktop {
 
     pub(super) fn display_diagnosis(&self, cx: &mut Context<Self>) -> Option<Div> {
         let report = self.settings_view.display_report.as_ref()?;
-        let title = display_state(report["state"].as_str()?);
+        let title = match (report["backend"].as_str(), report["state"].as_str()?) {
+            (Some("litedisplay"), "ready") => tr("LiteDisplay 驱动已就绪"),
+            (Some("litedisplay"), "driver_error") => tr("无法读取 LiteDisplay 驱动信息"),
+            (_, state) => display_state(state),
+        };
         let restart = report["can_restart"] == true && self.device.work.is_none();
         let repair = restart && report["can_repair"] == true;
         let hint = if repair {

@@ -890,10 +890,12 @@ impl Desktop {
             ("remote-queue", index),
             if changing {
                 tr("正在更新")
+            } else if entry.automation {
+                tr("后台通知待处理")
             } else {
                 tr("排队中")
             },
-            entry.text.clone(),
+            entry.preview(),
         );
         if self.canonical && !entry.id.is_empty() && !changing {
             let session = key.to_owned();

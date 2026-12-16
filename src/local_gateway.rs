@@ -255,7 +255,7 @@ fn cli(executable: &PathBuf) -> Command {
     command
 }
 
-fn hermes_command() -> Option<PathBuf> {
+pub(crate) fn hermes_command() -> Option<PathBuf> {
     let name = if cfg!(windows) {
         "hermes.exe"
     } else {

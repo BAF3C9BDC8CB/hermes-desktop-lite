@@ -11,11 +11,15 @@ use crate::{
     i18n::text as tr,
 };
 
+#[path = "mcp_local.rs"]
+pub(crate) mod local;
+
 const SERVERS: &str = "api/mcp/servers";
 
 #[derive(Clone)]
 pub(super) struct Scope {
     pub gateway: Gateway,
+    pub local: bool,
     pub profile: String,
 }
 
@@ -113,6 +117,7 @@ impl ToolFilter {
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub(super) enum Op {
+    Import,
     List,
     Read,
     Add,
@@ -128,6 +133,7 @@ pub(super) enum Op {
 #[derive(Debug, PartialEq)]
 pub(super) enum Failure {
     Missing,
+    Invalid,
     Changed,
     Failed,
     Denied,
@@ -159,6 +165,7 @@ fn segment(name: &str) -> Result<String, Failure> {
 impl Op {
     fn route(self, name: &str) -> Result<(Method, String), Failure> {
         Ok(match self {
+            Self::Import => return Err(Failure::Denied),
             Self::List => (Method::GET, SERVERS.into()),
             Self::Read => (Method::GET, "api/config".into()),
             Self::Add => (Method::POST, SERVERS.into()),
@@ -207,6 +214,7 @@ impl Scope {
         mut body: Option<Value>,
         original: Option<Value>,
     ) -> Result<Reply, Failure> {
+        if self.local { return local::run(&self,op,key,body,original).await; }
         if op == Op::Edit {
             let config = self.send(Op::Read, "", None).await?;
             body = Some(replacement(

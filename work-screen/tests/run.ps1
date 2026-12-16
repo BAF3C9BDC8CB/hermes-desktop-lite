@@ -197,7 +197,7 @@ try {
         $longPath='M 48 165 '+('Q 180 195 360 170 L 48 165 '*8)+'Z'
         $ink=Run-Tool drag --via pen --window $h --revision $obs.revision --path $longPath
         $after=Read-Fixture
-        Assert-Condition ($ink.route -eq 'work_pen' -and $after.penDown -eq $before.penDown+1 -and $after.penUp -eq $before.penUp+1 -and $after.penMoves -gt $before.penMoves) 'explicit pen contact, updates and release'
+        Assert-Condition ($ink.route -eq 'window_message' -and $ink.requested_via -eq 'pen' -and $after.penDown -eq $before.penDown -and $after.downs -eq $before.downs+1 -and $after.ups -eq $before.ups+1 -and $after.moves -gt $before.moves) 'legacy pen request uses isolated drag with paired release'
         Assert-Condition ($after.noActivate) 'existing no-activate style preserved'
         Set-Content -LiteralPath (Join-Path $work.FullName 'freeze') -Value 'stall'
         Start-Sleep -Milliseconds 250

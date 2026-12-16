@@ -11,11 +11,12 @@ use tokio::{
 };
 use uuid::Uuid;
 
-const LIMIT: usize = 32768;
+const LIMIT: usize = 384 * 1024;
 pub(crate) const ENV: &str = "HERMES_LITE_EVENT_ENDPOINT";
 pub(crate) const PYTHON: &str = include_str!("../assets/device/lite_events.py");
 const HELP: &str = r#"lite-event capabilities | create NAME [--until UNIX_SECONDS] | list | status | read EVENT_ID | stop CHANNEL_ID | revoke CHANNEL_ID
-lite-event emit CHANNEL_ID UNIQUE_KEY < data.json   (JSON stdin, 32 KiB total request)
+lite-event emit CHANNEL_ID UNIQUE_KEY < data.json   (JSON stdin, up to 32000 bytes of data)
+The request operation emit also accepts image_jpeg (base64 JPEG, up to 256 KiB decoded).
 lite-event ack EVENT_ID                           (release processed data)
 lite-event request < request.json                 (flat {op,channel,key,data} or {op:"read",id})
 lite-event python                                (print Python module)
