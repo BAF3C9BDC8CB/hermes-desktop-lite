@@ -55,6 +55,18 @@ jobs:
         run: |
           rustup show active-toolchain
           rustup target add "${{ matrix.target }}"
+      - name: Build the LiteCUA engine
+        # Linux and macOS ship LiteCUA's lite-control inside Lite, as Windows
+        # ships its engine. Switch the ref to main once feat/linux-macos merges.
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          LITECUA_REF: feat/linux-macos
+          TARGET: ${{ matrix.target }}
+        run: |
+          git clone --depth 1 --branch "$LITECUA_REF" https://github.com/hejuntt1014/LiteCUA.git "$RUNNER_TEMP/litecua"
+          cargo build --locked --release --manifest-path "$RUNNER_TEMP/litecua/unix/Cargo.toml" --target "$TARGET"
+          echo "HERMES_LITE_UNIX_ENGINE_BUILD=$RUNNER_TEMP/litecua/unix/target/$TARGET/release/lite-control" >> "$GITHUB_ENV"
       - name: Test
         run: cargo test --locked --profile dist --target "${{ matrix.target }}"
       - name: Build

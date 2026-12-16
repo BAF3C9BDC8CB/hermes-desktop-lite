@@ -15,6 +15,7 @@ fn main() {
             }
         }
     }
+    unix_engine();
     #[cfg(windows)]
     {
         println!("cargo:rerun-if-changed=assets/hermes.rc");
@@ -40,6 +41,28 @@ fn main() {
         let id: String = Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect();
         println!("cargo:rustc-env=LITE_DEVICE_RUNTIME_ID={id}");
     }
+}
+
+/// LiteCUA's Linux and macOS engine, shipped inside Lite as the Windows engine
+/// is. Point HERMES_LITE_UNIX_ENGINE_BUILD at a built `lite-control` for the
+/// target (LiteCUA `unix/`); without it Lite looks for one next to itself.
+fn unix_engine() {
+    const VAR: &str = "HERMES_LITE_UNIX_ENGINE_BUILD";
+    println!("cargo::rustc-check-cfg=cfg(lite_engine_embedded)");
+    println!("cargo:rerun-if-env-changed={VAR}");
+    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if os != "linux" && os != "macos" {
+        return;
+    }
+    let Some(path) = std::env::var_os(VAR) else { return };
+    let path = std::path::Path::new(&path).canonicalize().expect("HERMES_LITE_UNIX_ENGINE_BUILD must name a built lite-control");
+    println!("cargo:rerun-if-changed={}", path.display());
+    let bytes = std::fs::read(&path).expect("read lite-control");
+    // FNV-1a: a new folder whenever the engine changes.
+    let id = bytes.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3));
+    println!("cargo:rustc-cfg=lite_engine_embedded");
+    println!("cargo:rustc-env=LITE_UNIX_ENGINE_FILE={}", path.display());
+    println!("cargo:rustc-env=LITE_UNIX_ENGINE_ID={id:016x}");
 }
 
 /// ONNX Runtime for the pet's 高清 (`src/pet_hd.rs`). Microsoft's Windows build

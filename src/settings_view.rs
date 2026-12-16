@@ -884,7 +884,7 @@ impl Desktop {
                 #[cfg(windows)]
                 { (access_available && self.device_mode() != DeviceMode::Off).then(||self.work_preferences(cx)) }
                 #[cfg(not(windows))]
-                { None::<Div> }
+                { (access_available && self.device_mode() != DeviceMode::Off).then(|| self.unix_work_preferences(cx)).flatten() }
             })
             .when(cfg!(windows) && access_available && self.device_mode() != DeviceMode::Off && self.work_prefs().mode == crate::settings::ScreenMode::Main, |panel| {
                 panel.child(setting_row(tr("控制指针"), Some(tr("共享时鼠标停在操作位置。独立模式下，前台操作后会尝试归位，手动移动鼠标可接管。")),

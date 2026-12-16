@@ -3054,6 +3054,8 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         prepared.staging = false;
+        #[cfg(not(windows))]
+        self.unix_resume_chat(&key);
         let wire_text = prepared.wire_text();
         let wire_text = self.agent_wire_text(&key, &wire_text).unwrap_or(wire_text);
         self.workspace_mut()
