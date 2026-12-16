@@ -9,7 +9,6 @@ pub(crate) struct Host {
     pub shell: Option<PathBuf>,
     pub engine: Option<PathBuf>,
     pub home: PathBuf,
-    #[cfg(windows)]
     gateway_cli: Option<PathBuf>,
     #[cfg(windows)]
     independent_pointer: bool,
@@ -43,6 +42,41 @@ fn locate_driver(home: &Path) -> Option<PathBuf> {
     }).max_by_key(|(v,_)| v.clone()).map(|(_,file)| file)
     .or_else(|| path_entries().chain([home.join(".local/bin"), PathBuf::from("/opt/homebrew/bin"),
         PathBuf::from("/usr/local/bin")]).map(|dir| dir.join("cua-driver")).find(executable))
+}
+
+/// LiteCUA's Linux and macOS engine. It speaks the cua-driver command line,
+/// so the gateway reaches it through the same adapter name.
+#[cfg(not(windows))]
+fn locate_litecua() -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let executable = |path: &PathBuf| path.metadata()
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+    env::var_os("HERMES_LITE_UNIX_ENGINE").map(PathBuf::from).filter(|p| p.is_absolute()).into_iter()
+        .chain(env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join("lite-control"))))
+        .chain(dirs::data_local_dir().map(|d| d.join("HermesDesktopLite/litecua/lite-control")))
+        .find(executable)
+}
+
+/// Write the cua-driver adapter for the LiteCUA engine. Gateway shell
+/// snapshots keep the path, so it lives outside the temporary directory.
+#[cfg(not(windows))]
+fn unix_gateway_cli() -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = dirs::data_local_dir()?.join("HermesDesktopLite").join("device-tools");
+    std::fs::create_dir_all(&dir).ok()?;
+    let file = dir.join("cua-driver");
+    let script = include_str!("device_cua_unix.sh");
+    let current = std::fs::read(&file).ok();
+    if current.as_deref() != Some(script.as_bytes())
+        || file.metadata().is_ok_and(|m| m.permissions().mode() & 0o111 == 0)
+    {
+        use std::io::Write;
+        let mut staged = tempfile::NamedTempFile::new_in(&dir).ok()?;
+        staged.write_all(script.as_bytes()).ok()?;
+        staged.as_file().set_permissions(std::fs::Permissions::from_mode(0o755)).ok()?;
+        staged.persist(&file).ok()?;
+    }
+    Some(dir)
 }
 
 fn locate_shell() -> Option<PathBuf> {
@@ -103,8 +137,12 @@ pub(crate) fn shell_path(path: &Path) -> String {
 impl Host {
     pub fn detect(_independent_pointer: bool) -> Option<Self> {
         let home = dirs::home_dir()?;
+        // Prefer LiteCUA. Keep the official driver as the fallback.
         #[cfg(not(windows))]
-        let engine = locate_driver(&home);
+        let (engine, gateway_cli) = match locate_litecua().and_then(|e| Some((e, unix_gateway_cli()?))) {
+            Some((engine, cli)) => (Some(engine), Some(cli)),
+            None => (locate_driver(&home), None),
+        };
         #[cfg(windows)]
         let runtime_dir = crate::device_runtime::directory()?;
         #[cfg(windows)]
@@ -140,7 +178,6 @@ impl Host {
             runtime_dir,
             #[cfg(windows)]
             ready: Default::default(),
-            #[cfg(windows)]
             gateway_cli,
             shell,
             engine,
@@ -188,6 +225,12 @@ impl Host {
 
     #[cfg(windows)]
     pub fn control(&self) -> PathBuf { self.runtime_dir.join("lite-control.exe") }
+
+    /// The LiteCUA engine on Linux and macOS, when Lite found one.
+    #[cfg(not(windows))]
+    pub fn litecua(&self) -> Option<&Path> {
+        self.gateway_cli.as_ref().and(self.engine.as_deref())
+    }
 
     pub fn environment(&self, command: &mut tokio::process::Command) {
         command.env_clear();
@@ -249,6 +292,15 @@ impl Host {
                 command.env("HERMES_LITE_HELPER", shell_path(&exe));
                 command.env("HERMES_LITE_OWNER", std::process::id().to_string());
             }
+        }
+        #[cfg(not(windows))]
+        let paths = self.gateway_cli.iter().cloned().chain(paths);
+        #[cfg(not(windows))]
+        if let (Some(engine), Some(dir)) = (self.litecua(), &self.gateway_cli) {
+            command.env("HERMES_LITE_ENGINE", engine);
+            command.env("HERMES_LITE_GATEWAY_CLI", dir.join("cua-driver"));
+            command.env("LITE_CONTROL_BIN", engine);
+            command.env("HERMES_LITE_OWNER", std::process::id().to_string());
         }
         if let Ok(path) = env::join_paths(paths) {
             command.env("PATH", path);

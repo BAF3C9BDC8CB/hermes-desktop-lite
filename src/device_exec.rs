@@ -144,11 +144,21 @@ async fn collect(
     }
 }
 
+/// How a LiteCUA call on Linux or macOS is bound: the chat that owns the
+/// screen, the control mode, and the work screen's display variables.
+#[cfg(not(windows))]
+pub(crate) struct Binding {
+    pub mode: &'static str,
+    pub session: String,
+    pub display: Vec<(String, String)>,
+}
+
 pub(crate) async fn run(
     host: std::sync::Arc<Host>,
     script: Script,
     #[cfg(windows)] endpoint: Option<String>,
     #[cfg(windows)] route: Option<crate::device_workspace::Route>,
+    #[cfg(not(windows))] binding: Option<Binding>,
     mut cancel: oneshot::Receiver<()>,
 ) -> Result<Value> {
     let shell = host
@@ -172,6 +182,21 @@ pub(crate) async fn run(
     if let Some(route) = route {
         cmd.env("HERMES_LITE_SCOPED_CONTROL", &route.exe);
         route.configure(&mut cmd);
+    }
+    #[cfg(not(windows))]
+    if let Some(binding) = binding {
+        cmd.env("LITE_CONTROL_SESSION", &binding.session)
+            .env("LITE_CONTROL_SCOPED", "1")
+            .env("LITE_CONTROL_PARENT", std::process::id().to_string())
+            .env("LITE_CONTROL_MODE", binding.mode);
+        for (key, value) in binding.display {
+            // Programs started here open on the work screen. The engine keeps
+            // the user's own display as its main screen.
+            if let Some(own) = std::env::var_os(&key) {
+                cmd.env(format!("LITECUA_HOST_{key}"), own);
+            }
+            cmd.env(key, value);
+        }
     }
     // Stage the shell before attaching its process tree. No requested code runs before the gate opens.
     const GATE: &str = r#"IFS= read -r gate && [ "$gate" = start ] || exit 126

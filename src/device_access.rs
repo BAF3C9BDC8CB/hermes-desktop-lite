@@ -27,9 +27,12 @@ mod relay;
 
 type Sender = mpsc::UnboundedSender<Outgoing>;
 
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 #[path = "screen_command.rs"]
 mod screen_command;
+#[cfg(not(windows))]
+#[path = "unix_work.rs"]
+mod unix_work;
 #[cfg(windows)]
 #[path = "screen_queue.rs"]
 mod screen_queue;
@@ -52,6 +55,8 @@ pub(super) struct DeviceAccess {
     pub(super) relay: relay::Relay,
     #[cfg(not(windows))]
     pub(super) install_status: Option<&'static str>,
+    #[cfg(not(windows))]
+    unix: unix_work::UnixWork,
     pub(super) epoch: Uuid,
     pub(super) skills: super::work_skill::Sync,
     #[cfg(windows)]
@@ -386,6 +391,8 @@ impl Desktop {
             panel: self.device.panel.take(),
             #[cfg(windows)]
             restoring: self.device.restoring.take(),
+            #[cfg(not(windows))]
+            unix: std::mem::take(&mut self.device.unix),
             supported,
             epoch: Uuid::new_v4(),
             ..Default::default()
@@ -727,6 +734,12 @@ impl Desktop {
                 }
             }
         }
+        #[cfg(not(windows))]
+        let binding = self.unix_binding(session, &script.command, &host);
+        #[cfg(not(windows))]
+        if binding.is_some() {
+            self.unix_screen_call(session, &script.command, cx);
+        }
         let (cancel, stop) = oneshot::channel();
         self.device.running.insert(
             exec.clone(),
@@ -744,14 +757,16 @@ impl Desktop {
         let endpoint = self.event_endpoint(field(p,"session_id"), field(p,"profile"), cx);
         #[cfg(windows)]
         let session = session.to_owned();
-        let job = self.runtime.spawn(device_exec::run(
-            host, script,
-            #[cfg(windows)]
-            endpoint,
-            #[cfg(windows)]
-            route,
-            stop,
-        ));
+        #[cfg(windows)]
+        let job = self.runtime.spawn(device_exec::run(host, script, endpoint, route, stop));
+        #[cfg(not(windows))]
+        let job = self.runtime.spawn(async move {
+            let binding = match binding {
+                Some(pending) => Some(pending.resolve().await?),
+                None => None,
+            };
+            device_exec::run(host, script, binding, stop).await
+        });
         cx.spawn_in(window, async move |view, cx| {
             let result = job.await;
             let _ = view.update_in(cx, |this, _, _cx| {
