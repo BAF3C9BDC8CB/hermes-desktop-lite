@@ -328,8 +328,10 @@ fn receipt_positions(session: &Session) -> Vec<(usize, usize)> {
         .iter()
         .enumerate()
         .filter_map(|(index, note)| {
+            // A receipt whose anchor row was rewound/compressed away stays visible at the end
+            // instead of vanishing with the row it was attached to (e.g. `/undo` output).
             let boundary = match note.after {
-                Some(id) => *anchors.get(&id)?,
+                Some(id) => anchors.get(&id).copied().unwrap_or(session.rows.len()),
                 None => 0,
             };
             Some((boundary, index))
