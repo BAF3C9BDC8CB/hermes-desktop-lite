@@ -134,7 +134,7 @@ impl SideRequest {
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Scope {
     pub(super) draft: String,
-    runtime: String,
+    pub(super) runtime: String,
     pub(super) profile: String,
 }
 
@@ -175,6 +175,7 @@ enum Route {
     Local,
     Side(SidePrompt),
     Exec,
+    Desktop,
     LocalOrUnavailable,
     Skill,
 }
@@ -232,7 +233,7 @@ pub(super) struct SlashMenu {
 }
 
 impl Desktop {
-    fn command_scope(&self) -> Scope {
+    pub(super) fn command_scope(&self) -> Scope {
         let session = self
             .selected
             .as_ref()
@@ -857,6 +858,14 @@ impl Desktop {
         true
     }
 
+    /// Clear the composer and close the slash menu after a catalog command handled locally.
+    pub(super) fn clear_command_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer
+            .update(cx, |field, cx| field.set_value("", window, cx));
+        self.draft_changed(cx);
+        self.slash_menu.query = None;
+    }
+
     /// Routes a name that is not a local command through the catalog metadata, falling back
     /// to the old `REMOTE_COMMANDS` whitelist on gateways that send no `commands` map.
     fn run_catalog_command(
@@ -871,12 +880,20 @@ impl Desktop {
             .and_then(|catalog| catalog.meta.get(command))
             .cloned()
         else {
+            if self.run_desktop_slash_command(command, arg, window, cx) {
+                return true;
+            }
             if REMOTE_COMMANDS.iter().any(|(name, _, _)| *name == command) {
                 self.run_remote_slash(command, arg, window, cx);
                 return true;
             }
             return false;
         };
+        if super::slash_commands::is_terminal_only_command(command)
+            && self.run_desktop_slash_command(command, arg, window, cx)
+        {
+            return true;
+        }
         if meta
             .desktop
             .as_deref()
@@ -891,7 +908,19 @@ impl Desktop {
                 self.run_remote_slash(command, arg, window, cx);
                 true
             }
+            Route::Desktop => {
+                if self.run_desktop_slash_command(command, arg, window, cx) {
+                    true
+                } else {
+                    self.banner = Some(tr("此命令需要桌面端本地处理，当前客户端暂不支持").into());
+                    cx.notify();
+                    true
+                }
+            }
             Route::LocalOrUnavailable => {
+                if self.run_desktop_slash_command(command, arg, window, cx) {
+                    return true;
+                }
                 self.banner = Some(tr("此命令需要桌面端本地处理，当前客户端暂不支持").into());
                 cx.notify();
                 true
@@ -1601,6 +1630,11 @@ fn resolve_alias(catalog: Option<&Catalog>, name: &str) -> String {
     if let Some(target) = catalog.and_then(|catalog| catalog.aliases.get(&name)) {
         return target.clone();
     }
+    // `/palette` used to stand in for the inline help alias; once the catalog advertises it,
+    // keep it as its own desktop command instead of rewriting it to `help`.
+    if name == "palette" && catalog.is_some_and(|catalog| catalog.meta.contains_key("palette")) {
+        return name;
+    }
     static_alias(&name).map_or_else(|| name.clone(), str::to_owned)
 }
 
@@ -1734,6 +1768,9 @@ fn build_catalog(response: &Value) -> Catalog {
         legacy_choices(response)
     };
     append_skills(response, &mut choices, commands.is_none(), &mut meta);
+    choices.retain(|choice| {
+        !super::slash_commands::is_terminal_only_command(&choice.name.to_ascii_lowercase())
+    });
     Catalog {
         choices,
         aliases: alias_map(response),
@@ -1784,10 +1821,19 @@ fn command_meta(
             Route::Local
         } else if let Some(kind) = SidePrompt::parse(&name) {
             Route::Side(kind)
-        } else if command["slash_exec"] == true {
-            Route::Exec
-        } else {
+        } else if super::slash_commands::is_desktop_command(&name)
+            && desktop.as_deref() == Some("advanced")
+            && command["slash_exec"] == false
+        {
+            // Advanced desktop-local commands (e.g. /reload) are neither offered to the
+            // generic slash worker nor reported as unavailable.
+            Route::Desktop
+        } else if command["slash_exec"] == false {
             Route::LocalOrUnavailable
+        } else {
+            // `slash_exec: true` or a missing field (plugin / extension commands) both run
+            // through slash.exec; only an explicit `false` means desktop-local.
+            Route::Exec
         };
         let mode = match command["argument_mode"].as_str() {
             Some("options") => ArgumentMode::Options,
@@ -2237,6 +2283,48 @@ mod catalog_tests {
         assert_eq!(names, ["delegation"]);
         assert!(catalog.choices[0].skill);
     }
+
+    #[test]
+    fn plugin_commands_without_slash_exec_route_to_exec() {
+        let response = json!({
+            "categories": [{
+                "name": "Plugin commands",
+                "pairs": [["/delegation", "委托"]]
+            }],
+            "pairs": [],
+            "commands": {
+                "/delegation": {"argument_mode": "text", "desktop": null}
+            }
+        });
+        let catalog = build_catalog(&response);
+        assert_eq!(catalog.meta["delegation"].route, Route::Exec);
+    }
+
+    #[test]
+    fn advanced_desktop_commands_skip_local_or_unavailable_and_terminal_commands_stay_hidden() {
+        let response = json!({
+            "categories": [{
+                "name": "Tools & Skills",
+                "pairs": [["/reload", "重载"], ["/logs", "日志"], ["/mouse", "鼠标"], ["/compress", "压缩"]]
+            }],
+            "pairs": [],
+            "commands": {
+                "/reload": {"argument_mode": "text", "desktop": "advanced", "slash_exec": false},
+                "/logs": {"argument_mode": null, "desktop": null, "slash_exec": false},
+                "/mouse": {"argument_mode": "options", "desktop": null, "slash_exec": false},
+                "/compress": {"argument_mode": "text", "desktop": null, "slash_exec": false}
+            }
+        });
+        let catalog = build_catalog(&response);
+        assert_eq!(catalog.meta["reload"].route, Route::Desktop);
+        assert_ne!(catalog.meta["reload"].route, Route::LocalOrUnavailable);
+        assert_eq!(catalog.meta["compress"].route, Route::LocalOrUnavailable);
+        let names: Vec<_> = catalog.choices.iter().map(|c| c.name.as_str()).collect();
+        assert!(names.contains(&"reload"));
+        assert!(names.contains(&"compress"));
+        assert!(!names.contains(&"logs"));
+        assert!(!names.contains(&"mouse"));
+    }
 }
 
 #[cfg(test)]
@@ -2352,6 +2440,19 @@ mod alias_and_retired_tests {
         assert_eq!(resolve_alias(None, "reset"), "new");
         assert_eq!(resolve_alias(None, "goal"), "goal");
         assert_eq!(resolve_alias(Some(&catalog), "sessions"), "resume");
+    }
+
+    #[test]
+    fn palette_stays_its_own_desktop_command_once_the_catalog_lists_it() {
+        let catalog = build_catalog(&json!({
+            "canon": {},
+            "commands": {
+                "/palette": {"argument_mode": null, "desktop": null, "slash_exec": false}
+            },
+            "categories": [], "pairs": []
+        }));
+        assert_eq!(resolve_alias(Some(&catalog), "palette"), "palette");
+        assert_eq!(resolve_alias(None, "palette"), "help");
     }
 
     #[test]

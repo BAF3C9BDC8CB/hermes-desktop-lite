@@ -182,6 +182,65 @@ impl Desktop {
             == Some(target)
     }
 
+    /// `/retry`: rewind the newest user turn and resubmit its own text through the same
+    /// canonical/legacy rewrite flow the retry button uses.
+    pub(super) fn retry_last_user_message(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let Some(session) = self.sessions.get(key) else {
+            return Err(tr("请先打开一个会话").to_owned());
+        };
+        if self.out.is_none() {
+            return Err(tr("尚未连接网关").to_owned());
+        }
+        if self.rewrite_editor.is_some() {
+            return Err(tr("请先完成当前的消息编辑").to_owned());
+        }
+        if !session.attached || session.loading {
+            return Err(tr("请等待会话恢复后再执行此命令").to_owned());
+        }
+        if session.running
+            || session.submitting
+            || session.uncertain
+            || !session.queued.is_empty()
+            || !session.unknown.is_empty()
+            || !session.prompts.is_empty()
+            || self.model_controls.busy.contains(key)
+        {
+            return Err(tr("会话忙碌中 — 请先停止当前回复，然后再运行 /retry。").to_owned());
+        }
+        if self.workspace().is_some_and(|workspace| {
+            workspace.pending_submissions.contains_key(key)
+                || workspace.pending_rewrites.contains_key(key)
+        }) {
+            return Err(tr("上一条发送尚未确认，请先处理待确认消息").to_owned());
+        }
+        if self.canonical && session.revision.is_none() {
+            return Err(tr("请等待会话恢复后再执行此命令").to_owned());
+        }
+        let Some(index) = session
+            .rows
+            .iter()
+            .rposition(|row| matches!(row, Row::User(_)))
+        else {
+            return Err(tr("没有可重试的内容").to_owned());
+        };
+        let Some(target) = self.rewrite_target(key, index, RewriteKind::Edit) else {
+            return Err(tr("没有可重试的内容").to_owned());
+        };
+        if target.caption.trim().is_empty()
+            && target.attachments.is_empty()
+            && target.images.is_empty()
+        {
+            return Err(tr("没有可重试的内容").to_owned());
+        }
+        self.begin_rewrite(&target, &target.caption, window, cx);
+        Ok(())
+    }
+
     pub(super) fn open_rewrite(
         &mut self,
         key: &str,

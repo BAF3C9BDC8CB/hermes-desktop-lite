@@ -190,6 +190,22 @@ impl Desktop {
         cx.notify();
     }
 
+    pub(super) fn pet_generator_seed(
+        &mut self,
+        concept: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let concept = concept.trim();
+        if concept.is_empty() {
+            return;
+        }
+        if let Some(prompt) = &self.pet.generate.prompt {
+            let concept = concept.to_owned();
+            prompt.update(cx, |input, cx| input.set_value(concept, window, cx));
+        }
+    }
+
     fn pet_close_generator(&mut self, cx: &mut Context<Self>) {
         self.pet.generate.open = false;
         if self.pet.generate.stage == Stage::Done {

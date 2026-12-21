@@ -1551,6 +1551,10 @@ impl Gateway {
                             Some("approval.respond" | "clarify.respond") => 300,
                             // Image generation fans out many model calls; progress events keep the UI live.
                             Some("pet.generate" | "pet.hatch") => 900,
+                            // Manual compression is LLM-bound; the gateway waits up to ~630s.
+                            Some("session.compress") => 660,
+                            // Wake-word startup may install/load a model on first use.
+                            Some("wake.start") => 180,
                             _ => 120,
                         };
                         deadlines.insert(id, time::Instant::now() + Duration::from_secs(seconds));

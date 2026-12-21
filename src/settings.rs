@@ -200,6 +200,8 @@ pub struct DisplayPreferences {
     pub motion_frame_rate: MotionFrameRate,
     pub turn_rail: bool,
     pub reasoning: ReasoningVisibility,
+    /// Show `[HH:MM]` timestamps on message rows and `/history` (default off).
+    pub timestamps: bool,
     pub sidebar_open: bool,
     pub sidebar_glass: bool,
     pub alert_prompts: bool,
@@ -325,6 +327,7 @@ impl Default for DisplayPreferences {
             motion_frame_rate: MotionFrameRate::default(),
             turn_rail: true,
             reasoning: ReasoningVisibility::Gateway,
+            timestamps: false,
             sidebar_open: true,
             sidebar_glass: true,
             alert_prompts: true,

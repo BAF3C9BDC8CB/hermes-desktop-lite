@@ -3135,6 +3135,7 @@ fn message_body(
     let time = timestamp
         .and_then(|seconds| DateTime::<Utc>::from_timestamp(seconds, 0))
         .map(|at| at.with_timezone(&Local));
+    let show_timestamps = desktop.read(cx).settings.display.timestamps;
     let (edit, retry) = if user {
         (rewrite, None)
     } else {
@@ -3167,12 +3168,17 @@ fn message_body(
         }))
         .children(time.map(|at| {
             let full = SharedString::from(at.format(tr("%Y年%-m月%-d日 %H:%M:%S")).to_string());
+            let shown = if show_timestamps {
+                format!("[{}] {}", at.format("%H:%M"), at.format(tr("%-m月%-d日 %H:%M")))
+            } else {
+                at.format(tr("%-m月%-d日 %H:%M")).to_string()
+            };
             div()
                 .id("message-time")
                 .text_size(px(11.))
                 .text_color(ink(0x79818b))
                 .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
-                .child(at.format(tr("%-m月%-d日 %H:%M")).to_string())
+                .child(shown)
         }))
         .children(
             (!user)

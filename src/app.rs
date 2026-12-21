@@ -131,6 +131,8 @@ use rewrite::RewriteEditor;
 #[path = "slash_menu.rs"]
 mod slash_menu;
 use slash_menu::{Lookup, SlashMenu};
+#[path = "slash_commands.rs"]
+mod slash_commands;
 #[path = "reference_menu.rs"]
 mod reference_menu;
 use reference_menu::{PathLookup, ReferenceMenu};
@@ -287,6 +289,7 @@ enum Call {
     SlashSuggestions(Lookup),
     CatalogSlash(slash_menu::Scope, String),
     SidePrompt(slash_menu::SideRequest),
+    SlashCommand(slash_commands::Pending),
     PathSuggestions(PathLookup),
     CancelQueued(String, String),
     ReplaceQueued(String, String, String),
@@ -1881,6 +1884,7 @@ impl Desktop {
                 self.slash_result(scope, command, &Value::Null, None, None, cx)
             }
             Call::SidePrompt(request) => self.side_prompt_response(request, &Value::Null, None),
+            Call::SlashCommand(pending) => self.slash_command_lost(pending, cx),
             Call::SkillDispatch(key, _) => {
                 self.attachment_failed(&key, tr("未收到技能请求确认").into());
             }
@@ -2416,6 +2420,9 @@ impl Desktop {
                 self.slash_result(scope, command, response, error, Some(window), cx)
             }
             Call::SidePrompt(request) => self.side_prompt_response(request, response, error),
+            Call::SlashCommand(pending) => {
+                self.slash_command_response(pending, response, error, window, cx)
+            }
             Call::PathSuggestions(lookup) => {
                 if error.is_none() {
                     self.reference_response(lookup, response, cx);
