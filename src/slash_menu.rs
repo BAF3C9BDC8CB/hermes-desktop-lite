@@ -249,6 +249,15 @@ impl Desktop {
         }
     }
 
+    fn current_catalog(&self) -> Option<&Catalog> {
+        let scope = self.command_scope();
+        self.slash_menu
+            .catalogs
+            .iter()
+            .find(|(owner, _)| owner == &scope)
+            .map(|(_, catalog)| catalog)
+    }
+
     pub(super) fn slash_changed(&mut self, text: &str, cx: &mut Context<Self>) {
         let Some(query) = text.strip_prefix('/').filter(|query| query.len() < 100) else {
             self.slash_menu.query = None;
@@ -758,16 +767,20 @@ impl Desktop {
             return false;
         }
         let name = name.to_ascii_lowercase();
-        let command = match name.as_str() {
-            "reset" => "new",
-            "fork" => "branch",
-            "sessions" | "switch" => "resume",
-            "palette" => "help",
-            "tasks" => "agents",
-            "ctx" => "context",
-            "v" => "version",
-            name => name,
-        };
+        if !is_local_command(&name)
+            && let Some(notice) = retired_notice(self.current_catalog(), &name)
+        {
+            self.banner = Some(notice.into());
+            self.composer
+                .update(cx, |field, cx| field.set_value("", window, cx));
+            self.draft_changed(cx);
+            cx.notify();
+            return true;
+        }
+        let command = resolve_alias(self.current_catalog(), &name);
+        if !is_local_command(&command) {
+            return self.run_catalog_command(&command, arg, window, cx);
+        }
         if command == "reasoning" && !arg.is_empty() {
             let value = arg.to_ascii_lowercase();
             let value = value.as_str();
@@ -787,20 +800,13 @@ impl Desktop {
             self.draft_changed(cx);
             return true;
         }
-        if REMOTE_COMMANDS.iter().any(|(name, _, _)| *name == command) {
-            self.run_remote_slash(command, arg, window, cx);
-            return true;
-        }
-        if !LOCAL_COMMANDS.iter().any(|(name, _, _)| *name == command) {
-            return false;
-        }
-        if !arg.is_empty() && !matches!(command, "title" | "resume" | "save") {
+        if !arg.is_empty() && !matches!(command.as_str(), "title" | "resume" | "save") {
             self.banner = Some(tr("此命令不需要参数").into());
             cx.notify();
             return true;
         }
         let summary = self.slash_session_summary();
-        if needs_session(command) && summary.is_none() {
+        if needs_session(&command) && summary.is_none() {
             self.banner = Some(tr("请先打开一个会话").into());
             cx.notify();
             return true;
@@ -814,7 +820,7 @@ impl Desktop {
             .update(cx, |field, cx| field.set_value("", window, cx));
         self.draft_changed(cx);
         self.slash_menu.query = None;
-        match command {
+        match command.as_str() {
             "new" => {
                 if !self.compact_bot_chat(window, cx) {
                     self.new_chat_tab(window, cx)
@@ -906,6 +912,50 @@ impl Desktop {
         }
         cx.notify();
         true
+    }
+
+    /// Routes a name that is not a local command through the catalog metadata, falling back
+    /// to the old `REMOTE_COMMANDS` whitelist on gateways that send no `commands` map.
+    fn run_catalog_command(
+        &mut self,
+        command: &str,
+        arg: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(meta) = self
+            .current_catalog()
+            .and_then(|catalog| catalog.meta.get(command))
+            .cloned()
+        else {
+            if REMOTE_COMMANDS.iter().any(|(name, _, _)| *name == command) {
+                self.run_remote_slash(command, arg, window, cx);
+                return true;
+            }
+            return false;
+        };
+        if meta
+            .desktop
+            .as_deref()
+            .is_some_and(|desktop| desktop != "advanced")
+        {
+            self.banner = Some(tr("此命令在桌面端不可用").into());
+            cx.notify();
+            return true;
+        }
+        match meta.route {
+            Route::Exec => {
+                self.run_remote_slash(command, arg, window, cx);
+                true
+            }
+            Route::LocalOrUnavailable => {
+                self.banner = Some(tr("此命令需要桌面端本地处理，当前客户端暂不支持").into());
+                cx.notify();
+                true
+            }
+            // Local names are handled before this point; skills are dispatched by `send`.
+            Route::Local | Route::Side(_) | Route::Skill => false,
+        }
     }
 
     fn slash_session_summary(&self) -> Option<Summary> {
@@ -1484,6 +1534,39 @@ fn needs_session(command: &str) -> bool {
     )
 }
 
+/// Aliases the gateway used to send before it advertised a canonical command map.
+fn static_alias(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "reset" => "new",
+        "fork" => "branch",
+        "sessions" | "switch" => "resume",
+        "palette" => "help",
+        "tasks" => "agents",
+        "ctx" => "context",
+        "v" => "version",
+        _ => return None,
+    })
+}
+
+/// Lowercase the typed name and resolve it through the catalog aliases, then the static table.
+fn resolve_alias(catalog: Option<&Catalog>, name: &str) -> String {
+    let name = name.trim().trim_start_matches('/').to_ascii_lowercase();
+    if let Some(target) = catalog.and_then(|catalog| catalog.aliases.get(&name)) {
+        return target.clone();
+    }
+    static_alias(&name).map_or_else(|| name.clone(), str::to_owned)
+}
+
+fn retired_notice(catalog: Option<&Catalog>, name: &str) -> Option<String> {
+    let name = name.trim().trim_start_matches('/').to_ascii_lowercase();
+    catalog.and_then(|catalog| catalog.retired.get(&name)).cloned()
+}
+
+/// A slash command as opposed to a path such as `/home/luis/notes`.
+pub(super) fn is_command_shape(text: &str) -> bool {
+    slash_parts(text).is_some_and(|(name, _)| !name.contains('/') && valid_name(name))
+}
+
 fn remote_argument<'a>(command: &str, arg: &'a str) -> Option<&'a str> {
     match command {
         "skills" | "memory" if arg.is_empty() => Some("pending"),
@@ -2003,5 +2086,49 @@ mod catalog_menu_tests {
             .find(|row| row.name == "approvals")
             .expect("approvals row is offered");
         assert_eq!(approvals.options, ["manual", "smart", "off"]);
+    }
+}
+
+#[cfg(test)]
+mod alias_and_retired_tests {
+    use super::*;
+
+    fn catalog() -> Catalog {
+        build_catalog(&json!({
+            "canon": {"/compact": "/compress", "/compress": "/compress", "/reset": "/new"},
+            "retired": {"/snapshot": "`/snapshot` 现在是 `/backup snapshot`。"},
+            "commands": {}, "categories": [], "pairs": []
+        }))
+    }
+
+    #[test]
+    fn aliases_prefer_the_catalog_then_fall_back_to_the_static_table() {
+        let catalog = catalog();
+        assert_eq!(resolve_alias(Some(&catalog), "compact"), "compress");
+        assert_eq!(resolve_alias(Some(&catalog), "/COMPACT"), "compress");
+        assert_eq!(resolve_alias(Some(&catalog), "reset"), "new");
+        assert_eq!(resolve_alias(None, "reset"), "new");
+        assert_eq!(resolve_alias(None, "goal"), "goal");
+        assert_eq!(resolve_alias(Some(&catalog), "sessions"), "resume");
+    }
+
+    #[test]
+    fn retired_names_report_their_replacement() {
+        let catalog = catalog();
+        assert_eq!(
+            retired_notice(Some(&catalog), "/snapshot").as_deref(),
+            Some("`/snapshot` 现在是 `/backup snapshot`。")
+        );
+        assert_eq!(retired_notice(Some(&catalog), "goal"), None);
+        assert_eq!(retired_notice(None, "/snapshot"), None);
+    }
+
+    #[test]
+    fn command_shape_ignores_paths_and_plain_messages() {
+        assert!(is_command_shape("/goal x"));
+        assert!(is_command_shape("/goal"));
+        assert!(!is_command_shape("/home/luis/x"));
+        assert!(!is_command_shape("hello"));
+        assert!(!is_command_shape("mention /goal"));
     }
 }

@@ -2742,6 +2742,14 @@ impl Desktop {
             return;
         }
         let skill = self.skill_command(&text);
+        if skill.is_none() && slash_menu::is_command_shape(&text) {
+            self.banner = Some(tr("未知命令，输入 /help 查看可用命令").into());
+            self.composer
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.draft_changed(cx);
+            cx.notify();
+            return;
+        }
         if self.voice.is_conversation() && crate::voice::spoken_stop(&text) && files.is_empty() {
             self.end_voice();
             self.resume_voice_wake();
