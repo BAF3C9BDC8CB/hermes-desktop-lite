@@ -258,6 +258,22 @@ impl Desktop {
             .map(|(_, catalog)| catalog)
     }
 
+    /// Whether the gateway catalog for the current scope has arrived.
+    pub(super) fn catalog_loaded(&self) -> bool {
+        self.current_catalog().is_some()
+    }
+
+    /// Whether `send_text` will submit into `key` instead of returning without a word.
+    fn session_can_submit(&self, key: &str) -> bool {
+        !self.busy_input_saving()
+            && !self
+                .workspace()
+                .is_some_and(|workspace| workspace.pending_rewrites.contains_key(key))
+            && self.sessions.get(key).is_some_and(|session| {
+                session_submittable(session.attached, session.loading, session.submitting)
+            })
+    }
+
     pub(super) fn slash_changed(&mut self, text: &str, cx: &mut Context<Self>) {
         let Some(query) = text.strip_prefix('/').filter(|query| query.len() < 100) else {
             self.slash_menu.query = None;
@@ -1136,7 +1152,8 @@ impl Desktop {
                     self.store_slash_output(scope.draft.clone(), command.clone(), notice);
                 }
                 let active = !message.trim().is_empty()
-                    && self.selected.as_deref() == Some(scope.draft.as_str());
+                    && self.selected.as_deref() == Some(scope.draft.as_str())
+                    && self.session_can_submit(&scope.draft);
                 let Some(window) = window.filter(|_| active) else {
                     self.store_slash_output(scope.draft, command, message);
                     return;
@@ -1594,6 +1611,24 @@ pub(super) fn is_command_shape(text: &str) -> bool {
     slash_parts(text).is_some_and(|(name, _)| !name.contains('/') && valid_name(name))
 }
 
+/// Whether `send()` may reject `text` as an unknown command instead of sending it.
+///
+/// Without a loaded catalog there is nothing to judge the name against (a pasted
+/// `/goal ship it` never triggers a lookup), and attached files make `run_local_command`
+/// bail out before it routes anything, so both keep the old path.
+pub(super) fn should_reject_unknown(
+    catalog_loaded: bool,
+    has_draft_files: bool,
+    text: &str,
+) -> bool {
+    catalog_loaded && !has_draft_files && is_command_shape(text)
+}
+
+/// Mirrors the guard `send_text` applies before it accepts a prompt for a session.
+fn session_submittable(attached: bool, loading: bool, submitting: bool) -> bool {
+    attached && !loading && !submitting
+}
+
 fn legacy_remote_argument<'a>(command: &str, arg: &'a str) -> Option<&'a str> {
     match command {
         "skills" | "memory" if arg.is_empty() => Some("pending"),
@@ -1610,16 +1645,16 @@ fn legacy_remote_argument<'a>(command: &str, arg: &'a str) -> Option<&'a str> {
 fn validated_argument(meta: &CommandMeta, name: &str, arg: &str) -> Option<String> {
     let arg = arg.trim();
     if arg.is_empty() {
-        if meta.mode == ArgumentMode::Bare {
-            return Some(String::new());
-        }
+        // `skills`/`memory` default to their pending list even when the gateway omits a mode.
         return Some(match name {
             "skills" | "memory" => "pending".to_owned(),
             _ => String::new(),
         });
     }
     let word = arg.split_whitespace().next().unwrap_or_default();
-    if !meta.allowed.is_empty() && !meta.allowed.iter().any(|allowed| allowed == word) {
+    if !meta.allowed.is_empty()
+        && !meta.allowed.iter().any(|allowed| allowed.eq_ignore_ascii_case(word))
+    {
         return None;
     }
     match meta.mode {
@@ -1680,7 +1715,10 @@ fn catalog_choices(response: &Value) -> Vec<Choice> {
 }
 
 fn build_catalog(response: &Value) -> Catalog {
-    let commands = response["commands"].as_object();
+    // An empty `commands` map carries no metadata either, so it falls back like a missing one.
+    let commands = response["commands"]
+        .as_object()
+        .filter(|commands| !commands.is_empty());
     let mut meta = commands.map_or_else(HashMap::new, |commands| command_meta(response, commands));
     let mut choices = if commands.is_some() {
         metadata_choices(response, &meta)
@@ -1825,6 +1863,11 @@ fn metadata_choices(response: &Value, meta: &HashMap<String, CommandMeta>) -> Ve
             if !valid_name(name) || is_local_command(name) {
                 continue;
             }
+            let info = meta.get(&name.to_ascii_lowercase());
+            let desktop = info.and_then(|info| info.desktop.as_deref());
+            if desktop.is_some_and(|surface| surface != "advanced") {
+                continue;
+            }
             if extension {
                 choices.push(Choice::new(
                     name,
@@ -1832,11 +1875,6 @@ fn metadata_choices(response: &Value, meta: &HashMap<String, CommandMeta>) -> Ve
                     group,
                     true,
                 ));
-                continue;
-            }
-            let info = meta.get(&name.to_ascii_lowercase());
-            let desktop = info.and_then(|info| info.desktop.as_deref());
-            if desktop.is_some_and(|surface| surface != "advanced") {
                 continue;
             }
             if let Some(kind) = SidePrompt::parse(name) {
@@ -2159,6 +2197,38 @@ mod catalog_tests {
         assert_eq!(catalog.aliases.get("compact").map(String::as_str), Some("compress"));
         assert!(catalog.retired.contains_key("snapshot"));
     }
+
+    #[test]
+    fn an_empty_commands_map_falls_back_to_the_old_whitelist() {
+        let response = json!({
+            "categories": [{"name": "Info", "pairs": [["/usage", "用量"], ["/quit", "退出"]]}],
+            "pairs": [],
+            "commands": {}
+        });
+        let catalog = build_catalog(&response);
+        let names: Vec<_> = catalog.choices.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["usage"]);
+        assert!(catalog.meta.is_empty());
+    }
+
+    #[test]
+    fn extension_commands_respect_the_desktop_surface() {
+        let response = json!({
+            "categories": [{
+                "name": "Plugin commands",
+                "pairs": [["/delegation", "委托"], ["/hidden-plugin", "隐藏"]]
+            }],
+            "pairs": [],
+            "commands": {
+                "/delegation": {"argument_mode": "text", "desktop": null, "slash_exec": true},
+                "/hidden-plugin": {"argument_mode": "text", "desktop": "terminal", "slash_exec": false}
+            }
+        });
+        let catalog = build_catalog(&response);
+        let names: Vec<_> = catalog.choices.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["delegation"]);
+        assert!(catalog.choices[0].skill);
+    }
 }
 
 #[cfg(test)]
@@ -2253,6 +2323,17 @@ mod alias_and_retired_tests {
         assert!(!is_command_shape("/home/luis/x"));
         assert!(!is_command_shape("hello"));
         assert!(!is_command_shape("mention /goal"));
+    }
+
+    #[test]
+    fn unknown_commands_are_only_rejected_once_the_catalog_is_loaded() {
+        assert!(should_reject_unknown(true, false, "/nope"));
+        // A pasted command before `/` ever loaded the catalog keeps the old send path.
+        assert!(!should_reject_unknown(false, false, "/goal ship it"));
+        // Attached files make `run_local_command` bail out; that is not "unknown".
+        assert!(!should_reject_unknown(true, true, "/nope"));
+        assert!(!should_reject_unknown(true, false, "/home/luis/notes"));
+        assert!(!should_reject_unknown(true, false, "hello"));
     }
 
     fn retired_catalog() -> Catalog {
@@ -2395,6 +2476,35 @@ mod argument_mode_tests {
         );
         assert_eq!(validated_argument(approvals, "approvals", "bogus"), None);
         assert_eq!(validated_argument(approvals, "approvals", "").as_deref(), Some(""));
+        assert_eq!(
+            validated_argument(approvals, "approvals", "SMART").as_deref(),
+            Some("SMART")
+        );
+    }
+
+    #[test]
+    fn pending_default_survives_a_missing_argument_mode() {
+        let catalog = build_catalog(&json!({
+            "categories": [],
+            "pairs": [],
+            "commands": {
+                "/skills": {"argument_mode": null, "desktop": null, "slash_exec": true},
+                "/memory": {"desktop": null, "slash_exec": true},
+                "/status": {"argument_mode": null, "desktop": null, "slash_exec": true}
+            }
+        }));
+        assert_eq!(
+            validated_argument(&catalog.meta["skills"], "skills", "").as_deref(),
+            Some("pending")
+        );
+        assert_eq!(
+            validated_argument(&catalog.meta["memory"], "memory", "").as_deref(),
+            Some("pending")
+        );
+        assert_eq!(
+            validated_argument(&catalog.meta["status"], "status", "").as_deref(),
+            Some("")
+        );
     }
 
     #[test]
@@ -2498,5 +2608,13 @@ mod slash_directive_tests {
             slash_directive(&json!({"type": "prefill", "message": "half typed"})),
             SlashDirective::Prefill("half typed".into())
         );
+    }
+
+    #[test]
+    fn a_prompt_is_only_submitted_into_a_session_that_can_take_it() {
+        assert!(session_submittable(true, false, false));
+        assert!(!session_submittable(false, false, false));
+        assert!(!session_submittable(true, true, false));
+        assert!(!session_submittable(true, false, true));
     }
 }

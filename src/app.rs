@@ -2742,7 +2742,13 @@ impl Desktop {
             return;
         }
         let skill = self.skill_command(&text);
-        if skill.is_none() && slash_menu::is_command_shape(&text) {
+        if skill.is_none()
+            && slash_menu::should_reject_unknown(
+                self.catalog_loaded(),
+                !files.is_empty(),
+                &text,
+            )
+        {
             self.banner = Some(tr("未知命令，输入 /help 查看可用命令").into());
             self.composer
                 .update(cx, |input, cx| input.set_value("", window, cx));
