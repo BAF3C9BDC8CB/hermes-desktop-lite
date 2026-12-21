@@ -225,7 +225,7 @@ pub(super) struct SlashMenu {
     explicit: bool,
     scroll: ScrollHandle,
     debounce: Option<Task<()>>,
-    catalogs: VecDeque<(Scope, Vec<Choice>)>,
+    catalogs: VecDeque<(Scope, Catalog)>,
     catalog_status: CatalogStatus,
     unavailable: HashSet<SidePrompt>,
     outputs: HashMap<String, (String, SharedString)>,
@@ -398,9 +398,10 @@ impl Desktop {
                 .catalogs
                 .iter()
                 .find(|(scope, _)| *scope == self.command_scope())
-                .is_some_and(|(_, rows)| {
-                    rows.iter()
-                        .any(|row| row.name.eq_ignore_ascii_case(name) && !row.options.is_empty())
+                .is_some_and(|(_, catalog)| {
+                    catalog.choices.iter().any(|row| {
+                        row.name.eq_ignore_ascii_case(name) && !row.options.is_empty()
+                    })
                 });
         offers.then_some((command, tail))
     }
@@ -437,8 +438,8 @@ impl Desktop {
             cx.notify();
             return;
         }
-        let choices = if lookup.catalog {
-            catalog_choices(response)
+        let items: Vec<Choice> = if lookup.catalog {
+            Vec::new()
         } else {
             response["items"]
                 .as_array()
@@ -456,20 +457,21 @@ impl Desktop {
             .catalogs
             .iter()
             .position(|(scope, _)| scope == &lookup.scope);
-        if lookup.catalog || previous.is_some() || !choices.is_empty() {
+        if lookup.catalog || previous.is_some() || !items.is_empty() {
             let mut known = previous
                 .and_then(|index| self.slash_menu.catalogs.remove(index))
-                .map(|(_, rows)| rows)
+                .map(|(_, catalog)| catalog)
                 .unwrap_or_default();
             if lookup.catalog {
-                known = choices;
+                known = build_catalog(response);
             } else {
-                for choice in choices {
+                for choice in items {
                     if !known
+                        .choices
                         .iter()
                         .any(|row| row.name.eq_ignore_ascii_case(&choice.name))
                     {
-                        known.push(choice);
+                        known.choices.push(choice);
                     }
                 }
             }
@@ -504,7 +506,7 @@ impl Desktop {
             .catalogs
             .iter()
             .find(|(scope, _)| scope == &lookup.scope)
-            .map(|(_, choices)| choices.as_slice())
+            .map(|(_, catalog)| catalog.choices.as_slice())
             .unwrap_or_default();
         let mut rows = if lookup.arguments {
             let (command, needle) = split_argument(&lookup.text).unwrap_or_default();
@@ -552,14 +554,10 @@ impl Desktop {
                 })
                 .cloned();
             let mut visible: Vec<Choice> = Vec::new();
-            for row in local.chain(server).filter(|row| {
-                if needle.is_empty() {
-                    row.browse
-                } else {
-                    row.name.to_lowercase().contains(&needle)
-                        || tr(row.hint.as_ref()).to_lowercase().contains(&needle)
-                }
-            }) {
+            for row in local
+                .chain(server)
+                .filter(|row| row_visible(row, &needle))
+            {
                 if !visible
                     .iter()
                     .any(|other| other.name.eq_ignore_ascii_case(&row.name))
@@ -1172,9 +1170,10 @@ impl Desktop {
                 .rows
                 .iter()
                 .any(|row| row.skill && row.name.eq_ignore_ascii_case(name))
-            || self.slash_menu.catalogs.iter().any(|(owner, choices)| {
+            || self.slash_menu.catalogs.iter().any(|(owner, catalog)| {
                 owner == &scope
-                    && choices
+                    && catalog
+                        .choices
                         .iter()
                         .any(|row| row.skill && row.name.eq_ignore_ascii_case(name))
             });
@@ -1845,6 +1844,16 @@ fn valid_name(value: &str) -> bool {
             .all(|character| character.is_alphanumeric() || matches!(character, '-' | '_' | '.'))
 }
 
+/// Whether a menu row is offered for the typed `/query` (already lowercase, `/` stripped).
+fn row_visible(row: &Choice, needle: &str) -> bool {
+    if needle.is_empty() {
+        row.browse
+    } else {
+        row.name.to_lowercase().contains(needle)
+            || tr(row.hint.as_ref()).to_lowercase().contains(needle)
+    }
+}
+
 #[cfg(test)]
 mod side_prompt_tests {
     use super::*;
@@ -1943,5 +1952,56 @@ mod catalog_tests {
         let catalog = build_catalog(&response);
         assert_eq!(catalog.aliases.get("compact").map(String::as_str), Some("compress"));
         assert!(catalog.retired.contains_key("snapshot"));
+    }
+}
+
+#[cfg(test)]
+mod catalog_menu_tests {
+    use super::*;
+
+    fn advanced_catalog() -> Catalog {
+        build_catalog(&json!({
+            "categories": [{"name": "Configuration", "pairs": [["/fast", "快速"], ["/approvals", "审批"]]}],
+            "pairs": [],
+            "commands": {
+                "/fast": {"argument_mode": "options", "desktop": "advanced", "slash_exec": true},
+                "/approvals": {"argument_mode": "options", "desktop": null, "slash_exec": true,
+                               "desktop_subcommands": ["manual", "smart", "off"]}
+            },
+            "sub": {"/approvals": ["manual", "smart", "off"], "/fast": ["fast", "normal"]}
+        }))
+    }
+
+    #[test]
+    fn advanced_is_hidden_until_typed() {
+        let catalog = advanced_catalog();
+        let visible = |needle: &str| -> Vec<&str> {
+            catalog
+                .choices
+                .iter()
+                .filter(|row| row_visible(row, needle))
+                .map(|row| row.name.as_str())
+                .collect()
+        };
+        assert_eq!(visible(""), ["approvals"]);
+        assert_eq!(visible("fa"), ["fast"]);
+        assert_eq!(visible("approvals"), ["approvals"]);
+        assert!(catalog.choices[0].browse);
+        assert!(!catalog.choices[1].browse);
+    }
+
+    #[test]
+    fn catalog_lookup_exposes_metadata_for_the_offered_rows() {
+        let catalog = advanced_catalog();
+        let fast = &catalog.meta["fast"];
+        assert_eq!(fast.route, Route::Exec);
+        assert_eq!(fast.desktop.as_deref(), Some("advanced"));
+        assert_eq!(fast.choices, ["fast", "normal"]);
+        let approvals = catalog
+            .choices
+            .iter()
+            .find(|row| row.name == "approvals")
+            .expect("approvals row is offered");
+        assert_eq!(approvals.options, ["manual", "smart", "off"]);
     }
 }
