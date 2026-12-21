@@ -1067,6 +1067,10 @@ impl Desktop {
         );
     }
 
+    fn remote_argument_for(&self, command: &str, arg: &str) -> Option<String> {
+        argument_for(self.current_catalog(), command, arg)
+    }
+
     fn run_remote_slash(
         &mut self,
         command: &str,
@@ -1075,7 +1079,7 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         let scope = self.command_scope();
-        let Some(arg) = remote_argument(command, arg) else {
+        let Some(arg) = self.remote_argument_for(command, arg) else {
             self.banner = Some(tr("此命令只支持菜单中列出的选项").into());
             cx.notify();
             return;
@@ -1567,7 +1571,7 @@ pub(super) fn is_command_shape(text: &str) -> bool {
     slash_parts(text).is_some_and(|(name, _)| !name.contains('/') && valid_name(name))
 }
 
-fn remote_argument<'a>(command: &str, arg: &'a str) -> Option<&'a str> {
+fn legacy_remote_argument<'a>(command: &str, arg: &'a str) -> Option<&'a str> {
     match command {
         "skills" | "memory" if arg.is_empty() => Some("pending"),
         "skills" if arg == "pending" || arg == "diff" || arg.starts_with("diff ") => Some(arg),
@@ -1577,6 +1581,37 @@ fn remote_argument<'a>(command: &str, arg: &'a str) -> Option<&'a str> {
         _ if arg.is_empty() => Some(arg),
         _ => None,
     }
+}
+
+/// Validates a `slash.exec` argument against the catalog mode and subcommand whitelist.
+fn validated_argument(meta: &CommandMeta, name: &str, arg: &str) -> Option<String> {
+    let arg = arg.trim();
+    if arg.is_empty() {
+        if meta.mode == ArgumentMode::Bare {
+            return Some(String::new());
+        }
+        return Some(match name {
+            "skills" | "memory" => "pending".to_owned(),
+            _ => String::new(),
+        });
+    }
+    let word = arg.split_whitespace().next().unwrap_or_default();
+    if !meta.allowed.is_empty() && !meta.allowed.iter().any(|allowed| allowed == word) {
+        return None;
+    }
+    match meta.mode {
+        ArgumentMode::Bare => None,
+        ArgumentMode::Options | ArgumentMode::Text | ArgumentMode::Mixed => Some(arg.to_owned()),
+    }
+}
+
+/// `remote_argument_for` without a `Desktop`: catalog metadata first, static rules otherwise.
+fn argument_for(catalog: Option<&Catalog>, command: &str, arg: &str) -> Option<String> {
+    let name = resolve_alias(catalog, command);
+    if let Some(meta) = catalog.and_then(|catalog| catalog.meta.get(&name)) {
+        return validated_argument(meta, &name, arg);
+    }
+    legacy_remote_argument(&name, arg).map(str::to_owned)
 }
 
 fn catalog_choices(response: &Value) -> Vec<Choice> {
@@ -1866,7 +1901,7 @@ fn remote_choice(response: &Value, name: &str) -> Option<Choice> {
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .filter(|opt| valid_name(opt) && remote_argument(name, opt).is_some())
+        .filter(|opt| valid_name(opt) && legacy_remote_argument(name, opt).is_some())
         .map(str::to_owned)
         .collect();
     Some(choice)
@@ -2130,5 +2165,105 @@ mod alias_and_retired_tests {
         assert!(!is_command_shape("/home/luis/x"));
         assert!(!is_command_shape("hello"));
         assert!(!is_command_shape("mention /goal"));
+    }
+}
+
+#[cfg(test)]
+mod argument_mode_tests {
+    use super::*;
+
+    fn catalog() -> Catalog {
+        build_catalog(&json!({
+            "categories": [],
+            "pairs": [],
+            "commands": {
+                "/skills": {"argument_mode": "options", "desktop": null, "slash_exec": true,
+                            "desktop_subcommands": ["pending", "approve", "reject", "diff", "approval"]},
+                "/memory": {"argument_mode": "options", "desktop": null, "slash_exec": true},
+                "/goal": {"argument_mode": "mixed", "desktop": null, "slash_exec": true},
+                "/status": {"argument_mode": null, "desktop": null, "slash_exec": true},
+                "/approvals": {"argument_mode": "options", "desktop": null, "slash_exec": true,
+                               "desktop_subcommands": ["manual", "smart", "off"]}
+            },
+            "sub": {
+                "/memory": ["pending", "reject", "approve"],
+                "/skills": ["pending", "approve", "bogus"],
+                "/approvals": ["manual", "smart", "off", "bogus"]
+            }
+        }))
+    }
+
+    #[test]
+    fn options_mode_requires_a_listed_subcommand() {
+        let catalog = catalog();
+        let skills = &catalog.meta["skills"];
+        assert_eq!(
+            validated_argument(skills, "skills", "approve 12").as_deref(),
+            Some("approve 12")
+        );
+        assert_eq!(validated_argument(skills, "skills", "search x"), None);
+        assert_eq!(validated_argument(skills, "skills", "bogus"), None);
+        assert_eq!(validated_argument(skills, "skills", "").as_deref(), Some("pending"));
+        assert_eq!(validated_argument(skills, "skills", "   ").as_deref(), Some("pending"));
+        let memory = &catalog.meta["memory"];
+        assert_eq!(
+            validated_argument(memory, "memory", "reject 3").as_deref(),
+            Some("reject 3")
+        );
+        assert_eq!(validated_argument(memory, "memory", "").as_deref(), Some("pending"));
+        let approvals = &catalog.meta["approvals"];
+        assert_eq!(
+            validated_argument(approvals, "approvals", "smart").as_deref(),
+            Some("smart")
+        );
+        assert_eq!(validated_argument(approvals, "approvals", "bogus"), None);
+        assert_eq!(validated_argument(approvals, "approvals", "").as_deref(), Some(""));
+    }
+
+    #[test]
+    fn text_and_mixed_accept_free_text_while_bare_rejects_it() {
+        let catalog = catalog();
+        assert_eq!(
+            validated_argument(&catalog.meta["goal"], "goal", "ship the release").as_deref(),
+            Some("ship the release")
+        );
+        assert_eq!(validated_argument(&catalog.meta["goal"], "goal", "").as_deref(), Some(""));
+        assert_eq!(validated_argument(&catalog.meta["status"], "status", "now"), None);
+        assert_eq!(validated_argument(&catalog.meta["status"], "status", "").as_deref(), Some(""));
+    }
+
+    #[test]
+    fn arguments_resolve_aliases_before_validation() {
+        let catalog = catalog();
+        assert_eq!(
+            argument_for(Some(&catalog), "skills", "approve 12").as_deref(),
+            Some("approve 12")
+        );
+        assert_eq!(argument_for(Some(&catalog), "skills", "search x"), None);
+        assert_eq!(argument_for(Some(&catalog), "/GOAL", "now").as_deref(), Some("now"));
+    }
+
+    #[test]
+    fn legacy_gateway_keeps_the_old_argument_rules() {
+        let legacy = build_catalog(&json!({
+            "categories": [{"name": "Tools & Skills", "pairs": [["/skills", "技能"]]}],
+            "pairs": [],
+            "sub": {"/skills": ["pending", "diff"]}
+        }));
+        assert!(legacy.meta.is_empty());
+        assert_eq!(argument_for(Some(&legacy), "skills", "").as_deref(), Some("pending"));
+        assert_eq!(
+            argument_for(Some(&legacy), "skills", "pending").as_deref(),
+            Some("pending")
+        );
+        assert_eq!(
+            argument_for(Some(&legacy), "skills", "diff 3").as_deref(),
+            Some("diff 3")
+        );
+        assert_eq!(argument_for(Some(&legacy), "skills", "approve 1"), None);
+        assert_eq!(argument_for(Some(&legacy), "context", "all").as_deref(), Some("all"));
+        assert_eq!(argument_for(None, "diff", "staged").as_deref(), Some("staged"));
+        assert_eq!(argument_for(None, "status", "").as_deref(), Some(""));
+        assert_eq!(argument_for(None, "status", "x"), None);
     }
 }
