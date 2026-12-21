@@ -1114,6 +1114,8 @@ impl Desktop {
         command: String,
         response: &Value,
         error: Option<&Value>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
     ) {
         if self
             .sessions
@@ -1122,22 +1124,45 @@ impl Desktop {
         {
             return;
         }
-        let text = if let Some(error) = error {
-            rpc_error(error)
-        } else if response.is_null() {
-            tr("未收到网关返回的命令结果").into()
-        } else {
-            [
-                string(response, "warning"),
-                string(response, "output"),
-                string(response, "notice"),
-            ]
-            .into_iter()
-            .filter(|text| !text.trim().is_empty())
-            .collect::<Vec<_>>()
-            .join("\n\n")
-        };
-        self.store_slash_output(scope.draft, command, text);
+        if let Some(error) = error {
+            self.store_slash_output(scope.draft, command, rpc_error(error));
+            return;
+        }
+        if response.is_null() {
+            self.store_slash_output(
+                scope.draft,
+                command,
+                tr("未收到网关返回的命令结果").into(),
+            );
+            return;
+        }
+        match slash_directive(response) {
+            SlashDirective::Text(text) => self.store_slash_output(scope.draft, command, text),
+            SlashDirective::Send(message, notice) => {
+                if let Some(notice) = notice {
+                    self.store_slash_output(scope.draft.clone(), command.clone(), notice);
+                }
+                let active =
+                    !message.trim().is_empty() && self.selected.as_deref() == Some(scope.draft.as_str());
+                let Some(window) = window.filter(|_| active) else {
+                    self.store_slash_output(scope.draft, command, message);
+                    return;
+                };
+                self.send_text(message, Vec::new(), None, None, window, cx);
+            }
+            SlashDirective::Prefill(text) => {
+                let active = !text.trim().is_empty()
+                    && self.selected.as_deref() == Some(scope.draft.as_str());
+                let Some(window) = window.filter(|_| active) else {
+                    self.store_slash_output(scope.draft, command, text);
+                    return;
+                };
+                self.composer
+                    .update(cx, |field, cx| field.set_value(text, window, cx));
+                self.draft_changed(cx);
+                self.store_slash_output(scope.draft, command, String::new());
+            }
+        }
     }
 
     pub(super) fn store_slash_output(&mut self, key: String, command: String, text: String) {
@@ -1612,6 +1637,42 @@ fn argument_for(catalog: Option<&Catalog>, command: &str, arg: &str) -> Option<S
         return validated_argument(meta, &name, arg);
     }
     legacy_remote_argument(&name, arg).map(str::to_owned)
+}
+
+/// What a `slash.exec` response asks the client to do next.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum SlashDirective {
+    /// Receipt text: `exec` / `plugin` responses and anything without a directive.
+    Text(String),
+    /// A prompt the command produced, plus the notice shown as its receipt.
+    Send(String, Option<String>),
+    /// Text to put back into the composer.
+    Prefill(String),
+}
+
+fn slash_directive(response: &Value) -> SlashDirective {
+    match string(response, "type") {
+        "send" | "skill" => {
+            let notice = string(response, "notice").trim();
+            SlashDirective::Send(
+                string(response, "message").to_owned(),
+                (!notice.is_empty()).then(|| notice.to_owned()),
+            )
+        }
+        "alias" => SlashDirective::Prefill(string(response, "target").to_owned()),
+        "prefill" => SlashDirective::Prefill(string(response, "message").to_owned()),
+        _ => SlashDirective::Text(
+            [
+                string(response, "warning"),
+                string(response, "output"),
+                string(response, "notice"),
+            ]
+            .into_iter()
+            .filter(|text| !text.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+        ),
+    }
 }
 
 fn catalog_choices(response: &Value) -> Vec<Choice> {
@@ -2265,5 +2326,61 @@ mod argument_mode_tests {
         assert_eq!(argument_for(None, "diff", "staged").as_deref(), Some("staged"));
         assert_eq!(argument_for(None, "status", "").as_deref(), Some(""));
         assert_eq!(argument_for(None, "status", "x"), None);
+    }
+}
+
+#[cfg(test)]
+mod slash_directive_tests {
+    use super::*;
+
+    #[test]
+    fn send_directive_carries_the_prompt_and_its_notice() {
+        let directive =
+            slash_directive(&json!({"type": "send", "message": "plan prompt", "notice": "ok"}));
+        assert_eq!(
+            directive,
+            SlashDirective::Send("plan prompt".into(), Some("ok".into()))
+        );
+        assert_eq!(
+            slash_directive(&json!({"type": "send", "message": "plan prompt"})),
+            SlashDirective::Send("plan prompt".into(), None)
+        );
+        assert_eq!(
+            slash_directive(&json!({"type": "skill", "message": "skill prompt"})),
+            SlashDirective::Send("skill prompt".into(), None)
+        );
+    }
+
+    #[test]
+    fn exec_responses_keep_their_receipt_text() {
+        assert_eq!(
+            slash_directive(&json!({"output": "hello"})),
+            SlashDirective::Text("hello".into())
+        );
+        assert_eq!(
+            slash_directive(&json!({"warning": "careful", "output": "done", "notice": "noted"})),
+            SlashDirective::Text("careful\n\ndone\n\nnoted".into())
+        );
+        assert_eq!(
+            slash_directive(&json!({"type": "exec", "output": "ran"})),
+            SlashDirective::Text("ran".into())
+        );
+        assert_eq!(
+            slash_directive(&json!({"type": "plugin", "output": "plugin ran"})),
+            SlashDirective::Text("plugin ran".into())
+        );
+        assert_eq!(slash_directive(&json!({})), SlashDirective::Text(String::new()));
+    }
+
+    #[test]
+    fn alias_and_prefill_ask_for_the_composer() {
+        assert_eq!(
+            slash_directive(&json!({"type": "alias", "target": "/compress"})),
+            SlashDirective::Prefill("/compress".into())
+        );
+        assert_eq!(
+            slash_directive(&json!({"type": "prefill", "message": "half typed"})),
+            SlashDirective::Prefill("half typed".into())
+        );
     }
 }

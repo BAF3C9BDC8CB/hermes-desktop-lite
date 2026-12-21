@@ -1878,7 +1878,7 @@ impl Desktop {
             Call::Rewrite(key, id) => self.lost_rewrite(&key, &id),
             Call::SlashSuggestions(lookup) => self.slash_lookup_failed(&lookup),
             Call::CatalogSlash(scope, command) => {
-                self.slash_result(scope, command, &Value::Null, None)
+                self.slash_result(scope, command, &Value::Null, None, None, cx)
             }
             Call::SidePrompt(request) => self.side_prompt_response(request, &Value::Null, None),
             Call::SkillDispatch(key, _) => {
@@ -2413,7 +2413,7 @@ impl Desktop {
                 }
             }
             Call::CatalogSlash(scope, command) => {
-                self.slash_result(scope, command, response, error)
+                self.slash_result(scope, command, response, error, Some(window), cx)
             }
             Call::SidePrompt(request) => self.side_prompt_response(request, response, error),
             Call::PathSuggestions(lookup) => {
