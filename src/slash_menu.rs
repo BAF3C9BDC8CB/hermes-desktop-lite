@@ -706,7 +706,6 @@ impl Desktop {
         if !self.slash_is_open(window, cx) {
             return false;
         }
-        let choice = self.slash_menu.rows.get(self.slash_menu.cursor);
         if self
             .slash_menu
             .query
@@ -727,23 +726,17 @@ impl Desktop {
             return true;
         }
         let typed = text.trim().trim_start_matches('/');
-        if self.slash_menu.explicit
-            || self
-                .slash_menu
+        if enter_accepts_completion(
+            text,
+            self.slash_menu.explicit,
+            self.slash_menu
                 .query
                 .as_ref()
-                .is_some_and(|query| query.preserve_draft)
-            || choice.is_some_and(|row| {
-                !typed.is_empty()
-                    && (row.name.to_lowercase().contains(&typed.to_lowercase())
-                        || row.hint.to_lowercase().contains(&typed.to_lowercase()))
-                    && !self
-                        .slash_menu
-                        .rows
-                        .iter()
-                        .any(|row| row.name.eq_ignore_ascii_case(typed))
-            })
-        {
+                .is_some_and(|query| query.preserve_draft),
+            &self.slash_menu.rows,
+            self.slash_menu.cursor,
+            self.current_catalog(),
+        ) {
             self.choose_slash(None, window, cx);
             return true;
         }
@@ -1591,6 +1584,11 @@ fn retired_notice(catalog: Option<&Catalog>, name: &str) -> Option<String> {
     catalog.and_then(|catalog| catalog.retired.get(&name)).cloned()
 }
 
+/// Whether `text` names a retired command, which must reach its rename notice untouched.
+fn is_retired_command(catalog: Option<&Catalog>, text: &str) -> bool {
+    slash_parts(text).is_some_and(|(name, _)| retired_notice(catalog, name).is_some())
+}
+
 /// A slash command as opposed to a path such as `/home/luis/notes`.
 pub(super) fn is_command_shape(text: &str) -> bool {
     slash_parts(text).is_some_and(|(name, _)| !name.contains('/') && valid_name(name))
@@ -2032,6 +2030,36 @@ fn row_visible(row: &Choice, needle: &str) -> bool {
     }
 }
 
+/// Whether Enter accepts the cursor row as a completion for `text` in the command menu.
+///
+/// A name the gateway retired keeps its saved rename notice: a fuzzy row whose hint merely
+/// mentions it must not replace the typed command before `run_local_command` explains it.
+fn enter_accepts_completion(
+    text: &str,
+    explicit: bool,
+    preserve_draft: bool,
+    rows: &[Choice],
+    cursor: usize,
+    catalog: Option<&Catalog>,
+) -> bool {
+    if explicit || preserve_draft {
+        return true;
+    }
+    if is_retired_command(catalog, text) {
+        return false;
+    }
+    let typed = text.trim().trim_start_matches('/');
+    if typed.is_empty() {
+        return false;
+    }
+    let needle = typed.to_lowercase();
+    rows.get(cursor).is_some_and(|row| {
+        (row.name.to_lowercase().contains(&needle)
+            || row.hint.to_lowercase().contains(&needle))
+            && !rows.iter().any(|row| row.name.eq_ignore_ascii_case(typed))
+    })
+}
+
 #[cfg(test)]
 mod side_prompt_tests {
     use super::*;
@@ -2225,6 +2253,95 @@ mod alias_and_retired_tests {
         assert!(!is_command_shape("/home/luis/x"));
         assert!(!is_command_shape("hello"));
         assert!(!is_command_shape("mention /goal"));
+    }
+
+    fn retired_catalog() -> Catalog {
+        build_catalog(&json!({
+            "categories": [{"name": "Tools & Skills", "pairs": [["/autoprune", "自动清理旧会话 sessions"]]}],
+            "pairs": [],
+            "commands": {"/autoprune": {"argument_mode": "options", "desktop": null, "slash_exec": true}},
+            "retired": {"/sessions": "`/sessions` 现在是 `/resume`。"}
+        }))
+    }
+
+    #[test]
+    fn retired_names_reach_their_notice_instead_of_a_fuzzy_completion() {
+        let catalog = retired_catalog();
+        let rows = catalog.choices.clone();
+        // The only row a `/sessions` query can offer is `/autoprune`, whose hint mentions sessions.
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].hint.contains("sessions"));
+        assert!(is_retired_command(Some(&catalog), "/sessions"));
+        assert!(is_retired_command(Some(&catalog), "/SESSIONS"));
+        assert!(is_retired_command(Some(&catalog), "/sessions extra"));
+        assert!(!is_retired_command(Some(&catalog), "/autoprune"));
+        assert!(!is_retired_command(Some(&catalog), "/resume"));
+        assert!(!is_retired_command(None, "/sessions"));
+        assert!(!enter_accepts_completion(
+            "/sessions",
+            false,
+            false,
+            &rows,
+            0,
+            Some(&catalog)
+        ));
+    }
+
+    #[test]
+    fn enter_still_accepts_completions_for_names_that_are_not_retired() {
+        let catalog = retired_catalog();
+        let rows = catalog.choices.clone();
+        // Fuzzy hit on the hint still completes.
+        assert!(enter_accepts_completion(
+            "/sessions",
+            false,
+            false,
+            &rows,
+            0,
+            None
+        ));
+        assert!(enter_accepts_completion(
+            "/auto",
+            false,
+            false,
+            &rows,
+            0,
+            Some(&catalog)
+        ));
+        // A deliberately selected row is accepted even when its spelling is retired.
+        assert!(enter_accepts_completion(
+            "/sessions",
+            true,
+            false,
+            &rows,
+            0,
+            Some(&catalog)
+        ));
+        // An exact name needs no completion; the command runs as typed.
+        assert!(!enter_accepts_completion(
+            "/autoprune",
+            false,
+            false,
+            &rows,
+            0,
+            Some(&catalog)
+        ));
+        assert!(!enter_accepts_completion(
+            "/zzz",
+            false,
+            false,
+            &rows,
+            0,
+            Some(&catalog)
+        ));
+        assert!(enter_accepts_completion(
+            "/anything",
+            false,
+            true,
+            &rows,
+            0,
+            Some(&catalog)
+        ));
     }
 }
 
