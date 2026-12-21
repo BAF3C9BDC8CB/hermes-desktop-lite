@@ -1142,8 +1142,8 @@ impl Desktop {
                 if let Some(notice) = notice {
                     self.store_slash_output(scope.draft.clone(), command.clone(), notice);
                 }
-                let active =
-                    !message.trim().is_empty() && self.selected.as_deref() == Some(scope.draft.as_str());
+                let active = !message.trim().is_empty()
+                    && self.selected.as_deref() == Some(scope.draft.as_str());
                 let Some(window) = window.filter(|_| active) else {
                     self.store_slash_output(scope.draft, command, message);
                     return;
@@ -1675,6 +1675,8 @@ fn slash_directive(response: &Value) -> SlashDirective {
     }
 }
 
+/// Test-facing view of the catalog rows; the menu itself stores the whole [`Catalog`].
+#[cfg(test)]
 fn catalog_choices(response: &Value) -> Vec<Choice> {
     build_catalog(response).choices
 }
@@ -1847,13 +1849,10 @@ fn metadata_choices(response: &Value, meta: &HashMap<String, CommandMeta>) -> Ve
                 choices.push(Choice::new(kind.command(), hint, "会话", false));
                 continue;
             }
-            let hint =
-                remote_hint(name).unwrap_or_else(|| pair[1].as_str().unwrap_or_default());
+            let hint = remote_hint(name).unwrap_or_else(|| pair[1].as_str().unwrap_or_default());
             let mut choice = Choice::new(name, hint, group, false);
             choice.browse = desktop != Some("advanced");
-            choice.options = info
-                .map(|info| info.choices.clone())
-                .unwrap_or_default();
+            choice.options = info.map(|info| info.choices.clone()).unwrap_or_default();
             choices.push(choice);
         }
     }
