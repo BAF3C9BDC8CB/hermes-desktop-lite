@@ -533,73 +533,7 @@ impl Desktop {
             .find(|(scope, _)| scope == &lookup.scope)
             .map(|(_, catalog)| catalog.choices.as_slice())
             .unwrap_or_default();
-        let mut rows = if lookup.arguments {
-            let (command, needle) = split_argument(&lookup.text).unwrap_or_default();
-            let name = command.trim_start_matches('/');
-            let needle = needle.to_lowercase();
-            let options: Vec<&str> = match name.to_ascii_lowercase().as_str() {
-                "reasoning" => REASONING_EFFORTS
-                    .iter()
-                    .chain(REASONING_DISPLAY)
-                    .copied()
-                    .collect(),
-                "save" => vec!["md", "json"],
-                _ => catalog
-                    .iter()
-                    .find(|row| row.name.eq_ignore_ascii_case(name))
-                    .map(|row| row.options.iter().map(String::as_str).collect())
-                    .unwrap_or_default(),
-            };
-            options
-                .into_iter()
-                .filter(|option| option.to_lowercase().starts_with(&needle))
-                .map(|option| {
-                    let hint = matched
-                        .iter()
-                        .find(|row| row.name == option && !row.hint.is_empty())
-                        .map_or_else(|| reasoning_option_hint(option), |row| row.hint.as_ref());
-                    Choice::new(option, hint, "", false)
-                })
-                .collect::<Vec<_>>()
-        } else {
-            let needle = lookup.text[1..].to_lowercase();
-            let local = LOCAL_COMMANDS
-                .iter()
-                .filter(|_| !lookup.preserve_draft)
-                .filter(|(name, _, _)| !needs_session(name) || !lookup.scope.runtime.is_empty())
-                .map(|&(name, hint, group)| Choice::new(name, hint, group, false));
-            let server = catalog
-                .iter()
-                .filter(|row| !lookup.preserve_draft || row.group == SKILL_GROUP)
-                .filter(|row| row.skill || !lookup.scope.runtime.is_empty())
-                .filter(|row| {
-                    SidePrompt::parse(&row.name).is_none_or(|kind| {
-                        !row.skill && !self.slash_menu.unavailable.contains(&kind)
-                    })
-                })
-                .cloned();
-            let mut visible: Vec<Choice> = Vec::new();
-            for row in local
-                .chain(server)
-                .filter(|row| row_visible(row, &needle))
-            {
-                if !visible
-                    .iter()
-                    .any(|other| other.name.eq_ignore_ascii_case(&row.name))
-                {
-                    visible.push(row);
-                }
-            }
-            visible
-        };
-        if !lookup.arguments {
-            rows.sort_by_key(|row| {
-                GROUPS
-                    .iter()
-                    .position(|group| *group == row.group)
-                    .unwrap_or(GROUPS.len())
-            });
-        }
+        let rows = slash_rows(lookup, catalog, &self.slash_menu.unavailable, &matched);
         self.slash_menu.cursor = old
             .as_ref()
             .and_then(|name| rows.iter().position(|row| &row.name == name))
@@ -1515,6 +1449,80 @@ impl Desktop {
     }
 }
 
+/// Rows the slash menu offers for `lookup`, preferring local commands over catalog
+/// duplicates. A draft session has no runtime id yet, but the gateway still binds the
+/// session-less catalog to the profile and returns every command, so the menu shows
+/// the same rows as an attached session.
+fn slash_rows(
+    lookup: &Lookup,
+    catalog: &[Choice],
+    unavailable: &HashSet<SidePrompt>,
+    matched: &[Choice],
+) -> Vec<Choice> {
+    if lookup.arguments {
+        let (command, needle) = split_argument(&lookup.text).unwrap_or_default();
+        let name = command.trim_start_matches('/');
+        let needle = needle.to_lowercase();
+        let options: Vec<&str> = match name.to_ascii_lowercase().as_str() {
+            "reasoning" => REASONING_EFFORTS
+                .iter()
+                .chain(REASONING_DISPLAY)
+                .copied()
+                .collect(),
+            "save" => vec!["md", "json"],
+            _ => catalog
+                .iter()
+                .find(|row| row.name.eq_ignore_ascii_case(name))
+                .map(|row| row.options.iter().map(String::as_str).collect())
+                .unwrap_or_default(),
+        };
+        return options
+            .into_iter()
+            .filter(|option| option.to_lowercase().starts_with(&needle))
+            .map(|option| {
+                let hint = matched
+                    .iter()
+                    .find(|row| row.name == option && !row.hint.is_empty())
+                    .map_or_else(|| reasoning_option_hint(option), |row| row.hint.as_ref());
+                Choice::new(option, hint, "", false)
+            })
+            .collect();
+    }
+    let needle = lookup.text[1..].to_lowercase();
+    let local = LOCAL_COMMANDS
+        .iter()
+        .filter(|_| !lookup.preserve_draft)
+        .map(|&(name, hint, group)| Choice::new(name, hint, group, false));
+    let server = catalog
+        .iter()
+        .filter(|row| !lookup.preserve_draft || row.group == SKILL_GROUP)
+        .filter(|row| {
+            SidePrompt::parse(&row.name).is_none_or(|kind| {
+                !row.skill && !unavailable.contains(&kind)
+            })
+        })
+        .cloned();
+    let mut visible: Vec<Choice> = Vec::new();
+    for row in local
+        .chain(server)
+        .filter(|row| row_visible(row, &needle))
+    {
+        if !visible
+            .iter()
+            .any(|other| other.name.eq_ignore_ascii_case(&row.name))
+        {
+            visible.push(row);
+        }
+    }
+    visible.sort_by_key(|row| {
+        GROUPS
+            .iter()
+            .position(|group| *group == row.group)
+            .unwrap_or(GROUPS.len())
+    });
+    visible
+}
+
 pub(super) fn completion_popup(
     id: &'static str,
     title: &'static str,
@@ -2279,6 +2287,47 @@ mod catalog_menu_tests {
             .find(|row| row.name == "approvals")
             .expect("approvals row is offered");
         assert_eq!(approvals.options, ["manual", "smart", "off"]);
+    }
+
+    #[test]
+    fn a_draft_session_offers_the_same_slash_rows_as_an_attached_one() {
+        let catalog = build_catalog(&json!({
+            "categories": [
+                {"name": "Session", "pairs": [["/goal", "设定目标"], ["/status", "状态"]]}
+            ],
+            "pairs": [],
+            "commands": {
+                "/goal": {"argument_mode": "mixed", "desktop": null, "slash_exec": true},
+                "/status": {"argument_mode": null, "desktop": null, "slash_exec": true}
+            }
+        }));
+        let lookup = |runtime: &str| Lookup {
+            scope: Scope {
+                draft: "draft".into(),
+                runtime: runtime.into(),
+                profile: "default".into(),
+            },
+            text: "/".into(),
+            catalog: true,
+            arguments: false,
+            preserve_draft: false,
+        };
+        let unavailable = HashSet::new();
+        let names = |runtime: &str| -> Vec<String> {
+            slash_rows(&lookup(runtime), &catalog.choices, &unavailable, &[])
+                .into_iter()
+                .map(|row| row.name)
+                .collect()
+        };
+        let draft = names("");
+        let attached = names("runtime-1");
+        assert_eq!(draft, attached);
+        for expected in ["goal", "status", "new", "find", "copy"] {
+            assert!(
+                draft.iter().any(|name| name == expected),
+                "missing /{expected}"
+            );
+        }
     }
 }
 
