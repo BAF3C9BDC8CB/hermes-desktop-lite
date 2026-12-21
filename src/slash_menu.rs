@@ -73,7 +73,7 @@ const REASONING_EFFORTS: &[&str] = &[
 ];
 const REASONING_DISPLAY: &[&str] = &["show", "hide", "on", "off", "full", "clamp"];
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum SidePrompt {
     Btw,
     Background,
@@ -168,6 +168,44 @@ impl Choice {
             browse: true,
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Route {
+    Local,
+    Side(SidePrompt),
+    Exec,
+    LocalOrUnavailable,
+    Skill,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ArgumentMode {
+    Bare,
+    Options,
+    Text,
+    Mixed,
+}
+
+#[derive(Clone, Debug)]
+struct CommandMeta {
+    route: Route,
+    mode: ArgumentMode,
+    /// First-word whitelist (`desktop_subcommands`, otherwise `sub`); empty means unrestricted.
+    allowed: Vec<String>,
+    /// Completion candidates after `valid_name` filtering.
+    choices: Vec<String>,
+    desktop: Option<String>,
+}
+
+#[derive(Default, Clone)]
+struct Catalog {
+    choices: Vec<Choice>,
+    /// Lowercase name without `/` to canonical name without `/`.
+    aliases: HashMap<String, String>,
+    /// Lowercase name without `/` to the notice shown instead of running it.
+    retired: HashMap<String, String>,
+    meta: HashMap<String, CommandMeta>,
 }
 
 #[derive(Default)]
@@ -1460,21 +1498,203 @@ fn remote_argument<'a>(command: &str, arg: &'a str) -> Option<&'a str> {
 }
 
 fn catalog_choices(response: &Value) -> Vec<Choice> {
+    build_catalog(response).choices
+}
+
+fn build_catalog(response: &Value) -> Catalog {
+    let commands = response["commands"].as_object();
+    let mut meta = commands.map_or_else(HashMap::new, |commands| command_meta(response, commands));
+    let mut choices = if commands.is_some() {
+        metadata_choices(response, &meta)
+    } else {
+        legacy_choices(response)
+    };
+    append_skills(response, &mut choices, commands.is_none(), &mut meta);
+    Catalog {
+        choices,
+        aliases: alias_map(response),
+        retired: retired_map(response),
+        meta,
+    }
+}
+
+fn alias_map(response: &Value) -> HashMap<String, String> {
+    let mut aliases = HashMap::new();
+    for (from, to) in response["canon"].as_object().into_iter().flatten() {
+        let Some(to) = to.as_str() else {
+            continue;
+        };
+        let from = from.trim_start_matches('/').to_ascii_lowercase();
+        let to = to.trim_start_matches('/').to_ascii_lowercase();
+        if !from.is_empty() && !to.is_empty() && from != to {
+            aliases.insert(from, to);
+        }
+    }
+    aliases
+}
+
+fn retired_map(response: &Value) -> HashMap<String, String> {
+    let mut retired = HashMap::new();
+    for (name, notice) in response["retired"].as_object().into_iter().flatten() {
+        let name = name.trim_start_matches('/').to_ascii_lowercase();
+        let notice = notice.as_str().unwrap_or_default().trim();
+        if !name.is_empty() && !notice.is_empty() {
+            retired.insert(name, notice.to_owned());
+        }
+    }
+    retired
+}
+
+fn command_meta(
+    response: &Value,
+    commands: &serde_json::Map<String, Value>,
+) -> HashMap<String, CommandMeta> {
+    let mut meta = HashMap::new();
+    for (key, command) in commands {
+        let name = key.trim_start_matches('/').to_ascii_lowercase();
+        if !valid_name(&name) {
+            continue;
+        }
+        let desktop = command["desktop"].as_str().map(str::to_owned);
+        let route = if is_local_command(&name) {
+            Route::Local
+        } else if let Some(kind) = SidePrompt::parse(&name) {
+            Route::Side(kind)
+        } else if command["slash_exec"] == true {
+            Route::Exec
+        } else {
+            Route::LocalOrUnavailable
+        };
+        let mode = match command["argument_mode"].as_str() {
+            Some("options") => ArgumentMode::Options,
+            Some("text") => ArgumentMode::Text,
+            Some("mixed") => ArgumentMode::Mixed,
+            _ => ArgumentMode::Bare,
+        };
+        let subcommands: Vec<String> = command["desktop_subcommands"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        let allowed = if subcommands.is_empty() {
+            sub_options(response, key)
+        } else {
+            subcommands
+        };
+        let choices = allowed
+            .iter()
+            .filter(|choice| valid_name(choice))
+            .cloned()
+            .collect();
+        meta.insert(
+            name,
+            CommandMeta {
+                route,
+                mode,
+                allowed,
+                choices,
+                desktop,
+            },
+        );
+    }
+    meta
+}
+
+fn sub_options(response: &Value, key: &str) -> Vec<String> {
+    response["sub"][key]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+fn category_group(category: &Value) -> Option<&'static str> {
+    Some(match string(category, "name") {
+        "Session" => "会话",
+        "Configuration" => "配置",
+        "Tools & Skills" => "工具与技能",
+        "Info" => "信息",
+        "User commands" => "自定义命令",
+        "Plugin commands" => "插件命令",
+        _ => return None,
+    })
+}
+
+fn is_local_command(name: &str) -> bool {
+    LOCAL_COMMANDS.iter().any(|(local, _, _)| *local == name)
+}
+
+fn remote_hint(name: &str) -> Option<&'static str> {
+    REMOTE_COMMANDS
+        .iter()
+        .find(|(command, _, _)| *command == name)
+        .map(|(_, hint, _)| *hint)
+}
+
+fn metadata_choices(response: &Value, meta: &HashMap<String, CommandMeta>) -> Vec<Choice> {
     let mut choices = Vec::new();
     for category in response["categories"].as_array().into_iter().flatten() {
-        let group = match string(category, "name") {
-            "Session" => "会话",
-            "Configuration" => "配置",
-            "Tools & Skills" => "工具与技能",
-            "Info" => "信息",
-            "User commands" => "自定义命令",
-            "Plugin commands" => "插件命令",
-            _ => continue,
+        let Some(group) = category_group(category) else {
+            continue;
         };
         let extension = matches!(group, "自定义命令" | "插件命令");
         for pair in category["pairs"].as_array().into_iter().flatten() {
             let name = pair[0].as_str().unwrap_or_default().trim_start_matches('/');
-            if !valid_name(name) || LOCAL_COMMANDS.iter().any(|(local, _, _)| *local == name) {
+            if !valid_name(name) || is_local_command(name) {
+                continue;
+            }
+            if extension {
+                choices.push(Choice::new(
+                    name,
+                    pair[1].as_str().unwrap_or_default(),
+                    group,
+                    true,
+                ));
+                continue;
+            }
+            let info = meta.get(&name.to_ascii_lowercase());
+            let desktop = info.and_then(|info| info.desktop.as_deref());
+            if desktop.is_some_and(|surface| surface != "advanced") {
+                continue;
+            }
+            if let Some(kind) = SidePrompt::parse(name) {
+                let hint = match kind {
+                    SidePrompt::Btw => "根据当前会话提问，不打断回复",
+                    SidePrompt::Background => "在后台独立执行任务（/bg）",
+                };
+                choices.push(Choice::new(kind.command(), hint, "会话", false));
+                continue;
+            }
+            let hint =
+                remote_hint(name).unwrap_or_else(|| pair[1].as_str().unwrap_or_default());
+            let mut choice = Choice::new(name, hint, group, false);
+            choice.browse = desktop != Some("advanced");
+            choice.options = info
+                .map(|info| info.choices.clone())
+                .unwrap_or_default();
+            choices.push(choice);
+        }
+    }
+    // `advanced` rows stay searchable but sort below the ones the bare menu offers.
+    choices.sort_by_key(|choice| !choice.browse);
+    choices
+}
+
+/// Gateways without `commands` metadata keep the old `REMOTE_COMMANDS` whitelist.
+fn legacy_choices(response: &Value) -> Vec<Choice> {
+    let mut choices = Vec::new();
+    for category in response["categories"].as_array().into_iter().flatten() {
+        let Some(group) = category_group(category) else {
+            continue;
+        };
+        let extension = matches!(group, "自定义命令" | "插件命令");
+        for pair in category["pairs"].as_array().into_iter().flatten() {
+            let name = pair[0].as_str().unwrap_or_default().trim_start_matches('/');
+            if !valid_name(name) || is_local_command(name) {
                 continue;
             }
             if extension {
@@ -1489,6 +1709,15 @@ fn catalog_choices(response: &Value) -> Vec<Choice> {
             }
         }
     }
+    choices
+}
+
+fn append_skills(
+    response: &Value,
+    choices: &mut Vec<Choice>,
+    legacy: bool,
+    meta: &mut HashMap<String, CommandMeta>,
+) {
     let mut skills = Vec::new();
     for pair in response["pairs"].as_array().into_iter().flatten() {
         let wire = pair[0].as_str().unwrap_or_default();
@@ -1496,28 +1725,38 @@ fn catalog_choices(response: &Value) -> Vec<Choice> {
         if !valid_name(name) {
             continue;
         }
-        let meta = response["skills"]
+        let skill = response["skills"]
             .get(wire)
             .or_else(|| response["skills"].get(name));
-        if let Some(meta) = meta {
+        if let Some(skill) = skill {
             let mut row = Choice::new(
                 name,
                 pair[1].as_str().unwrap_or_default(),
                 SKILL_GROUP,
                 true,
             );
-            let usage = meta["usage"].as_u64().unwrap_or(0);
-            row.browse = usage > 0 || meta["origin"] != "bundled";
+            let usage = skill["usage"].as_u64().unwrap_or(0);
+            row.browse = usage > 0 || skill["origin"] != "bundled";
             skills.push((usage, row));
-        } else if let Some(choice) = remote_choice(response, name)
+        } else if legacy
+            && let Some(choice) = remote_choice(response, name)
             && !choices.iter().any(|row| row.name == choice.name)
         {
             choices.push(choice);
         }
     }
     skills.sort_by(|(a, left), (b, right)| b.cmp(a).then_with(|| left.name.cmp(&right.name)));
-    choices.extend(skills.into_iter().map(|(_, row)| row));
-    choices
+    for (_, row) in skills {
+        meta.entry(row.name.to_ascii_lowercase())
+            .or_insert(CommandMeta {
+                route: Route::Skill,
+                mode: ArgumentMode::Text,
+                allowed: Vec::new(),
+                choices: Vec::new(),
+                desktop: None,
+            });
+        choices.push(row);
+    }
 }
 
 fn remote_choice(response: &Value, name: &str) -> Option<Choice> {
@@ -1656,5 +1895,53 @@ mod side_prompt_tests {
         assert_eq!(slash_parts("/btw  "), Some(("btw", "")));
         assert!(!is_side_prompt("/bgjob hello"));
         assert!(!is_side_prompt("mention /btw"));
+    }
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+
+    #[test]
+    fn catalog_offers_desktop_commands_and_hides_non_desktop() {
+        let response = json!({
+            "categories": [
+                {"name": "Session", "pairs": [["/goal", "目标"], ["/compress", "压缩"], ["/quit", "退出"]]},
+                {"name": "Configuration", "pairs": [["/fast", "快速"], ["/approvals", "审批"]]}
+            ],
+            "pairs": [],
+            "commands": {
+                "/goal": {"argument_mode": "mixed", "desktop": null, "slash_exec": true},
+                "/compress": {"argument_mode": "text", "desktop": null, "slash_exec": false},
+                "/quit": {"argument_mode": null, "desktop": "terminal", "slash_exec": false},
+                "/fast": {"argument_mode": "options", "desktop": "advanced", "slash_exec": true},
+                "/approvals": {"argument_mode": "options", "desktop": null, "slash_exec": true,
+                               "desktop_subcommands": ["manual", "smart", "off"]}
+            },
+            "sub": {"/approvals": ["manual", "smart", "off", "bogus"], "/fast": ["fast", "normal"]}
+        });
+        let catalog = build_catalog(&response);
+        let names: Vec<_> = catalog.choices.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["goal", "compress", "approvals", "fast"]);
+        assert!(catalog.choices[0].browse);
+        assert!(!catalog.choices[3].browse);
+        let approvals = &catalog.meta["approvals"];
+        assert_eq!(approvals.route, Route::Exec);
+        assert_eq!(approvals.mode, ArgumentMode::Options);
+        assert_eq!(approvals.allowed, ["manual", "smart", "off"]);
+        assert_eq!(catalog.meta["goal"].mode, ArgumentMode::Mixed);
+        assert_eq!(catalog.meta["compress"].route, Route::LocalOrUnavailable);
+    }
+
+    #[test]
+    fn catalog_reads_aliases_and_retired_notices() {
+        let response = json!({
+            "canon": {"/compact": "/compress", "/compress": "/compress"},
+            "retired": {"/snapshot": "`/snapshot` 现在是 `/backup snapshot`。"},
+            "commands": {}, "categories": [], "pairs": []
+        });
+        let catalog = build_catalog(&response);
+        assert_eq!(catalog.aliases.get("compact").map(String::as_str), Some("compress"));
+        assert!(catalog.retired.contains_key("snapshot"));
     }
 }
