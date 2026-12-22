@@ -1553,6 +1553,18 @@ pub(super) fn translate(source: &str) -> &str {
         "请等待会话恢复后再执行此命令" => {
             "Wait for the conversation to load before running this command"
         }
+        "请先发送一条消息创建会话，再执行此命令" => {
+            "Send a message to start the conversation first, then run this command"
+        }
+        "命令列表尚未加载，正在重新加载，请稍后重试" => {
+            "The command list has not loaded yet. Reloading it; try again in a moment."
+        }
+        "命令产生的消息已排队，将在会话空闲后自动发送" => {
+            "The prompt produced by the command is queued and will be sent when the session is idle."
+        }
+        "命令产生的消息已放回输入框，请手动发送" => {
+            "The prompt produced by the command was placed back in the composer. Send it manually."
+        }
         "请至少回答一个问题。" => "Answer at least one question.",
         "请输入 /save md 或 /save json" => "Enter /save md or /save json",
         "请输入 HTTP 或 HTTPS 网关地址" => "Enter an HTTP or HTTPS gateway address",

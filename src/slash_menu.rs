@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use crate::{
     command_receipt::CommandReceipt,
     session::{Row, SessionTarget, Summary, string},
-    settings::{Prepared, SkillSubmission},
+    settings::{LaunchOptions, Prepared, SkillSubmission},
     style::{ACCENT, INK, MUTED},
 };
 
@@ -251,17 +251,56 @@ impl Desktop {
     }
 
     fn current_catalog(&self) -> Option<&Catalog> {
-        let scope = self.command_scope();
-        self.slash_menu
-            .catalogs
-            .iter()
-            .find(|(owner, _)| owner == &scope)
-            .map(|(_, catalog)| catalog)
+        catalog_for(&self.slash_menu.catalogs, &self.command_scope())
     }
 
     /// Whether the gateway catalog for the current scope has arrived.
     pub(super) fn catalog_loaded(&self) -> bool {
         self.current_catalog().is_some()
+    }
+
+    /// Fetches `commands.catalog` for the current scope before the user types `/`, so catalog
+    /// commands stay routable and `/` never opens with only the static local list. A scope flip
+    /// (draft → attached, session reload) changes the runtime id, and an on-demand lookup during
+    /// typing loses the race against a pasted `/goal ...`: without this the command falls through
+    /// to `send_text` as plain prompt.
+    pub(super) fn ensure_slash_catalog(&mut self, cx: &mut Context<Self>) {
+        if self.out.is_none() {
+            return;
+        }
+        let scope = self.command_scope();
+        if self.slash_menu.catalogs.iter().any(|(owner, _)| owner == &scope) {
+            return;
+        }
+        if self.pending.values().any(|call| {
+            matches!(call, Call::SlashSuggestions(lookup)
+                if lookup.catalog && lookup.scope == scope)
+        }) {
+            return;
+        }
+        let mut params = json!({});
+        if !scope.runtime.is_empty() {
+            params["session_id"] = json!(scope.runtime);
+        }
+        if !scope.profile.is_empty() {
+            params["profile"] = json!(scope.profile);
+        }
+        let lookup = Lookup {
+            scope,
+            text: "/".to_owned(),
+            catalog: true,
+            arguments: false,
+            preserve_draft: false,
+        };
+        if self.call(
+            "commands.catalog",
+            params,
+            Call::SlashSuggestions(lookup.clone()),
+        ) {
+            cx.notify();
+        } else {
+            self.slash_lookup_failed(&lookup);
+        }
     }
 
     /// Whether `send_text` will submit into `key` instead of returning without a word.
@@ -363,17 +402,22 @@ impl Desktop {
         self.slash_menu.query = None;
         let text = self.composer.read(cx).value();
         self.slash_changed(&text, cx);
+        self.ensure_slash_catalog(cx);
     }
 
     pub(super) fn refresh_slash_scope(&mut self, cx: &mut Context<Self>) {
-        let Some(query) = self.slash_menu.query.clone() else {
-            return;
-        };
         let scope = self.command_scope();
-        if query.scope.draft == scope.draft && query.scope != scope {
+        if let Some(query) = self
+            .slash_menu
+            .query
+            .clone()
+            .filter(|query| query.scope.draft == scope.draft && query.scope != scope)
+        {
             self.start_slash_lookup(Lookup { scope, ..query }, cx);
             cx.notify();
+            return;
         }
+        self.ensure_slash_catalog(cx);
     }
 
     fn request_slash(&mut self, lookup: Lookup) {
@@ -419,16 +463,13 @@ impl Desktop {
         let name = command.trim_start_matches('/');
         let offers = command.eq_ignore_ascii_case("/reasoning")
             || command.eq_ignore_ascii_case("/save")
-            || self
-                .slash_menu
-                .catalogs
-                .iter()
-                .find(|(scope, _)| *scope == self.command_scope())
-                .is_some_and(|(_, catalog)| {
+            || catalog_for(&self.slash_menu.catalogs, &self.command_scope()).is_some_and(
+                |catalog| {
                     catalog.choices.iter().any(|row| {
                         row.name.eq_ignore_ascii_case(name) && !row.options.is_empty()
                     })
-                });
+                },
+            );
         offers.then_some((command, tail))
     }
 
@@ -527,12 +568,8 @@ impl Desktop {
             .rows
             .get(self.slash_menu.cursor)
             .map(|row| row.name.clone());
-        let catalog = self
-            .slash_menu
-            .catalogs
-            .iter()
-            .find(|(scope, _)| scope == &lookup.scope)
-            .map(|(_, catalog)| catalog.choices.as_slice())
+        let catalog = catalog_for(&self.slash_menu.catalogs, &lookup.scope)
+            .map(|catalog| catalog.choices.as_slice())
             .unwrap_or_default();
         let rows = slash_rows(lookup, catalog, &self.slash_menu.unavailable, &matched);
         self.slash_menu.cursor = old
@@ -1057,7 +1094,12 @@ impl Desktop {
             return;
         };
         if scope.runtime.is_empty() {
-            self.banner = Some(tr("请等待会话恢复后再执行此命令").into());
+            let message = if self.selected.is_none() {
+                tr("请先发送一条消息创建会话，再执行此命令")
+            } else {
+                tr("请等待会话恢复后再执行此命令")
+            };
+            self.banner = Some(message.into());
             cx.notify();
             return;
         }
@@ -1114,14 +1156,40 @@ impl Desktop {
                 if let Some(notice) = notice {
                     self.store_slash_output(scope.draft.clone(), command.clone(), notice);
                 }
-                let active = !message.trim().is_empty()
-                    && self.selected.as_deref() == Some(scope.draft.as_str())
+                let selected = self.selected.as_deref() == Some(scope.draft.as_str());
+                let session_exists = self.sessions.contains_key(&scope.draft);
+                let can_submit = selected
+                    && window.is_some()
                     && self.session_can_submit(&scope.draft);
-                let Some(window) = window.filter(|_| active) else {
-                    self.store_slash_output(scope.draft, command, message);
-                    return;
-                };
-                self.send_text(message, Vec::new(), None, None, window, cx);
+                match send_delivery(&message, selected, can_submit, session_exists) {
+                    SendDelivery::Empty => {
+                        self.store_slash_output(scope.draft, command, message);
+                    }
+                    SendDelivery::SubmitNow => {
+                        if let Some(window) = window {
+                            self.send_text(message, Vec::new(), None, None, window, cx);
+                        } else {
+                            self.queue_slash_prompt(&scope.draft, message, cx);
+                            self.drain_followups(&scope.draft, cx);
+                        }
+                    }
+                    SendDelivery::Queue => {
+                        self.queue_slash_prompt(&scope.draft, message, cx);
+                        self.drain_followups(&scope.draft, cx);
+                    }
+                    SendDelivery::Draft => {
+                        self.workspace_mut()
+                            .drafts
+                            .insert(scope.draft.clone(), message);
+                        self.persist(cx);
+                        if let Some(window) = window.filter(|_| selected) {
+                            self.restore_draft(window, cx);
+                        }
+                        self.banner =
+                            Some(tr("命令产生的消息已放回输入框，请手动发送").into());
+                        cx.notify();
+                    }
+                }
             }
             SlashDirective::Prefill(text) => {
                 let active = !text.trim().is_empty()
@@ -1136,6 +1204,33 @@ impl Desktop {
                 self.store_slash_output(scope.draft, command, String::new());
             }
         }
+    }
+
+    /// Parks a `send`-directive prompt that could not be submitted right now as a queued
+    /// follow-up, so a `/goal` kickoff (or `/plan` prompt) is not lost after the command already
+    /// took effect on the gateway. `drain_followups` submits it once the session is idle.
+    fn queue_slash_prompt(&mut self, key: &str, text: String, cx: &mut Context<Self>) {
+        let prepared = Prepared {
+            id: uuid::Uuid::new_v4().to_string(),
+            text,
+            legacy: false,
+            launch: LaunchOptions::default(),
+            files: Vec::new(),
+            file_refs: Vec::new(),
+            pictures: Default::default(),
+            picture_urls: Default::default(),
+            staging: true,
+            queued: true,
+            skill: None,
+        };
+        self.workspace_mut()
+            .followups
+            .entry(key.to_owned())
+            .or_default()
+            .push(prepared);
+        self.persist(cx);
+        self.banner = Some(tr("命令产生的消息已排队，将在会话空闲后自动发送").into());
+        cx.notify();
     }
 
     pub(super) fn store_slash_output(&mut self, key: String, command: String, text: String) {
@@ -1475,6 +1570,77 @@ impl Desktop {
                         .child(output.clone()),
                 ),
         )
+    }
+}
+
+/// Compiled catalog for `scope`: an exact match first, then any catalog for the same profile.
+///
+/// Commands, aliases and retired notices are profile-wide; only skills depend on the session's
+/// workspace. A draft→attached transition or session reload changes the runtime id in `Scope`, so
+/// keying only on exact equality would forget `/goal` while the new scope's catalog is in flight
+/// (the command then fell through to the model as a plain prompt).
+fn catalog_for<'a>(
+    catalogs: &'a VecDeque<(Scope, Catalog)>,
+    scope: &Scope,
+) -> Option<&'a Catalog> {
+    catalogs
+        .iter()
+        .find(|(owner, _)| owner == scope)
+        .or_else(|| {
+            catalogs
+                .iter()
+                .rev()
+                .find(|(owner, catalog)| owner.profile == scope.profile && !catalog.meta.is_empty())
+        })
+        .or_else(|| {
+            catalogs
+                .iter()
+                .rev()
+                .find(|(owner, _)| owner.profile == scope.profile)
+        })
+        .map(|(_, catalog)| catalog)
+}
+
+/// A pasted `/goal ...` whose scope has no catalog yet must wait for `commands.catalog` instead
+/// of being submitted as a plain prompt: the gateway's plain-prompt path runs the command but a
+/// local session has no adapter FIFO, so the goal activates with 0 turns and never starts.
+pub(super) fn needs_catalog(
+    has_draft_files: bool,
+    catalog_loaded: bool,
+    text: &str,
+) -> bool {
+    !has_draft_files && !catalog_loaded && is_command_shape(text)
+}
+
+/// How a `slash.exec` response's `send` directive reaches the session.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SendDelivery {
+    /// Nothing to send.
+    Empty,
+    /// Submit through `send_text` right now.
+    SubmitNow,
+    /// Queue as a follow-up; `drain_followups` sends it when the session is idle.
+    Queue,
+    /// No session exists for the tab: park the prompt in its composer draft.
+    Draft,
+}
+
+fn send_delivery(
+    message: &str,
+    selected: bool,
+    can_submit: bool,
+    session_exists: bool,
+) -> SendDelivery {
+    if message.trim().is_empty() {
+        return SendDelivery::Empty;
+    }
+    if selected && can_submit {
+        return SendDelivery::SubmitNow;
+    }
+    if session_exists {
+        SendDelivery::Queue
+    } else {
+        SendDelivery::Draft
     }
 }
 
@@ -2766,5 +2932,95 @@ mod slash_directive_tests {
         assert!(!session_submittable(false, false, false));
         assert!(!session_submittable(true, true, false));
         assert!(!session_submittable(true, false, true));
+    }
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+
+    fn catalog_with(commands: &[(&str, &str)]) -> Catalog {
+        let pairs: Vec<_> = commands
+            .iter()
+            .map(|(name, hint)| json!([format!("/{name}"), hint]))
+            .collect();
+        let map: serde_json::Map<String, Value> = commands
+            .iter()
+            .map(|(name, _)| {
+                (
+                    format!("/{name}"),
+                    json!({"argument_mode": "mixed", "desktop": null, "slash_exec": true}),
+                )
+            })
+            .collect();
+        build_catalog(&json!({
+            "categories": [{"name": "Session", "pairs": pairs}],
+            "pairs": [],
+            "commands": map
+        }))
+    }
+
+    #[test]
+    fn catalog_falls_back_to_the_profile_when_the_scope_changed() {
+        let mut catalogs = VecDeque::new();
+        let draft = Scope {
+            draft: "tab".into(),
+            runtime: String::new(),
+            profile: "work".into(),
+        };
+        let attached = Scope {
+            draft: "tab".into(),
+            runtime: "live".into(),
+            profile: "work".into(),
+        };
+        let other = Scope {
+            draft: "tab2".into(),
+            runtime: String::new(),
+            profile: "personal".into(),
+        };
+        catalogs.push_back((draft.clone(), catalog_with(&[("goal", "目标")])));
+        catalogs.push_back((
+            Scope {
+                draft: "tab3".into(),
+                runtime: String::new(),
+                profile: "work".into(),
+            },
+            catalog_with(&[("status", "状态")]),
+        ));
+        // A scope flip (draft → attached) falls back to the profile's newest catalog.
+        assert!(catalog_for(&catalogs, &attached).unwrap().meta.contains_key("status"));
+        // The exact scope wins over a newer catalog for the same profile.
+        assert!(catalog_for(&catalogs, &draft).unwrap().meta.contains_key("goal"));
+        catalogs.push_back((
+            Scope {
+                draft: "tab4".into(),
+                runtime: String::new(),
+                profile: "work".into(),
+            },
+            build_catalog(&json!({"commands": {}, "categories": [], "pairs": []})),
+        ));
+        // A metadata-less catalog never shadows one that can route commands.
+        assert!(catalog_for(&catalogs, &attached).unwrap().meta.contains_key("status"));
+        assert!(catalog_for(&catalogs, &other).is_none());
+    }
+
+    #[test]
+    fn command_shaped_text_waits_for_the_catalog_instead_of_becoming_a_prompt() {
+        assert!(needs_catalog(false, false, "/goal ship it"));
+        assert!(needs_catalog(false, false, "/goal"));
+        assert!(!needs_catalog(true, false, "/goal ship it"));
+        assert!(!needs_catalog(false, true, "/goal ship it"));
+        assert!(!needs_catalog(false, false, "/home/luis/notes"));
+        assert!(!needs_catalog(false, false, "hello /goal"));
+    }
+
+    #[test]
+    fn send_directives_never_drop_a_generated_prompt() {
+        use SendDelivery::*;
+        assert_eq!(send_delivery("  ", true, true, true), Empty);
+        assert_eq!(send_delivery("开始执行目标", true, true, true), SubmitNow);
+        assert_eq!(send_delivery("开始执行目标", true, false, true), Queue);
+        assert_eq!(send_delivery("开始执行目标", false, true, true), Queue);
+        assert_eq!(send_delivery("开始执行目标", false, false, false), Draft);
     }
 }

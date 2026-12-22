@@ -1131,6 +1131,7 @@ impl Desktop {
             self.persist(cx);
             self.reset_scroll();
             self.stage_reading_restore();
+            self.refresh_slash_scope(cx);
         }
         if let Some(room) = tab.room_id() {
             self.enter_room(room, window, cx);
@@ -2749,6 +2750,14 @@ impl Desktop {
             return;
         }
         let skill = self.skill_command(&text);
+        if skill.is_none()
+            && slash_menu::needs_catalog(!files.is_empty(), self.catalog_loaded(), &text)
+        {
+            self.ensure_slash_catalog(cx);
+            self.banner = Some(tr("命令列表尚未加载，正在重新加载，请稍后重试").into());
+            cx.notify();
+            return;
+        }
         if skill.is_none()
             && slash_menu::should_reject_unknown(
                 self.catalog_loaded(),
