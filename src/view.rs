@@ -576,7 +576,7 @@ impl Render for Desktop {
             .flatten();
         let content = showing_chat.then(|| {
             if kanban_tab {
-                self.kanban_page(cx).into_any_element()
+                self.kanban_page(window, cx).into_any_element()
             } else {
                 match &room {
                     Some(room) => self.room_main(room, window, cx).into_any_element(),
