@@ -1797,6 +1797,8 @@ pub(super) fn translate(source: &str) -> &str {
         "看板会被归档而非清除，其任务和附件仍保留在磁盘上，可以恢复。" => {
             "The board is archived, not erased — its tasks and attachments stay on disk and can be restored."
         }
+        "折叠该列" => "Collapse column",
+        "展开该列" => "Expand column",
         "运行日志" => "Worker log",
         "读取日志" => "Load log",
         "刷新日志" => "Refresh log",

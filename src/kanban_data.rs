@@ -62,6 +62,11 @@ pub(super) struct WorkerLog {
     pub truncated: bool,
 }
 
+/// 看板列的折叠状态：用户手动设置优先；未设置时空白列默认折叠、有任务的列默认展开。
+pub(super) fn column_collapsed(override_state: Option<bool>, empty: bool) -> bool {
+    override_state.unwrap_or(empty)
+}
+
 /// 看板标识（slug）：1-64 位小写字母/数字/`-`/`_`，不能以 `-` 或 `_` 开头。
 pub(super) fn parse_board_slug(text: &str) -> Result<String, String> {
     let slug = text.trim().to_ascii_lowercase();
@@ -749,6 +754,10 @@ mod tests {
         assert_eq!(parse_board_slug(&"a".repeat(64)).unwrap().len(), 64);
         assert!(board_meta_path("love-prompts").ends_with("/boards/love-prompts"));
         assert!(log_path("t_1").ends_with("/tasks/t_1/log"));
+        assert!(column_collapsed(None, true));
+        assert!(!column_collapsed(None, false));
+        assert!(!column_collapsed(Some(false), true));
+        assert!(column_collapsed(Some(true), false));
         let log = parse_log(&serde_json::json!({
             "task_id": "t_1", "path": "/tmp/t_1.log", "exists": true,
             "size_bytes": 2048, "content": "line1\nline2", "truncated": true
