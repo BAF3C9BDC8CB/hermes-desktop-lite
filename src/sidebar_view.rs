@@ -175,7 +175,8 @@ impl Desktop {
                 )
             })
             .when(!agents_tab, |list| list.child(self.sidebar_sessions(cx)))
-            .child(self.cron_sidebar(cx));
+            .child(self.cron_sidebar(cx))
+            .child(self.kanban_sidebar(cx));
         if !winter && !crate::theme::cloud_post() {
             return list;
         }

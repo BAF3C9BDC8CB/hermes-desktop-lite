@@ -146,6 +146,10 @@ mod agent_config;
 mod cron_inbox;
 #[path = "cron_tasks.rs"]
 mod cron_tasks;
+#[path = "kanban_data.rs"]
+mod kanban_data;
+#[path = "kanban.rs"]
+mod kanban;
 #[path = "group_files.rs"]
 mod group_files;
 #[path = "stage.rs"]
@@ -339,6 +343,7 @@ pub struct Desktop {
     work_monitor: activity::WorkMonitor,
     reactions_unavailable: bool,
     cron: cron_tasks::CronTasks,
+    pub(super) kanban: kanban::Kanban,
     agents: agents::Agents,
     next: Option<usize>,
     profiles: Profiles,
@@ -598,6 +603,7 @@ impl Desktop {
             work_monitor: activity::WorkMonitor::default(),
             reactions_unavailable: false,
             cron: cron_tasks::CronTasks::default(),
+            kanban: kanban::Kanban::default(),
             agents: agents::Agents::default(),
             next: None,
             profiles: Profiles::default(),
@@ -733,6 +739,7 @@ impl Desktop {
         self.sidebar_list = view::SidebarList::default();
         self.work_monitor = activity::WorkMonitor::default();
         self.cron = cron_tasks::CronTasks::default();
+        self.reset_kanban();
         self.agents = agents::Agents::default();
         self.profiles = Profiles::default();
         self.projects = Default::default();
@@ -775,8 +782,21 @@ impl Desktop {
         self.selected = self
             .workspace()
             .and_then(|workspace| workspace.selected.clone());
+        let restored_kanban = self.workspace().and_then(|workspace| {
+            let active = workspace.active_tab.as_deref()?;
+            workspace
+                .tabs
+                .iter()
+                .find(|tab| tab.id == active)
+                .filter(|tab| tab.is_kanban())
+                .map(|tab| tab.kanban_slug().unwrap_or_default().to_owned())
+        });
         self.reveal_selected_tab();
-        self.restore_draft(window, cx);
+        if let Some(slug) = restored_kanban {
+            self.enter_kanban_tab(slug, window, cx);
+        } else {
+            self.restore_draft(window, cx);
+        }
         self.close_transcript_find(window, cx);
         self.close_palette(window, cx);
         self.palette = Palette::new(self.palette.input.clone());
@@ -1114,6 +1134,7 @@ impl Desktop {
                 .is_some_and(|workspace| workspace.active_tab.as_deref() == Some(id));
         let profile = self.tab_profile(&tab).to_owned();
         self.profiles.last_tabs.insert(profile, id.to_owned());
+        let kanban_tab = tab.is_kanban();
         if !unchanged {
             // A pending change still targets its original session.
             self.cwd_picker = None;
@@ -1127,36 +1148,49 @@ impl Desktop {
             workspace.active_tab = Some(id.to_owned());
             workspace.selected = tab.session.clone();
             self.sync_tab_sidebar(window, cx);
-            self.restore_draft(window, cx);
+            if !kanban_tab {
+                self.restore_draft(window, cx);
+            }
             self.persist(cx);
             self.reset_scroll();
             self.stage_reading_restore();
             self.refresh_slash_scope(cx);
         }
-        if let Some(room) = tab.room_id() {
-            self.enter_room(room, window, cx);
-        } else if let Some(key) = tab.session {
-            self.prefetch_history(&key, cx);
-            self.attach(&key, false);
-            if !unchanged {
-                let profile = self.active_profile().to_owned();
-                if self.session_is_unread(&profile, &key) {
-                    self.patch_session(&key, &profile, json!({"unread":false}), window, cx);
-                }
-            }
-            self.sync_list();
-            if self.pending_reading.is_some() {
-                self.older_history(cx);
-            }
-            if let Some(agent) = self.agents.chat_owner(&key).map(str::to_owned) {
-                self.mark_agent_seen(&agent, cx);
-                if !unchanged {
-                    self.poll_deliveries();
-                }
-            }
+        if kanban_tab {
+            self.enter_kanban_tab(
+                tab.kanban_slug().unwrap_or_default().to_owned(),
+                window,
+                cx,
+            );
         } else {
-            self.composer
-                .update(cx, |field, cx| field.focus(window, cx));
+            if self.kanban.open {
+                self.leave_kanban_tab();
+            }
+            if let Some(room) = tab.room_id() {
+                self.enter_room(room, window, cx);
+            } else if let Some(key) = tab.session {
+                self.prefetch_history(&key, cx);
+                self.attach(&key, false);
+                if !unchanged {
+                    let profile = self.active_profile().to_owned();
+                    if self.session_is_unread(&profile, &key) {
+                        self.patch_session(&key, &profile, json!({"unread":false}), window, cx);
+                    }
+                }
+                self.sync_list();
+                if self.pending_reading.is_some() {
+                    self.older_history(cx);
+                }
+                if let Some(agent) = self.agents.chat_owner(&key).map(str::to_owned) {
+                    self.mark_agent_seen(&agent, cx);
+                    if !unchanged {
+                        self.poll_deliveries();
+                    }
+                }
+            } else {
+                self.composer
+                    .update(cx, |field, cx| field.focus(window, cx));
+            }
         }
         if !unchanged {
             self.check_open_transcript(true, cx);
@@ -1164,6 +1198,21 @@ impl Desktop {
             self.poll_work();
         }
         cx.notify();
+    }
+
+    /// 当前激活的是不是看板标签页。
+    pub(super) fn active_tab_is_kanban(&self) -> bool {
+        let Some(workspace) = self.workspace() else {
+            return false;
+        };
+        let Some(active) = workspace.active_tab.as_deref() else {
+            return false;
+        };
+        workspace
+            .tabs
+            .iter()
+            .find(|tab| tab.id == active)
+            .is_some_and(ChatTab::is_kanban)
     }
 
     fn cycle_chat_tab(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1714,6 +1763,7 @@ impl Desktop {
                 self.watch_desktop_profiles(window, cx);
                 self.fetch_list(0, false, window, cx);
                 self.sync_cron(window, cx);
+                self.kanban_online(cx);
                 self.agents_connected(window, cx);
                 self.refresh_open_profile_unread(cx);
                 self.refresh_display_preferences(cx);
