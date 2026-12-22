@@ -181,20 +181,50 @@ pub struct QueuedTurn {
 
 impl QueuedTurn {
     pub(crate) fn preview(&self) -> SharedString {
-        if self.automation && self.text.starts_with("[IMPORTANT: Background process ") {
-            let mut lines = self.text.lines();
-            let header = lines.next().unwrap_or_default();
-            if let Some(command) = lines.next().and_then(|line|line.strip_prefix("Command: ")) {
-                let status = if header.contains("(exit code 0)") {
-                    tr("后台命令已完成")
-                } else {
-                    tr("后台命令已结束")
-                };
-                return format!("{status} · {}", command.chars().take(120).collect::<String>()).into();
+        if self.automation {
+            if let Some(preview) = background_batch_preview(&self.text) {
+                return preview.into();
+            }
+            if self.text.starts_with("[IMPORTANT: Background process ") {
+                let mut lines = self.text.lines();
+                let header = lines.next().unwrap_or_default();
+                if let Some(command) = lines.next().and_then(|line|line.strip_prefix("Command: ")) {
+                    let status = if header.contains("(exit code 0)") {
+                        tr("后台命令已完成")
+                    } else {
+                        tr("后台命令已结束")
+                    };
+                    return format!("{status} · {}", command.chars().take(120).collect::<String>()).into();
+                }
             }
         }
         self.text.clone()
     }
+}
+
+/// 会话忙时 gateway 会把多条后台进程结果合并成一条通知排队
+/// （`[IMPORTANT: N background process results arrived while this session was busy. …]`）。
+/// 这种批量通知同样不该把原文整段摊开在待处理队列里。
+fn background_batch_preview(text: &str) -> Option<String> {
+    let header = text.lines().next()?;
+    if !header.starts_with("[IMPORTANT: ") || !header.contains("background process results arrived") {
+        return None;
+    }
+    let count = header
+        .trim_start_matches("[IMPORTANT: ")
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    let command = text
+        .lines()
+        .find_map(|line| line.strip_prefix("Command: "))
+        .unwrap_or_default();
+    let command: String = command.chars().take(120).collect();
+    Some(crate::i18n::format_text!(
+        "后台命令已结束 · {count} 项 · {command}",
+        "Background command ended · {count} result(s) · {command}"
+    ))
 }
 
 #[derive(Clone)]
@@ -1599,5 +1629,48 @@ mod side_prompt_tests {
         }));
         assert!(session.side_results[0].output.contains("timeout"));
         assert!(session.error.is_none() && session.turn_error.is_none());
+    }
+}
+
+#[cfg(test)]
+mod queued_preview_tests {
+    use super::*;
+
+    fn automation_turn(text: &str) -> QueuedTurn {
+        QueuedTurn {
+            id: "a".into(),
+            text: text.to_owned().into(),
+            sequence: 1,
+            can_replace: false,
+            automation: true,
+        }
+    }
+
+    #[test]
+    fn batch_process_notice_previews_count_and_first_command() {
+        let text = concat!(
+            "[IMPORTANT: 3 background process results arrived while this session was busy. ",
+            "Treat them as one batch and give one consolidated response; preserve failures and actionable results.]\n\n",
+            "[IMPORTANT: Background process proc_e51ab9beeca6 exited (exit code -15, SIGTERM).\n",
+            "Command: cd /home/luis/.hermes/cache/scratch && DISPLAY=:99 /tmp/app\n",
+            "Output:\nbash: 此 shell 中无任务控制\n]\n\n",
+            "[IMPORTANT: Background process proc_6f886399cde4 completed normally (exit code 0).\n",
+            "Command: Xvfb :99 -screen 0 1600x1000x24\nOutput:\n]\n"
+        );
+        let preview = automation_turn(text).preview();
+        assert!(preview.contains("3 项"), "{preview}");
+        assert!(preview.contains("DISPLAY=:99 /tmp/app"), "{preview}");
+        assert!(!preview.contains("[IMPORTANT:"), "{preview}");
+    }
+
+    #[test]
+    fn single_process_notice_preview_still_uses_its_own_command() {
+        let text = concat!(
+            "[IMPORTANT: Background process proc_25a507ae49c1 exited (exit code -15, SIGTERM).\n",
+            "Command: Xvfb :99\nOutput:\n]\n"
+        );
+        let preview = automation_turn(text).preview();
+        assert!(preview.ends_with("· Xvfb :99"), "{preview}");
+        assert!(!preview.contains("[IMPORTANT:"), "{preview}");
     }
 }
