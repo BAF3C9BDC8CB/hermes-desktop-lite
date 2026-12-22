@@ -1262,6 +1262,11 @@ pub(super) fn translate(source: &str) -> &str {
         "此命令只支持菜单中列出的选项" => {
             "This command only accepts the options shown in the menu"
         }
+        "此命令在桌面端不可用" => "This command is not available on the desktop",
+        "此命令需要桌面端本地处理，当前客户端暂不支持" => {
+            "This command needs a desktop-local action this client does not support yet"
+        }
+        "未知命令，输入 /help 查看可用命令" => "Unknown command. Type /help to see available commands",
         "此工作簿没有可预览的工作表" => "This workbook has no worksheets to preview",
         "此工作表为空" => "This worksheet is empty",
         "此文件没有文本差异" => "This file has no text diff",
@@ -1547,6 +1552,18 @@ pub(super) fn translate(source: &str) -> &str {
         }
         "请等待会话恢复后再执行此命令" => {
             "Wait for the conversation to load before running this command"
+        }
+        "请先发送一条消息创建会话，再执行此命令" => {
+            "Send a message to start the conversation first, then run this command"
+        }
+        "命令列表尚未加载，正在重新加载，请稍后重试" => {
+            "The command list has not loaded yet. Reloading it; try again in a moment."
+        }
+        "命令产生的消息已排队，将在会话空闲后自动发送" => {
+            "The prompt produced by the command is queued and will be sent when the session is idle."
+        }
+        "命令产生的消息已放回输入框，请手动发送" => {
+            "The prompt produced by the command was placed back in the composer. Send it manually."
         }
         "请至少回答一个问题。" => "Answer at least one question.",
         "请输入 /save md 或 /save json" => "Enter /save md or /save json",

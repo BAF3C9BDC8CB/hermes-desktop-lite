@@ -115,6 +115,38 @@ impl Desktop {
         }
     }
 
+    /// `/wake on` result, using the same local state transition as the wake button.
+    pub(super) fn wake_slash_started(&mut self, result: &Value, cx: &mut Context<Self>) {
+        let key = self.settings.workspace_key().to_owned();
+        self.voice_wake.armed = true;
+        self.voice_wake.paused = false;
+        self.voice_wake.failed = false;
+        self.voice_wake.external = result["capture"] == "client";
+        self.voice_wake.phrase = result["phrase"].as_str().unwrap_or_default().to_owned();
+        self.settings.voice_wake.insert(key);
+        self.persist(cx);
+        if self.voice_wake.listening() {
+            if self.voice.using_microphone() {
+                self.pause_voice_wake();
+            } else if self.voice_wake.external && self.voice_wake.capture.is_none() {
+                self.start_wake_capture(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// `/wake off` result: drop the microphone lease and clear the persisted preference.
+    pub(super) fn wake_slash_stopped(&mut self, cx: &mut Context<Self>) {
+        let key = self.settings.workspace_key().to_owned();
+        self.voice_wake.capture = None;
+        self.voice_wake.armed = false;
+        self.voice_wake.paused = false;
+        self.voice_wake.failed = false;
+        self.settings.voice_wake.remove(&key);
+        self.persist(cx);
+        cx.notify();
+    }
+
     pub(super) fn voice_wake_lost(&mut self, request: Request) {
         if self.voice_wake.pending == Some(request.id) {
             self.voice_wake.pending = None;

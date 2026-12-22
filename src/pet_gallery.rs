@@ -240,7 +240,7 @@ impl Desktop {
         self.pet_pump_thumbs(cx);
     }
 
-    fn pet_select(&mut self, slug: String, cx: &mut Context<Self>) {
+    pub(super) fn pet_select(&mut self, slug: String, cx: &mut Context<Self>) {
         self.pet.gallery.busy = Some(slug.clone());
         self.pet.error = None;
         if !self.settings.display.pet.show {

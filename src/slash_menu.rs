@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use crate::{
     command_receipt::CommandReceipt,
     session::{Row, SessionTarget, Summary, string},
-    settings::{Prepared, SkillSubmission},
+    settings::{LaunchOptions, Prepared, SkillSubmission},
     style::{ACCENT, INK, MUTED},
 };
 
@@ -73,7 +73,7 @@ const REASONING_EFFORTS: &[&str] = &[
 ];
 const REASONING_DISPLAY: &[&str] = &["show", "hide", "on", "off", "full", "clamp"];
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum SidePrompt {
     Btw,
     Background,
@@ -134,7 +134,7 @@ impl SideRequest {
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Scope {
     pub(super) draft: String,
-    runtime: String,
+    pub(super) runtime: String,
     pub(super) profile: String,
 }
 
@@ -170,6 +170,45 @@ impl Choice {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Route {
+    Local,
+    Side(SidePrompt),
+    Exec,
+    Desktop,
+    LocalOrUnavailable,
+    Skill,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ArgumentMode {
+    Bare,
+    Options,
+    Text,
+    Mixed,
+}
+
+#[derive(Clone, Debug)]
+struct CommandMeta {
+    route: Route,
+    mode: ArgumentMode,
+    /// First-word whitelist (`desktop_subcommands`, otherwise `sub`); empty means unrestricted.
+    allowed: Vec<String>,
+    /// Completion candidates after `valid_name` filtering.
+    choices: Vec<String>,
+    desktop: Option<String>,
+}
+
+#[derive(Default, Clone)]
+struct Catalog {
+    choices: Vec<Choice>,
+    /// Lowercase name without `/` to canonical name without `/`.
+    aliases: HashMap<String, String>,
+    /// Lowercase name without `/` to the notice shown instead of running it.
+    retired: HashMap<String, String>,
+    meta: HashMap<String, CommandMeta>,
+}
+
 #[derive(Default)]
 enum CatalogStatus {
     #[default]
@@ -187,14 +226,14 @@ pub(super) struct SlashMenu {
     explicit: bool,
     scroll: ScrollHandle,
     debounce: Option<Task<()>>,
-    catalogs: VecDeque<(Scope, Vec<Choice>)>,
+    catalogs: VecDeque<(Scope, Catalog)>,
     catalog_status: CatalogStatus,
     unavailable: HashSet<SidePrompt>,
     outputs: HashMap<String, (String, SharedString)>,
 }
 
 impl Desktop {
-    fn command_scope(&self) -> Scope {
+    pub(super) fn command_scope(&self) -> Scope {
         let session = self
             .selected
             .as_ref()
@@ -209,6 +248,70 @@ impl Desktop {
                 .map(|session| session.profile.clone())
                 .unwrap_or_else(|| self.model_profile()),
         }
+    }
+
+    fn current_catalog(&self) -> Option<&Catalog> {
+        catalog_for(&self.slash_menu.catalogs, &self.command_scope())
+    }
+
+    /// Whether the gateway catalog for the current scope has arrived.
+    pub(super) fn catalog_loaded(&self) -> bool {
+        self.current_catalog().is_some()
+    }
+
+    /// Fetches `commands.catalog` for the current scope before the user types `/`, so catalog
+    /// commands stay routable and `/` never opens with only the static local list. A scope flip
+    /// (draft → attached, session reload) changes the runtime id, and an on-demand lookup during
+    /// typing loses the race against a pasted `/goal ...`: without this the command falls through
+    /// to `send_text` as plain prompt.
+    pub(super) fn ensure_slash_catalog(&mut self, cx: &mut Context<Self>) {
+        if self.out.is_none() {
+            return;
+        }
+        let scope = self.command_scope();
+        if self.slash_menu.catalogs.iter().any(|(owner, _)| owner == &scope) {
+            return;
+        }
+        if self.pending.values().any(|call| {
+            matches!(call, Call::SlashSuggestions(lookup)
+                if lookup.catalog && lookup.scope == scope)
+        }) {
+            return;
+        }
+        let mut params = json!({});
+        if !scope.runtime.is_empty() {
+            params["session_id"] = json!(scope.runtime);
+        }
+        if !scope.profile.is_empty() {
+            params["profile"] = json!(scope.profile);
+        }
+        let lookup = Lookup {
+            scope,
+            text: "/".to_owned(),
+            catalog: true,
+            arguments: false,
+            preserve_draft: false,
+        };
+        if self.call(
+            "commands.catalog",
+            params,
+            Call::SlashSuggestions(lookup.clone()),
+        ) {
+            cx.notify();
+        } else {
+            self.slash_lookup_failed(&lookup);
+        }
+    }
+
+    /// Whether `send_text` will submit into `key` instead of returning without a word.
+    fn session_can_submit(&self, key: &str) -> bool {
+        !self.busy_input_saving()
+            && !self
+                .workspace()
+                .is_some_and(|workspace| workspace.pending_rewrites.contains_key(key))
+            && self.sessions.get(key).is_some_and(|session| {
+                session_submittable(session.attached, session.loading, session.submitting)
+            })
     }
 
     pub(super) fn slash_changed(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -299,17 +402,22 @@ impl Desktop {
         self.slash_menu.query = None;
         let text = self.composer.read(cx).value();
         self.slash_changed(&text, cx);
+        self.ensure_slash_catalog(cx);
     }
 
     pub(super) fn refresh_slash_scope(&mut self, cx: &mut Context<Self>) {
-        let Some(query) = self.slash_menu.query.clone() else {
-            return;
-        };
         let scope = self.command_scope();
-        if query.scope.draft == scope.draft && query.scope != scope {
+        if let Some(query) = self
+            .slash_menu
+            .query
+            .clone()
+            .filter(|query| query.scope.draft == scope.draft && query.scope != scope)
+        {
             self.start_slash_lookup(Lookup { scope, ..query }, cx);
             cx.notify();
+            return;
         }
+        self.ensure_slash_catalog(cx);
     }
 
     fn request_slash(&mut self, lookup: Lookup) {
@@ -355,15 +463,13 @@ impl Desktop {
         let name = command.trim_start_matches('/');
         let offers = command.eq_ignore_ascii_case("/reasoning")
             || command.eq_ignore_ascii_case("/save")
-            || self
-                .slash_menu
-                .catalogs
-                .iter()
-                .find(|(scope, _)| *scope == self.command_scope())
-                .is_some_and(|(_, rows)| {
-                    rows.iter()
-                        .any(|row| row.name.eq_ignore_ascii_case(name) && !row.options.is_empty())
-                });
+            || catalog_for(&self.slash_menu.catalogs, &self.command_scope()).is_some_and(
+                |catalog| {
+                    catalog.choices.iter().any(|row| {
+                        row.name.eq_ignore_ascii_case(name) && !row.options.is_empty()
+                    })
+                },
+            );
         offers.then_some((command, tail))
     }
 
@@ -399,8 +505,8 @@ impl Desktop {
             cx.notify();
             return;
         }
-        let choices = if lookup.catalog {
-            catalog_choices(response)
+        let items: Vec<Choice> = if lookup.catalog {
+            Vec::new()
         } else {
             response["items"]
                 .as_array()
@@ -418,20 +524,21 @@ impl Desktop {
             .catalogs
             .iter()
             .position(|(scope, _)| scope == &lookup.scope);
-        if lookup.catalog || previous.is_some() || !choices.is_empty() {
+        if lookup.catalog || previous.is_some() || !items.is_empty() {
             let mut known = previous
                 .and_then(|index| self.slash_menu.catalogs.remove(index))
-                .map(|(_, rows)| rows)
+                .map(|(_, catalog)| catalog)
                 .unwrap_or_default();
             if lookup.catalog {
-                known = choices;
+                known = build_catalog(response);
             } else {
-                for choice in choices {
+                for choice in items {
                     if !known
+                        .choices
                         .iter()
                         .any(|row| row.name.eq_ignore_ascii_case(&choice.name))
                     {
-                        known.push(choice);
+                        known.choices.push(choice);
                     }
                 }
             }
@@ -461,84 +568,10 @@ impl Desktop {
             .rows
             .get(self.slash_menu.cursor)
             .map(|row| row.name.clone());
-        let catalog = self
-            .slash_menu
-            .catalogs
-            .iter()
-            .find(|(scope, _)| scope == &lookup.scope)
-            .map(|(_, choices)| choices.as_slice())
+        let catalog = catalog_for(&self.slash_menu.catalogs, &lookup.scope)
+            .map(|catalog| catalog.choices.as_slice())
             .unwrap_or_default();
-        let mut rows = if lookup.arguments {
-            let (command, needle) = split_argument(&lookup.text).unwrap_or_default();
-            let name = command.trim_start_matches('/');
-            let needle = needle.to_lowercase();
-            let options: Vec<&str> = match name.to_ascii_lowercase().as_str() {
-                "reasoning" => REASONING_EFFORTS
-                    .iter()
-                    .chain(REASONING_DISPLAY)
-                    .copied()
-                    .collect(),
-                "save" => vec!["md", "json"],
-                _ => catalog
-                    .iter()
-                    .find(|row| row.name.eq_ignore_ascii_case(name))
-                    .map(|row| row.options.iter().map(String::as_str).collect())
-                    .unwrap_or_default(),
-            };
-            options
-                .into_iter()
-                .filter(|option| option.to_lowercase().starts_with(&needle))
-                .map(|option| {
-                    let hint = matched
-                        .iter()
-                        .find(|row| row.name == option && !row.hint.is_empty())
-                        .map_or_else(|| reasoning_option_hint(option), |row| row.hint.as_ref());
-                    Choice::new(option, hint, "", false)
-                })
-                .collect::<Vec<_>>()
-        } else {
-            let needle = lookup.text[1..].to_lowercase();
-            let local = LOCAL_COMMANDS
-                .iter()
-                .filter(|_| !lookup.preserve_draft)
-                .filter(|(name, _, _)| !needs_session(name) || !lookup.scope.runtime.is_empty())
-                .map(|&(name, hint, group)| Choice::new(name, hint, group, false));
-            let server = catalog
-                .iter()
-                .filter(|row| !lookup.preserve_draft || row.group == SKILL_GROUP)
-                .filter(|row| row.skill || !lookup.scope.runtime.is_empty())
-                .filter(|row| {
-                    SidePrompt::parse(&row.name).is_none_or(|kind| {
-                        !row.skill && !self.slash_menu.unavailable.contains(&kind)
-                    })
-                })
-                .cloned();
-            let mut visible: Vec<Choice> = Vec::new();
-            for row in local.chain(server).filter(|row| {
-                if needle.is_empty() {
-                    row.browse
-                } else {
-                    row.name.to_lowercase().contains(&needle)
-                        || tr(row.hint.as_ref()).to_lowercase().contains(&needle)
-                }
-            }) {
-                if !visible
-                    .iter()
-                    .any(|other| other.name.eq_ignore_ascii_case(&row.name))
-                {
-                    visible.push(row);
-                }
-            }
-            visible
-        };
-        if !lookup.arguments {
-            rows.sort_by_key(|row| {
-                GROUPS
-                    .iter()
-                    .position(|group| *group == row.group)
-                    .unwrap_or(GROUPS.len())
-            });
-        }
+        let rows = slash_rows(lookup, catalog, &self.slash_menu.unavailable, &matched);
         self.slash_menu.cursor = old
             .as_ref()
             .and_then(|name| rows.iter().position(|row| &row.name == name))
@@ -661,7 +694,6 @@ impl Desktop {
         if !self.slash_is_open(window, cx) {
             return false;
         }
-        let choice = self.slash_menu.rows.get(self.slash_menu.cursor);
         if self
             .slash_menu
             .query
@@ -682,23 +714,17 @@ impl Desktop {
             return true;
         }
         let typed = text.trim().trim_start_matches('/');
-        if self.slash_menu.explicit
-            || self
-                .slash_menu
+        if enter_accepts_completion(
+            text,
+            self.slash_menu.explicit,
+            self.slash_menu
                 .query
                 .as_ref()
-                .is_some_and(|query| query.preserve_draft)
-            || choice.is_some_and(|row| {
-                !typed.is_empty()
-                    && (row.name.to_lowercase().contains(&typed.to_lowercase())
-                        || row.hint.to_lowercase().contains(&typed.to_lowercase()))
-                    && !self
-                        .slash_menu
-                        .rows
-                        .iter()
-                        .any(|row| row.name.eq_ignore_ascii_case(typed))
-            })
-        {
+                .is_some_and(|query| query.preserve_draft),
+            &self.slash_menu.rows,
+            self.slash_menu.cursor,
+            self.current_catalog(),
+        ) {
             self.choose_slash(None, window, cx);
             return true;
         }
@@ -722,16 +748,20 @@ impl Desktop {
             return false;
         }
         let name = name.to_ascii_lowercase();
-        let command = match name.as_str() {
-            "reset" => "new",
-            "fork" => "branch",
-            "sessions" | "switch" => "resume",
-            "palette" => "help",
-            "tasks" => "agents",
-            "ctx" => "context",
-            "v" => "version",
-            name => name,
-        };
+        if !is_local_command(&name)
+            && let Some(notice) = retired_notice(self.current_catalog(), &name)
+        {
+            self.banner = Some(notice.into());
+            self.composer
+                .update(cx, |field, cx| field.set_value("", window, cx));
+            self.draft_changed(cx);
+            cx.notify();
+            return true;
+        }
+        let command = resolve_alias(self.current_catalog(), &name);
+        if !is_local_command(&command) {
+            return self.run_catalog_command(&command, arg, window, cx);
+        }
         if command == "reasoning" && !arg.is_empty() {
             let value = arg.to_ascii_lowercase();
             let value = value.as_str();
@@ -751,20 +781,13 @@ impl Desktop {
             self.draft_changed(cx);
             return true;
         }
-        if REMOTE_COMMANDS.iter().any(|(name, _, _)| *name == command) {
-            self.run_remote_slash(command, arg, window, cx);
-            return true;
-        }
-        if !LOCAL_COMMANDS.iter().any(|(name, _, _)| *name == command) {
-            return false;
-        }
-        if !arg.is_empty() && !matches!(command, "title" | "resume" | "save") {
+        if !arg.is_empty() && !matches!(command.as_str(), "title" | "resume" | "save") {
             self.banner = Some(tr("此命令不需要参数").into());
             cx.notify();
             return true;
         }
         let summary = self.slash_session_summary();
-        if needs_session(command) && summary.is_none() {
+        if needs_session(&command) && summary.is_none() {
             self.banner = Some(tr("请先打开一个会话").into());
             cx.notify();
             return true;
@@ -778,7 +801,7 @@ impl Desktop {
             .update(cx, |field, cx| field.set_value("", window, cx));
         self.draft_changed(cx);
         self.slash_menu.query = None;
-        match command {
+        match command.as_str() {
             "new" => {
                 if !self.compact_bot_chat(window, cx) {
                     self.new_chat_tab(window, cx)
@@ -870,6 +893,78 @@ impl Desktop {
         }
         cx.notify();
         true
+    }
+
+    /// Clear the composer and close the slash menu after a catalog command handled locally.
+    pub(super) fn clear_command_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer
+            .update(cx, |field, cx| field.set_value("", window, cx));
+        self.draft_changed(cx);
+        self.slash_menu.query = None;
+    }
+
+    /// Routes a name that is not a local command through the catalog metadata, falling back
+    /// to the old `REMOTE_COMMANDS` whitelist on gateways that send no `commands` map.
+    fn run_catalog_command(
+        &mut self,
+        command: &str,
+        arg: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(meta) = self
+            .current_catalog()
+            .and_then(|catalog| catalog.meta.get(command))
+            .cloned()
+        else {
+            if self.run_desktop_slash_command(command, arg, window, cx) {
+                return true;
+            }
+            if REMOTE_COMMANDS.iter().any(|(name, _, _)| *name == command) {
+                self.run_remote_slash(command, arg, window, cx);
+                return true;
+            }
+            return false;
+        };
+        if super::slash_commands::is_terminal_only_command(command)
+            && self.run_desktop_slash_command(command, arg, window, cx)
+        {
+            return true;
+        }
+        if meta
+            .desktop
+            .as_deref()
+            .is_some_and(|desktop| desktop != "advanced")
+        {
+            self.banner = Some(tr("此命令在桌面端不可用").into());
+            cx.notify();
+            return true;
+        }
+        match meta.route {
+            Route::Exec => {
+                self.run_remote_slash(command, arg, window, cx);
+                true
+            }
+            Route::Desktop => {
+                if self.run_desktop_slash_command(command, arg, window, cx) {
+                    true
+                } else {
+                    self.banner = Some(tr("此命令需要桌面端本地处理，当前客户端暂不支持").into());
+                    cx.notify();
+                    true
+                }
+            }
+            Route::LocalOrUnavailable => {
+                if self.run_desktop_slash_command(command, arg, window, cx) {
+                    return true;
+                }
+                self.banner = Some(tr("此命令需要桌面端本地处理，当前客户端暂不支持").into());
+                cx.notify();
+                true
+            }
+            // Local names are handled before this point; skills are dispatched by `send`.
+            Route::Local | Route::Side(_) | Route::Skill => false,
+        }
     }
 
     fn slash_session_summary(&self) -> Option<Summary> {
@@ -981,6 +1076,10 @@ impl Desktop {
         );
     }
 
+    fn remote_argument_for(&self, command: &str, arg: &str) -> Option<String> {
+        argument_for(self.current_catalog(), command, arg)
+    }
+
     fn run_remote_slash(
         &mut self,
         command: &str,
@@ -989,13 +1088,18 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         let scope = self.command_scope();
-        let Some(arg) = remote_argument(command, arg) else {
+        let Some(arg) = self.remote_argument_for(command, arg) else {
             self.banner = Some(tr("此命令只支持菜单中列出的选项").into());
             cx.notify();
             return;
         };
         if scope.runtime.is_empty() {
-            self.banner = Some(tr("请等待会话恢复后再执行此命令").into());
+            let message = if self.selected.is_none() {
+                tr("请先发送一条消息创建会话，再执行此命令")
+            } else {
+                tr("请等待会话恢复后再执行此命令")
+            };
+            self.banner = Some(message.into());
             cx.notify();
             return;
         }
@@ -1024,6 +1128,8 @@ impl Desktop {
         command: String,
         response: &Value,
         error: Option<&Value>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
     ) {
         if self
             .sessions
@@ -1032,22 +1138,99 @@ impl Desktop {
         {
             return;
         }
-        let text = if let Some(error) = error {
-            rpc_error(error)
-        } else if response.is_null() {
-            tr("未收到网关返回的命令结果").into()
-        } else {
-            [
-                string(response, "warning"),
-                string(response, "output"),
-                string(response, "notice"),
-            ]
-            .into_iter()
-            .filter(|text| !text.trim().is_empty())
-            .collect::<Vec<_>>()
-            .join("\n\n")
+        if let Some(error) = error {
+            self.store_slash_output(scope.draft, command, rpc_error(error));
+            return;
+        }
+        if response.is_null() {
+            self.store_slash_output(
+                scope.draft,
+                command,
+                tr("未收到网关返回的命令结果").into(),
+            );
+            return;
+        }
+        match slash_directive(response) {
+            SlashDirective::Text(text) => self.store_slash_output(scope.draft, command, text),
+            SlashDirective::Send(message, notice) => {
+                if let Some(notice) = notice {
+                    self.store_slash_output(scope.draft.clone(), command.clone(), notice);
+                }
+                let selected = self.selected.as_deref() == Some(scope.draft.as_str());
+                let session_exists = self.sessions.contains_key(&scope.draft);
+                let can_submit = selected
+                    && window.is_some()
+                    && self.session_can_submit(&scope.draft);
+                match send_delivery(&message, selected, can_submit, session_exists) {
+                    SendDelivery::Empty => {
+                        self.store_slash_output(scope.draft, command, message);
+                    }
+                    SendDelivery::SubmitNow => {
+                        if let Some(window) = window {
+                            self.send_text(message, Vec::new(), None, None, window, cx);
+                        } else {
+                            self.queue_slash_prompt(&scope.draft, message, cx);
+                            self.drain_followups(&scope.draft, cx);
+                        }
+                    }
+                    SendDelivery::Queue => {
+                        self.queue_slash_prompt(&scope.draft, message, cx);
+                        self.drain_followups(&scope.draft, cx);
+                    }
+                    SendDelivery::Draft => {
+                        self.workspace_mut()
+                            .drafts
+                            .insert(scope.draft.clone(), message);
+                        self.persist(cx);
+                        if let Some(window) = window.filter(|_| selected) {
+                            self.restore_draft(window, cx);
+                        }
+                        self.banner =
+                            Some(tr("命令产生的消息已放回输入框，请手动发送").into());
+                        cx.notify();
+                    }
+                }
+            }
+            SlashDirective::Prefill(text) => {
+                let active = !text.trim().is_empty()
+                    && self.selected.as_deref() == Some(scope.draft.as_str());
+                let Some(window) = window.filter(|_| active) else {
+                    self.store_slash_output(scope.draft, command, text);
+                    return;
+                };
+                self.composer
+                    .update(cx, |field, cx| field.set_value(text, window, cx));
+                self.draft_changed(cx);
+                self.store_slash_output(scope.draft, command, String::new());
+            }
+        }
+    }
+
+    /// Parks a `send`-directive prompt that could not be submitted right now as a queued
+    /// follow-up, so a `/goal` kickoff (or `/plan` prompt) is not lost after the command already
+    /// took effect on the gateway. `drain_followups` submits it once the session is idle.
+    fn queue_slash_prompt(&mut self, key: &str, text: String, cx: &mut Context<Self>) {
+        let prepared = Prepared {
+            id: uuid::Uuid::new_v4().to_string(),
+            text,
+            legacy: false,
+            launch: LaunchOptions::default(),
+            files: Vec::new(),
+            file_refs: Vec::new(),
+            pictures: Default::default(),
+            picture_urls: Default::default(),
+            staging: true,
+            queued: true,
+            skill: None,
         };
-        self.store_slash_output(scope.draft, command, text);
+        self.workspace_mut()
+            .followups
+            .entry(key.to_owned())
+            .or_default()
+            .push(prepared);
+        self.persist(cx);
+        self.banner = Some(tr("命令产生的消息已排队，将在会话空闲后自动发送").into());
+        cx.notify();
     }
 
     pub(super) fn store_slash_output(&mut self, key: String, command: String, text: String) {
@@ -1134,9 +1317,10 @@ impl Desktop {
                 .rows
                 .iter()
                 .any(|row| row.skill && row.name.eq_ignore_ascii_case(name))
-            || self.slash_menu.catalogs.iter().any(|(owner, choices)| {
+            || self.slash_menu.catalogs.iter().any(|(owner, catalog)| {
                 owner == &scope
-                    && choices
+                    && catalog
+                        .choices
                         .iter()
                         .any(|row| row.skill && row.name.eq_ignore_ascii_case(name))
             });
@@ -1389,6 +1573,151 @@ impl Desktop {
     }
 }
 
+/// Compiled catalog for `scope`: an exact match first, then any catalog for the same profile.
+///
+/// Commands, aliases and retired notices are profile-wide; only skills depend on the session's
+/// workspace. A draft→attached transition or session reload changes the runtime id in `Scope`, so
+/// keying only on exact equality would forget `/goal` while the new scope's catalog is in flight
+/// (the command then fell through to the model as a plain prompt).
+fn catalog_for<'a>(
+    catalogs: &'a VecDeque<(Scope, Catalog)>,
+    scope: &Scope,
+) -> Option<&'a Catalog> {
+    catalogs
+        .iter()
+        .find(|(owner, _)| owner == scope)
+        .or_else(|| {
+            catalogs
+                .iter()
+                .rev()
+                .find(|(owner, catalog)| owner.profile == scope.profile && !catalog.meta.is_empty())
+        })
+        .or_else(|| {
+            catalogs
+                .iter()
+                .rev()
+                .find(|(owner, _)| owner.profile == scope.profile)
+        })
+        .map(|(_, catalog)| catalog)
+}
+
+/// A pasted `/goal ...` whose scope has no catalog yet must wait for `commands.catalog` instead
+/// of being submitted as a plain prompt: the gateway's plain-prompt path runs the command but a
+/// local session has no adapter FIFO, so the goal activates with 0 turns and never starts.
+pub(super) fn needs_catalog(
+    has_draft_files: bool,
+    catalog_loaded: bool,
+    text: &str,
+) -> bool {
+    !has_draft_files && !catalog_loaded && is_command_shape(text)
+}
+
+/// How a `slash.exec` response's `send` directive reaches the session.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SendDelivery {
+    /// Nothing to send.
+    Empty,
+    /// Submit through `send_text` right now.
+    SubmitNow,
+    /// Queue as a follow-up; `drain_followups` sends it when the session is idle.
+    Queue,
+    /// No session exists for the tab: park the prompt in its composer draft.
+    Draft,
+}
+
+fn send_delivery(
+    message: &str,
+    selected: bool,
+    can_submit: bool,
+    session_exists: bool,
+) -> SendDelivery {
+    if message.trim().is_empty() {
+        return SendDelivery::Empty;
+    }
+    if selected && can_submit {
+        return SendDelivery::SubmitNow;
+    }
+    if session_exists {
+        SendDelivery::Queue
+    } else {
+        SendDelivery::Draft
+    }
+}
+
+/// Rows the slash menu offers for `lookup`, preferring local commands over catalog
+/// duplicates. A draft session has no runtime id yet, but the gateway still binds the
+/// session-less catalog to the profile and returns every command, so the menu shows
+/// the same rows as an attached session.
+fn slash_rows(
+    lookup: &Lookup,
+    catalog: &[Choice],
+    unavailable: &HashSet<SidePrompt>,
+    matched: &[Choice],
+) -> Vec<Choice> {
+    if lookup.arguments {
+        let (command, needle) = split_argument(&lookup.text).unwrap_or_default();
+        let name = command.trim_start_matches('/');
+        let needle = needle.to_lowercase();
+        let options: Vec<&str> = match name.to_ascii_lowercase().as_str() {
+            "reasoning" => REASONING_EFFORTS
+                .iter()
+                .chain(REASONING_DISPLAY)
+                .copied()
+                .collect(),
+            "save" => vec!["md", "json"],
+            _ => catalog
+                .iter()
+                .find(|row| row.name.eq_ignore_ascii_case(name))
+                .map(|row| row.options.iter().map(String::as_str).collect())
+                .unwrap_or_default(),
+        };
+        return options
+            .into_iter()
+            .filter(|option| option.to_lowercase().starts_with(&needle))
+            .map(|option| {
+                let hint = matched
+                    .iter()
+                    .find(|row| row.name == option && !row.hint.is_empty())
+                    .map_or_else(|| reasoning_option_hint(option), |row| row.hint.as_ref());
+                Choice::new(option, hint, "", false)
+            })
+            .collect();
+    }
+    let needle = lookup.text[1..].to_lowercase();
+    let local = LOCAL_COMMANDS
+        .iter()
+        .filter(|_| !lookup.preserve_draft)
+        .map(|&(name, hint, group)| Choice::new(name, hint, group, false));
+    let server = catalog
+        .iter()
+        .filter(|row| !lookup.preserve_draft || row.group == SKILL_GROUP)
+        .filter(|row| {
+            SidePrompt::parse(&row.name).is_none_or(|kind| {
+                !row.skill && !unavailable.contains(&kind)
+            })
+        })
+        .cloned();
+    let mut visible: Vec<Choice> = Vec::new();
+    for row in local
+        .chain(server)
+        .filter(|row| row_visible(row, &needle))
+    {
+        if !visible
+            .iter()
+            .any(|other| other.name.eq_ignore_ascii_case(&row.name))
+        {
+            visible.push(row);
+        }
+    }
+    visible.sort_by_key(|row| {
+        GROUPS
+            .iter()
+            .position(|group| *group == row.group)
+            .unwrap_or(GROUPS.len())
+    });
+    visible
+}
+
 pub(super) fn completion_popup(
     id: &'static str,
     title: &'static str,
@@ -1447,7 +1776,68 @@ fn needs_session(command: &str) -> bool {
     )
 }
 
-fn remote_argument<'a>(command: &str, arg: &'a str) -> Option<&'a str> {
+/// Aliases the gateway used to send before it advertised a canonical command map.
+fn static_alias(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "reset" => "new",
+        "fork" => "branch",
+        "sessions" | "switch" => "resume",
+        "palette" => "help",
+        "tasks" => "agents",
+        "ctx" => "context",
+        "v" => "version",
+        _ => return None,
+    })
+}
+
+/// Lowercase the typed name and resolve it through the catalog aliases, then the static table.
+fn resolve_alias(catalog: Option<&Catalog>, name: &str) -> String {
+    let name = name.trim().trim_start_matches('/').to_ascii_lowercase();
+    if let Some(target) = catalog.and_then(|catalog| catalog.aliases.get(&name)) {
+        return target.clone();
+    }
+    // `/palette` used to stand in for the inline help alias; once the catalog advertises it,
+    // keep it as its own desktop command instead of rewriting it to `help`.
+    if name == "palette" && catalog.is_some_and(|catalog| catalog.meta.contains_key("palette")) {
+        return name;
+    }
+    static_alias(&name).map_or_else(|| name.clone(), str::to_owned)
+}
+
+fn retired_notice(catalog: Option<&Catalog>, name: &str) -> Option<String> {
+    let name = name.trim().trim_start_matches('/').to_ascii_lowercase();
+    catalog.and_then(|catalog| catalog.retired.get(&name)).cloned()
+}
+
+/// Whether `text` names a retired command, which must reach its rename notice untouched.
+fn is_retired_command(catalog: Option<&Catalog>, text: &str) -> bool {
+    slash_parts(text).is_some_and(|(name, _)| retired_notice(catalog, name).is_some())
+}
+
+/// A slash command as opposed to a path such as `/home/luis/notes`.
+pub(super) fn is_command_shape(text: &str) -> bool {
+    slash_parts(text).is_some_and(|(name, _)| !name.contains('/') && valid_name(name))
+}
+
+/// Whether `send()` may reject `text` as an unknown command instead of sending it.
+///
+/// Without a loaded catalog there is nothing to judge the name against (a pasted
+/// `/goal ship it` never triggers a lookup), and attached files make `run_local_command`
+/// bail out before it routes anything, so both keep the old path.
+pub(super) fn should_reject_unknown(
+    catalog_loaded: bool,
+    has_draft_files: bool,
+    text: &str,
+) -> bool {
+    catalog_loaded && !has_draft_files && is_command_shape(text)
+}
+
+/// Mirrors the guard `send_text` applies before it accepts a prompt for a session.
+fn session_submittable(attached: bool, loading: bool, submitting: bool) -> bool {
+    attached && !loading && !submitting
+}
+
+fn legacy_remote_argument<'a>(command: &str, arg: &'a str) -> Option<&'a str> {
     match command {
         "skills" | "memory" if arg.is_empty() => Some("pending"),
         "skills" if arg == "pending" || arg == "diff" || arg.starts_with("diff ") => Some(arg),
@@ -1459,22 +1849,285 @@ fn remote_argument<'a>(command: &str, arg: &'a str) -> Option<&'a str> {
     }
 }
 
+/// Validates a `slash.exec` argument against the catalog mode and subcommand whitelist.
+fn validated_argument(meta: &CommandMeta, name: &str, arg: &str) -> Option<String> {
+    let arg = arg.trim();
+    if arg.is_empty() {
+        // `skills`/`memory` default to their pending list even when the gateway omits a mode.
+        return Some(match name {
+            "skills" | "memory" => "pending".to_owned(),
+            _ => String::new(),
+        });
+    }
+    let word = arg.split_whitespace().next().unwrap_or_default();
+    if !meta.allowed.is_empty()
+        && !meta.allowed.iter().any(|allowed| allowed.eq_ignore_ascii_case(word))
+    {
+        return None;
+    }
+    match meta.mode {
+        ArgumentMode::Bare => None,
+        ArgumentMode::Options | ArgumentMode::Text | ArgumentMode::Mixed => Some(arg.to_owned()),
+    }
+}
+
+/// `remote_argument_for` without a `Desktop`: catalog metadata first, static rules otherwise.
+fn argument_for(catalog: Option<&Catalog>, command: &str, arg: &str) -> Option<String> {
+    let name = resolve_alias(catalog, command);
+    if let Some(meta) = catalog.and_then(|catalog| catalog.meta.get(&name)) {
+        return validated_argument(meta, &name, arg);
+    }
+    legacy_remote_argument(&name, arg).map(str::to_owned)
+}
+
+/// What a `slash.exec` response asks the client to do next.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum SlashDirective {
+    /// Receipt text: `exec` / `plugin` responses and anything without a directive.
+    Text(String),
+    /// A prompt the command produced, plus the notice shown as its receipt.
+    Send(String, Option<String>),
+    /// Text to put back into the composer.
+    Prefill(String),
+}
+
+fn slash_directive(response: &Value) -> SlashDirective {
+    match string(response, "type") {
+        "send" | "skill" => {
+            let notice = string(response, "notice").trim();
+            SlashDirective::Send(
+                string(response, "message").to_owned(),
+                (!notice.is_empty()).then(|| notice.to_owned()),
+            )
+        }
+        "alias" => SlashDirective::Prefill(string(response, "target").to_owned()),
+        "prefill" => SlashDirective::Prefill(string(response, "message").to_owned()),
+        _ => SlashDirective::Text(
+            [
+                string(response, "warning"),
+                string(response, "output"),
+                string(response, "notice"),
+            ]
+            .into_iter()
+            .filter(|text| !text.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+        ),
+    }
+}
+
+/// Test-facing view of the catalog rows; the menu itself stores the whole [`Catalog`].
+#[cfg(test)]
 fn catalog_choices(response: &Value) -> Vec<Choice> {
+    build_catalog(response).choices
+}
+
+fn build_catalog(response: &Value) -> Catalog {
+    // An empty `commands` map carries no metadata either, so it falls back like a missing one.
+    let commands = response["commands"]
+        .as_object()
+        .filter(|commands| !commands.is_empty());
+    let mut meta = commands.map_or_else(HashMap::new, |commands| command_meta(response, commands));
+    let mut choices = if commands.is_some() {
+        metadata_choices(response, &meta)
+    } else {
+        legacy_choices(response)
+    };
+    append_skills(response, &mut choices, commands.is_none(), &mut meta);
+    choices.retain(|choice| {
+        !super::slash_commands::is_terminal_only_command(&choice.name.to_ascii_lowercase())
+    });
+    Catalog {
+        choices,
+        aliases: alias_map(response),
+        retired: retired_map(response),
+        meta,
+    }
+}
+
+fn alias_map(response: &Value) -> HashMap<String, String> {
+    let mut aliases = HashMap::new();
+    for (from, to) in response["canon"].as_object().into_iter().flatten() {
+        let Some(to) = to.as_str() else {
+            continue;
+        };
+        let from = from.trim_start_matches('/').to_ascii_lowercase();
+        let to = to.trim_start_matches('/').to_ascii_lowercase();
+        if !from.is_empty() && !to.is_empty() && from != to {
+            aliases.insert(from, to);
+        }
+    }
+    aliases
+}
+
+fn retired_map(response: &Value) -> HashMap<String, String> {
+    let mut retired = HashMap::new();
+    for (name, notice) in response["retired"].as_object().into_iter().flatten() {
+        let name = name.trim_start_matches('/').to_ascii_lowercase();
+        let notice = notice.as_str().unwrap_or_default().trim();
+        if !name.is_empty() && !notice.is_empty() {
+            retired.insert(name, notice.to_owned());
+        }
+    }
+    retired
+}
+
+fn command_meta(
+    response: &Value,
+    commands: &serde_json::Map<String, Value>,
+) -> HashMap<String, CommandMeta> {
+    let mut meta = HashMap::new();
+    for (key, command) in commands {
+        let name = key.trim_start_matches('/').to_ascii_lowercase();
+        if !valid_name(&name) {
+            continue;
+        }
+        let desktop = command["desktop"].as_str().map(str::to_owned);
+        let route = if is_local_command(&name) {
+            Route::Local
+        } else if let Some(kind) = SidePrompt::parse(&name) {
+            Route::Side(kind)
+        } else if super::slash_commands::is_desktop_command(&name)
+            && desktop.as_deref() == Some("advanced")
+            && command["slash_exec"] == false
+        {
+            // Advanced desktop-local commands (e.g. /reload) are neither offered to the
+            // generic slash worker nor reported as unavailable.
+            Route::Desktop
+        } else if command["slash_exec"] == false {
+            Route::LocalOrUnavailable
+        } else {
+            // `slash_exec: true` or a missing field (plugin / extension commands) both run
+            // through slash.exec; only an explicit `false` means desktop-local.
+            Route::Exec
+        };
+        let mode = match command["argument_mode"].as_str() {
+            Some("options") => ArgumentMode::Options,
+            Some("text") => ArgumentMode::Text,
+            Some("mixed") => ArgumentMode::Mixed,
+            _ => ArgumentMode::Bare,
+        };
+        let subcommands: Vec<String> = command["desktop_subcommands"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        let allowed = if subcommands.is_empty() {
+            sub_options(response, key)
+        } else {
+            subcommands
+        };
+        let choices = allowed
+            .iter()
+            .filter(|choice| valid_name(choice))
+            .cloned()
+            .collect();
+        meta.insert(
+            name,
+            CommandMeta {
+                route,
+                mode,
+                allowed,
+                choices,
+                desktop,
+            },
+        );
+    }
+    meta
+}
+
+fn sub_options(response: &Value, key: &str) -> Vec<String> {
+    response["sub"][key]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+fn category_group(category: &Value) -> Option<&'static str> {
+    Some(match string(category, "name") {
+        "Session" => "会话",
+        "Configuration" => "配置",
+        "Tools & Skills" => "工具与技能",
+        "Info" => "信息",
+        "User commands" => "自定义命令",
+        "Plugin commands" => "插件命令",
+        _ => return None,
+    })
+}
+
+fn is_local_command(name: &str) -> bool {
+    LOCAL_COMMANDS.iter().any(|(local, _, _)| *local == name)
+}
+
+fn remote_hint(name: &str) -> Option<&'static str> {
+    REMOTE_COMMANDS
+        .iter()
+        .find(|(command, _, _)| *command == name)
+        .map(|(_, hint, _)| *hint)
+}
+
+fn metadata_choices(response: &Value, meta: &HashMap<String, CommandMeta>) -> Vec<Choice> {
     let mut choices = Vec::new();
     for category in response["categories"].as_array().into_iter().flatten() {
-        let group = match string(category, "name") {
-            "Session" => "会话",
-            "Configuration" => "配置",
-            "Tools & Skills" => "工具与技能",
-            "Info" => "信息",
-            "User commands" => "自定义命令",
-            "Plugin commands" => "插件命令",
-            _ => continue,
+        let Some(group) = category_group(category) else {
+            continue;
         };
         let extension = matches!(group, "自定义命令" | "插件命令");
         for pair in category["pairs"].as_array().into_iter().flatten() {
             let name = pair[0].as_str().unwrap_or_default().trim_start_matches('/');
-            if !valid_name(name) || LOCAL_COMMANDS.iter().any(|(local, _, _)| *local == name) {
+            if !valid_name(name) || is_local_command(name) {
+                continue;
+            }
+            let info = meta.get(&name.to_ascii_lowercase());
+            let desktop = info.and_then(|info| info.desktop.as_deref());
+            if desktop.is_some_and(|surface| surface != "advanced") {
+                continue;
+            }
+            if extension {
+                choices.push(Choice::new(
+                    name,
+                    pair[1].as_str().unwrap_or_default(),
+                    group,
+                    true,
+                ));
+                continue;
+            }
+            if let Some(kind) = SidePrompt::parse(name) {
+                let hint = match kind {
+                    SidePrompt::Btw => "根据当前会话提问，不打断回复",
+                    SidePrompt::Background => "在后台独立执行任务（/bg）",
+                };
+                choices.push(Choice::new(kind.command(), hint, "会话", false));
+                continue;
+            }
+            let hint = remote_hint(name).unwrap_or_else(|| pair[1].as_str().unwrap_or_default());
+            let mut choice = Choice::new(name, hint, group, false);
+            choice.browse = desktop != Some("advanced");
+            choice.options = info.map(|info| info.choices.clone()).unwrap_or_default();
+            choices.push(choice);
+        }
+    }
+    // `advanced` rows stay searchable but sort below the ones the bare menu offers.
+    choices.sort_by_key(|choice| !choice.browse);
+    choices
+}
+
+/// Gateways without `commands` metadata keep the old `REMOTE_COMMANDS` whitelist.
+fn legacy_choices(response: &Value) -> Vec<Choice> {
+    let mut choices = Vec::new();
+    for category in response["categories"].as_array().into_iter().flatten() {
+        let Some(group) = category_group(category) else {
+            continue;
+        };
+        let extension = matches!(group, "自定义命令" | "插件命令");
+        for pair in category["pairs"].as_array().into_iter().flatten() {
+            let name = pair[0].as_str().unwrap_or_default().trim_start_matches('/');
+            if !valid_name(name) || is_local_command(name) {
                 continue;
             }
             if extension {
@@ -1489,6 +2142,15 @@ fn catalog_choices(response: &Value) -> Vec<Choice> {
             }
         }
     }
+    choices
+}
+
+fn append_skills(
+    response: &Value,
+    choices: &mut Vec<Choice>,
+    legacy: bool,
+    meta: &mut HashMap<String, CommandMeta>,
+) {
     let mut skills = Vec::new();
     for pair in response["pairs"].as_array().into_iter().flatten() {
         let wire = pair[0].as_str().unwrap_or_default();
@@ -1496,28 +2158,38 @@ fn catalog_choices(response: &Value) -> Vec<Choice> {
         if !valid_name(name) {
             continue;
         }
-        let meta = response["skills"]
+        let skill = response["skills"]
             .get(wire)
             .or_else(|| response["skills"].get(name));
-        if let Some(meta) = meta {
+        if let Some(skill) = skill {
             let mut row = Choice::new(
                 name,
                 pair[1].as_str().unwrap_or_default(),
                 SKILL_GROUP,
                 true,
             );
-            let usage = meta["usage"].as_u64().unwrap_or(0);
-            row.browse = usage > 0 || meta["origin"] != "bundled";
+            let usage = skill["usage"].as_u64().unwrap_or(0);
+            row.browse = usage > 0 || skill["origin"] != "bundled";
             skills.push((usage, row));
-        } else if let Some(choice) = remote_choice(response, name)
+        } else if legacy
+            && let Some(choice) = remote_choice(response, name)
             && !choices.iter().any(|row| row.name == choice.name)
         {
             choices.push(choice);
         }
     }
     skills.sort_by(|(a, left), (b, right)| b.cmp(a).then_with(|| left.name.cmp(&right.name)));
-    choices.extend(skills.into_iter().map(|(_, row)| row));
-    choices
+    for (_, row) in skills {
+        meta.entry(row.name.to_ascii_lowercase())
+            .or_insert(CommandMeta {
+                route: Route::Skill,
+                mode: ArgumentMode::Text,
+                allowed: Vec::new(),
+                choices: Vec::new(),
+                desktop: None,
+            });
+        choices.push(row);
+    }
 }
 
 fn remote_choice(response: &Value, name: &str) -> Option<Choice> {
@@ -1545,7 +2217,7 @@ fn remote_choice(response: &Value, name: &str) -> Option<Choice> {
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .filter(|opt| valid_name(opt) && remote_argument(name, opt).is_some())
+        .filter(|opt| valid_name(opt) && legacy_remote_argument(name, opt).is_some())
         .map(str::to_owned)
         .collect();
     Some(choice)
@@ -1606,6 +2278,46 @@ fn valid_name(value: &str) -> bool {
             .all(|character| character.is_alphanumeric() || matches!(character, '-' | '_' | '.'))
 }
 
+/// Whether a menu row is offered for the typed `/query` (already lowercase, `/` stripped).
+fn row_visible(row: &Choice, needle: &str) -> bool {
+    if needle.is_empty() {
+        row.browse
+    } else {
+        row.name.to_lowercase().contains(needle)
+            || tr(row.hint.as_ref()).to_lowercase().contains(needle)
+    }
+}
+
+/// Whether Enter accepts the cursor row as a completion for `text` in the command menu.
+///
+/// A name the gateway retired keeps its saved rename notice: a fuzzy row whose hint merely
+/// mentions it must not replace the typed command before `run_local_command` explains it.
+fn enter_accepts_completion(
+    text: &str,
+    explicit: bool,
+    preserve_draft: bool,
+    rows: &[Choice],
+    cursor: usize,
+    catalog: Option<&Catalog>,
+) -> bool {
+    if explicit || preserve_draft {
+        return true;
+    }
+    if is_retired_command(catalog, text) {
+        return false;
+    }
+    let typed = text.trim().trim_start_matches('/');
+    if typed.is_empty() {
+        return false;
+    }
+    let needle = typed.to_lowercase();
+    rows.get(cursor).is_some_and(|row| {
+        (row.name.to_lowercase().contains(&needle)
+            || row.hint.to_lowercase().contains(&needle))
+            && !rows.iter().any(|row| row.name.eq_ignore_ascii_case(typed))
+    })
+}
+
 #[cfg(test)]
 mod side_prompt_tests {
     use super::*;
@@ -1656,5 +2368,659 @@ mod side_prompt_tests {
         assert_eq!(slash_parts("/btw  "), Some(("btw", "")));
         assert!(!is_side_prompt("/bgjob hello"));
         assert!(!is_side_prompt("mention /btw"));
+    }
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+
+    #[test]
+    fn catalog_offers_desktop_commands_and_hides_non_desktop() {
+        let response = json!({
+            "categories": [
+                {"name": "Session", "pairs": [["/goal", "目标"], ["/compress", "压缩"], ["/quit", "退出"]]},
+                {"name": "Configuration", "pairs": [["/fast", "快速"], ["/approvals", "审批"]]}
+            ],
+            "pairs": [],
+            "commands": {
+                "/goal": {"argument_mode": "mixed", "desktop": null, "slash_exec": true},
+                "/compress": {"argument_mode": "text", "desktop": null, "slash_exec": false},
+                "/quit": {"argument_mode": null, "desktop": "terminal", "slash_exec": false},
+                "/fast": {"argument_mode": "options", "desktop": "advanced", "slash_exec": true},
+                "/approvals": {"argument_mode": "options", "desktop": null, "slash_exec": true,
+                               "desktop_subcommands": ["manual", "smart", "off"]}
+            },
+            "sub": {"/approvals": ["manual", "smart", "off", "bogus"], "/fast": ["fast", "normal"]}
+        });
+        let catalog = build_catalog(&response);
+        let names: Vec<_> = catalog.choices.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["goal", "compress", "approvals", "fast"]);
+        assert!(catalog.choices[0].browse);
+        assert!(!catalog.choices[3].browse);
+        let approvals = &catalog.meta["approvals"];
+        assert_eq!(approvals.route, Route::Exec);
+        assert_eq!(approvals.mode, ArgumentMode::Options);
+        assert_eq!(approvals.allowed, ["manual", "smart", "off"]);
+        assert_eq!(catalog.meta["goal"].mode, ArgumentMode::Mixed);
+        assert_eq!(catalog.meta["compress"].route, Route::LocalOrUnavailable);
+    }
+
+    #[test]
+    fn catalog_reads_aliases_and_retired_notices() {
+        let response = json!({
+            "canon": {"/compact": "/compress", "/compress": "/compress"},
+            "retired": {"/snapshot": "`/snapshot` 现在是 `/backup snapshot`。"},
+            "commands": {}, "categories": [], "pairs": []
+        });
+        let catalog = build_catalog(&response);
+        assert_eq!(catalog.aliases.get("compact").map(String::as_str), Some("compress"));
+        assert!(catalog.retired.contains_key("snapshot"));
+    }
+
+    #[test]
+    fn an_empty_commands_map_falls_back_to_the_old_whitelist() {
+        let response = json!({
+            "categories": [{"name": "Info", "pairs": [["/usage", "用量"], ["/quit", "退出"]]}],
+            "pairs": [],
+            "commands": {}
+        });
+        let catalog = build_catalog(&response);
+        let names: Vec<_> = catalog.choices.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["usage"]);
+        assert!(catalog.meta.is_empty());
+    }
+
+    #[test]
+    fn extension_commands_respect_the_desktop_surface() {
+        let response = json!({
+            "categories": [{
+                "name": "Plugin commands",
+                "pairs": [["/delegation", "委托"], ["/hidden-plugin", "隐藏"]]
+            }],
+            "pairs": [],
+            "commands": {
+                "/delegation": {"argument_mode": "text", "desktop": null, "slash_exec": true},
+                "/hidden-plugin": {"argument_mode": "text", "desktop": "terminal", "slash_exec": false}
+            }
+        });
+        let catalog = build_catalog(&response);
+        let names: Vec<_> = catalog.choices.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["delegation"]);
+        assert!(catalog.choices[0].skill);
+    }
+
+    #[test]
+    fn plugin_commands_without_slash_exec_route_to_exec() {
+        let response = json!({
+            "categories": [{
+                "name": "Plugin commands",
+                "pairs": [["/delegation", "委托"]]
+            }],
+            "pairs": [],
+            "commands": {
+                "/delegation": {"argument_mode": "text", "desktop": null}
+            }
+        });
+        let catalog = build_catalog(&response);
+        assert_eq!(catalog.meta["delegation"].route, Route::Exec);
+    }
+
+    #[test]
+    fn advanced_desktop_commands_skip_local_or_unavailable_and_terminal_commands_stay_hidden() {
+        let response = json!({
+            "categories": [{
+                "name": "Tools & Skills",
+                "pairs": [["/reload", "重载"], ["/logs", "日志"], ["/mouse", "鼠标"], ["/compress", "压缩"]]
+            }],
+            "pairs": [],
+            "commands": {
+                "/reload": {"argument_mode": "text", "desktop": "advanced", "slash_exec": false},
+                "/logs": {"argument_mode": null, "desktop": null, "slash_exec": false},
+                "/mouse": {"argument_mode": "options", "desktop": null, "slash_exec": false},
+                "/compress": {"argument_mode": "text", "desktop": null, "slash_exec": false}
+            }
+        });
+        let catalog = build_catalog(&response);
+        assert_eq!(catalog.meta["reload"].route, Route::Desktop);
+        assert_ne!(catalog.meta["reload"].route, Route::LocalOrUnavailable);
+        assert_eq!(catalog.meta["compress"].route, Route::LocalOrUnavailable);
+        let names: Vec<_> = catalog.choices.iter().map(|c| c.name.as_str()).collect();
+        assert!(names.contains(&"reload"));
+        assert!(names.contains(&"compress"));
+        assert!(!names.contains(&"logs"));
+        assert!(!names.contains(&"mouse"));
+    }
+}
+
+#[cfg(test)]
+mod catalog_menu_tests {
+    use super::*;
+
+    fn advanced_catalog() -> Catalog {
+        build_catalog(&json!({
+            "categories": [{"name": "Configuration", "pairs": [["/fast", "快速"], ["/approvals", "审批"]]}],
+            "pairs": [],
+            "commands": {
+                "/fast": {"argument_mode": "options", "desktop": "advanced", "slash_exec": true},
+                "/approvals": {"argument_mode": "options", "desktop": null, "slash_exec": true,
+                               "desktop_subcommands": ["manual", "smart", "off"]}
+            },
+            "sub": {"/approvals": ["manual", "smart", "off"], "/fast": ["fast", "normal"]}
+        }))
+    }
+
+    #[test]
+    fn advanced_is_hidden_until_typed() {
+        let catalog = advanced_catalog();
+        let visible = |needle: &str| -> Vec<&str> {
+            catalog
+                .choices
+                .iter()
+                .filter(|row| row_visible(row, needle))
+                .map(|row| row.name.as_str())
+                .collect()
+        };
+        assert_eq!(visible(""), ["approvals"]);
+        assert_eq!(visible("fa"), ["fast"]);
+        assert_eq!(visible("approvals"), ["approvals"]);
+        assert!(catalog.choices[0].browse);
+        assert!(!catalog.choices[1].browse);
+    }
+
+    #[test]
+    fn catalog_lookup_exposes_metadata_for_the_offered_rows() {
+        let catalog = advanced_catalog();
+        let fast = &catalog.meta["fast"];
+        assert_eq!(fast.route, Route::Exec);
+        assert_eq!(fast.desktop.as_deref(), Some("advanced"));
+        assert_eq!(fast.choices, ["fast", "normal"]);
+        let approvals = catalog
+            .choices
+            .iter()
+            .find(|row| row.name == "approvals")
+            .expect("approvals row is offered");
+        assert_eq!(approvals.options, ["manual", "smart", "off"]);
+    }
+
+    #[test]
+    fn a_draft_session_offers_the_same_slash_rows_as_an_attached_one() {
+        let catalog = build_catalog(&json!({
+            "categories": [
+                {"name": "Session", "pairs": [["/goal", "设定目标"], ["/status", "状态"]]}
+            ],
+            "pairs": [],
+            "commands": {
+                "/goal": {"argument_mode": "mixed", "desktop": null, "slash_exec": true},
+                "/status": {"argument_mode": null, "desktop": null, "slash_exec": true}
+            }
+        }));
+        let lookup = |runtime: &str| Lookup {
+            scope: Scope {
+                draft: "draft".into(),
+                runtime: runtime.into(),
+                profile: "default".into(),
+            },
+            text: "/".into(),
+            catalog: true,
+            arguments: false,
+            preserve_draft: false,
+        };
+        let unavailable = HashSet::new();
+        let names = |runtime: &str| -> Vec<String> {
+            slash_rows(&lookup(runtime), &catalog.choices, &unavailable, &[])
+                .into_iter()
+                .map(|row| row.name)
+                .collect()
+        };
+        let draft = names("");
+        let attached = names("runtime-1");
+        assert_eq!(draft, attached);
+        for expected in ["goal", "status", "new", "find", "copy"] {
+            assert!(
+                draft.iter().any(|name| name == expected),
+                "missing /{expected}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod alias_and_retired_tests {
+    use super::*;
+
+    fn catalog() -> Catalog {
+        build_catalog(&json!({
+            "canon": {"/compact": "/compress", "/compress": "/compress", "/reset": "/new"},
+            "retired": {"/snapshot": "`/snapshot` 现在是 `/backup snapshot`。"},
+            "commands": {}, "categories": [], "pairs": []
+        }))
+    }
+
+    #[test]
+    fn aliases_prefer_the_catalog_then_fall_back_to_the_static_table() {
+        let catalog = catalog();
+        assert_eq!(resolve_alias(Some(&catalog), "compact"), "compress");
+        assert_eq!(resolve_alias(Some(&catalog), "/COMPACT"), "compress");
+        assert_eq!(resolve_alias(Some(&catalog), "reset"), "new");
+        assert_eq!(resolve_alias(None, "reset"), "new");
+        assert_eq!(resolve_alias(None, "goal"), "goal");
+        assert_eq!(resolve_alias(Some(&catalog), "sessions"), "resume");
+    }
+
+    #[test]
+    fn palette_stays_its_own_desktop_command_once_the_catalog_lists_it() {
+        let catalog = build_catalog(&json!({
+            "canon": {},
+            "commands": {
+                "/palette": {"argument_mode": null, "desktop": null, "slash_exec": false}
+            },
+            "categories": [], "pairs": []
+        }));
+        assert_eq!(resolve_alias(Some(&catalog), "palette"), "palette");
+        assert_eq!(resolve_alias(None, "palette"), "help");
+    }
+
+    #[test]
+    fn retired_names_report_their_replacement() {
+        let catalog = catalog();
+        assert_eq!(
+            retired_notice(Some(&catalog), "/snapshot").as_deref(),
+            Some("`/snapshot` 现在是 `/backup snapshot`。")
+        );
+        assert_eq!(retired_notice(Some(&catalog), "goal"), None);
+        assert_eq!(retired_notice(None, "/snapshot"), None);
+    }
+
+    #[test]
+    fn command_shape_ignores_paths_and_plain_messages() {
+        assert!(is_command_shape("/goal x"));
+        assert!(is_command_shape("/goal"));
+        assert!(!is_command_shape("/home/luis/x"));
+        assert!(!is_command_shape("hello"));
+        assert!(!is_command_shape("mention /goal"));
+    }
+
+    #[test]
+    fn unknown_commands_are_only_rejected_once_the_catalog_is_loaded() {
+        assert!(should_reject_unknown(true, false, "/nope"));
+        // A pasted command before `/` ever loaded the catalog keeps the old send path.
+        assert!(!should_reject_unknown(false, false, "/goal ship it"));
+        // Attached files make `run_local_command` bail out; that is not "unknown".
+        assert!(!should_reject_unknown(true, true, "/nope"));
+        assert!(!should_reject_unknown(true, false, "/home/luis/notes"));
+        assert!(!should_reject_unknown(true, false, "hello"));
+    }
+
+    fn retired_catalog() -> Catalog {
+        build_catalog(&json!({
+            "categories": [{"name": "Tools & Skills", "pairs": [["/autoprune", "自动清理旧会话 sessions"]]}],
+            "pairs": [],
+            "commands": {"/autoprune": {"argument_mode": "options", "desktop": null, "slash_exec": true}},
+            "retired": {"/sessions": "`/sessions` 现在是 `/resume`。"}
+        }))
+    }
+
+    #[test]
+    fn retired_names_reach_their_notice_instead_of_a_fuzzy_completion() {
+        let catalog = retired_catalog();
+        let rows = catalog.choices.clone();
+        // The only row a `/sessions` query can offer is `/autoprune`, whose hint mentions sessions.
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].hint.contains("sessions"));
+        assert!(is_retired_command(Some(&catalog), "/sessions"));
+        assert!(is_retired_command(Some(&catalog), "/SESSIONS"));
+        assert!(is_retired_command(Some(&catalog), "/sessions extra"));
+        assert!(!is_retired_command(Some(&catalog), "/autoprune"));
+        assert!(!is_retired_command(Some(&catalog), "/resume"));
+        assert!(!is_retired_command(None, "/sessions"));
+        assert!(!enter_accepts_completion(
+            "/sessions",
+            false,
+            false,
+            &rows,
+            0,
+            Some(&catalog)
+        ));
+    }
+
+    #[test]
+    fn enter_still_accepts_completions_for_names_that_are_not_retired() {
+        let catalog = retired_catalog();
+        let rows = catalog.choices.clone();
+        // Fuzzy hit on the hint still completes.
+        assert!(enter_accepts_completion(
+            "/sessions",
+            false,
+            false,
+            &rows,
+            0,
+            None
+        ));
+        assert!(enter_accepts_completion(
+            "/auto",
+            false,
+            false,
+            &rows,
+            0,
+            Some(&catalog)
+        ));
+        // A deliberately selected row is accepted even when its spelling is retired.
+        assert!(enter_accepts_completion(
+            "/sessions",
+            true,
+            false,
+            &rows,
+            0,
+            Some(&catalog)
+        ));
+        // An exact name needs no completion; the command runs as typed.
+        assert!(!enter_accepts_completion(
+            "/autoprune",
+            false,
+            false,
+            &rows,
+            0,
+            Some(&catalog)
+        ));
+        assert!(!enter_accepts_completion(
+            "/zzz",
+            false,
+            false,
+            &rows,
+            0,
+            Some(&catalog)
+        ));
+        assert!(enter_accepts_completion(
+            "/anything",
+            false,
+            true,
+            &rows,
+            0,
+            Some(&catalog)
+        ));
+    }
+}
+
+#[cfg(test)]
+mod argument_mode_tests {
+    use super::*;
+
+    fn catalog() -> Catalog {
+        build_catalog(&json!({
+            "categories": [],
+            "pairs": [],
+            "commands": {
+                "/skills": {"argument_mode": "options", "desktop": null, "slash_exec": true,
+                            "desktop_subcommands": ["pending", "approve", "reject", "diff", "approval"]},
+                "/memory": {"argument_mode": "options", "desktop": null, "slash_exec": true},
+                "/goal": {"argument_mode": "mixed", "desktop": null, "slash_exec": true},
+                "/status": {"argument_mode": null, "desktop": null, "slash_exec": true},
+                "/approvals": {"argument_mode": "options", "desktop": null, "slash_exec": true,
+                               "desktop_subcommands": ["manual", "smart", "off"]}
+            },
+            "sub": {
+                "/memory": ["pending", "reject", "approve"],
+                "/skills": ["pending", "approve", "bogus"],
+                "/approvals": ["manual", "smart", "off", "bogus"]
+            }
+        }))
+    }
+
+    #[test]
+    fn options_mode_requires_a_listed_subcommand() {
+        let catalog = catalog();
+        let skills = &catalog.meta["skills"];
+        assert_eq!(
+            validated_argument(skills, "skills", "approve 12").as_deref(),
+            Some("approve 12")
+        );
+        assert_eq!(validated_argument(skills, "skills", "search x"), None);
+        assert_eq!(validated_argument(skills, "skills", "bogus"), None);
+        assert_eq!(validated_argument(skills, "skills", "").as_deref(), Some("pending"));
+        assert_eq!(validated_argument(skills, "skills", "   ").as_deref(), Some("pending"));
+        let memory = &catalog.meta["memory"];
+        assert_eq!(
+            validated_argument(memory, "memory", "reject 3").as_deref(),
+            Some("reject 3")
+        );
+        assert_eq!(validated_argument(memory, "memory", "").as_deref(), Some("pending"));
+        let approvals = &catalog.meta["approvals"];
+        assert_eq!(
+            validated_argument(approvals, "approvals", "smart").as_deref(),
+            Some("smart")
+        );
+        assert_eq!(validated_argument(approvals, "approvals", "bogus"), None);
+        assert_eq!(validated_argument(approvals, "approvals", "").as_deref(), Some(""));
+        assert_eq!(
+            validated_argument(approvals, "approvals", "SMART").as_deref(),
+            Some("SMART")
+        );
+    }
+
+    #[test]
+    fn pending_default_survives_a_missing_argument_mode() {
+        let catalog = build_catalog(&json!({
+            "categories": [],
+            "pairs": [],
+            "commands": {
+                "/skills": {"argument_mode": null, "desktop": null, "slash_exec": true},
+                "/memory": {"desktop": null, "slash_exec": true},
+                "/status": {"argument_mode": null, "desktop": null, "slash_exec": true}
+            }
+        }));
+        assert_eq!(
+            validated_argument(&catalog.meta["skills"], "skills", "").as_deref(),
+            Some("pending")
+        );
+        assert_eq!(
+            validated_argument(&catalog.meta["memory"], "memory", "").as_deref(),
+            Some("pending")
+        );
+        assert_eq!(
+            validated_argument(&catalog.meta["status"], "status", "").as_deref(),
+            Some("")
+        );
+    }
+
+    #[test]
+    fn text_and_mixed_accept_free_text_while_bare_rejects_it() {
+        let catalog = catalog();
+        assert_eq!(
+            validated_argument(&catalog.meta["goal"], "goal", "ship the release").as_deref(),
+            Some("ship the release")
+        );
+        assert_eq!(validated_argument(&catalog.meta["goal"], "goal", "").as_deref(), Some(""));
+        assert_eq!(validated_argument(&catalog.meta["status"], "status", "now"), None);
+        assert_eq!(validated_argument(&catalog.meta["status"], "status", "").as_deref(), Some(""));
+    }
+
+    #[test]
+    fn arguments_resolve_aliases_before_validation() {
+        let catalog = catalog();
+        assert_eq!(
+            argument_for(Some(&catalog), "skills", "approve 12").as_deref(),
+            Some("approve 12")
+        );
+        assert_eq!(argument_for(Some(&catalog), "skills", "search x"), None);
+        assert_eq!(argument_for(Some(&catalog), "/GOAL", "now").as_deref(), Some("now"));
+    }
+
+    #[test]
+    fn legacy_gateway_keeps_the_old_argument_rules() {
+        let legacy = build_catalog(&json!({
+            "categories": [{"name": "Tools & Skills", "pairs": [["/skills", "技能"]]}],
+            "pairs": [],
+            "sub": {"/skills": ["pending", "diff"]}
+        }));
+        assert!(legacy.meta.is_empty());
+        assert_eq!(argument_for(Some(&legacy), "skills", "").as_deref(), Some("pending"));
+        assert_eq!(
+            argument_for(Some(&legacy), "skills", "pending").as_deref(),
+            Some("pending")
+        );
+        assert_eq!(
+            argument_for(Some(&legacy), "skills", "diff 3").as_deref(),
+            Some("diff 3")
+        );
+        assert_eq!(argument_for(Some(&legacy), "skills", "approve 1"), None);
+        assert_eq!(argument_for(Some(&legacy), "context", "all").as_deref(), Some("all"));
+        assert_eq!(argument_for(None, "diff", "staged").as_deref(), Some("staged"));
+        assert_eq!(argument_for(None, "status", "").as_deref(), Some(""));
+        assert_eq!(argument_for(None, "status", "x"), None);
+    }
+}
+
+#[cfg(test)]
+mod slash_directive_tests {
+    use super::*;
+
+    #[test]
+    fn send_directive_carries_the_prompt_and_its_notice() {
+        let directive =
+            slash_directive(&json!({"type": "send", "message": "plan prompt", "notice": "ok"}));
+        assert_eq!(
+            directive,
+            SlashDirective::Send("plan prompt".into(), Some("ok".into()))
+        );
+        assert_eq!(
+            slash_directive(&json!({"type": "send", "message": "plan prompt"})),
+            SlashDirective::Send("plan prompt".into(), None)
+        );
+        assert_eq!(
+            slash_directive(&json!({"type": "skill", "message": "skill prompt"})),
+            SlashDirective::Send("skill prompt".into(), None)
+        );
+    }
+
+    #[test]
+    fn exec_responses_keep_their_receipt_text() {
+        assert_eq!(
+            slash_directive(&json!({"output": "hello"})),
+            SlashDirective::Text("hello".into())
+        );
+        assert_eq!(
+            slash_directive(&json!({"warning": "careful", "output": "done", "notice": "noted"})),
+            SlashDirective::Text("careful\n\ndone\n\nnoted".into())
+        );
+        assert_eq!(
+            slash_directive(&json!({"type": "exec", "output": "ran"})),
+            SlashDirective::Text("ran".into())
+        );
+        assert_eq!(
+            slash_directive(&json!({"type": "plugin", "output": "plugin ran"})),
+            SlashDirective::Text("plugin ran".into())
+        );
+        assert_eq!(slash_directive(&json!({})), SlashDirective::Text(String::new()));
+    }
+
+    #[test]
+    fn alias_and_prefill_ask_for_the_composer() {
+        assert_eq!(
+            slash_directive(&json!({"type": "alias", "target": "/compress"})),
+            SlashDirective::Prefill("/compress".into())
+        );
+        assert_eq!(
+            slash_directive(&json!({"type": "prefill", "message": "half typed"})),
+            SlashDirective::Prefill("half typed".into())
+        );
+    }
+
+    #[test]
+    fn a_prompt_is_only_submitted_into_a_session_that_can_take_it() {
+        assert!(session_submittable(true, false, false));
+        assert!(!session_submittable(false, false, false));
+        assert!(!session_submittable(true, true, false));
+        assert!(!session_submittable(true, false, true));
+    }
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+
+    fn catalog_with(commands: &[(&str, &str)]) -> Catalog {
+        let pairs: Vec<_> = commands
+            .iter()
+            .map(|(name, hint)| json!([format!("/{name}"), hint]))
+            .collect();
+        let map: serde_json::Map<String, Value> = commands
+            .iter()
+            .map(|(name, _)| {
+                (
+                    format!("/{name}"),
+                    json!({"argument_mode": "mixed", "desktop": null, "slash_exec": true}),
+                )
+            })
+            .collect();
+        build_catalog(&json!({
+            "categories": [{"name": "Session", "pairs": pairs}],
+            "pairs": [],
+            "commands": map
+        }))
+    }
+
+    #[test]
+    fn catalog_falls_back_to_the_profile_when_the_scope_changed() {
+        let mut catalogs = VecDeque::new();
+        let draft = Scope {
+            draft: "tab".into(),
+            runtime: String::new(),
+            profile: "work".into(),
+        };
+        let attached = Scope {
+            draft: "tab".into(),
+            runtime: "live".into(),
+            profile: "work".into(),
+        };
+        let other = Scope {
+            draft: "tab2".into(),
+            runtime: String::new(),
+            profile: "personal".into(),
+        };
+        catalogs.push_back((draft.clone(), catalog_with(&[("goal", "目标")])));
+        catalogs.push_back((
+            Scope {
+                draft: "tab3".into(),
+                runtime: String::new(),
+                profile: "work".into(),
+            },
+            catalog_with(&[("status", "状态")]),
+        ));
+        // A scope flip (draft → attached) falls back to the profile's newest catalog.
+        assert!(catalog_for(&catalogs, &attached).unwrap().meta.contains_key("status"));
+        // The exact scope wins over a newer catalog for the same profile.
+        assert!(catalog_for(&catalogs, &draft).unwrap().meta.contains_key("goal"));
+        catalogs.push_back((
+            Scope {
+                draft: "tab4".into(),
+                runtime: String::new(),
+                profile: "work".into(),
+            },
+            build_catalog(&json!({"commands": {}, "categories": [], "pairs": []})),
+        ));
+        // A metadata-less catalog never shadows one that can route commands.
+        assert!(catalog_for(&catalogs, &attached).unwrap().meta.contains_key("status"));
+        assert!(catalog_for(&catalogs, &other).is_none());
+    }
+
+    #[test]
+    fn command_shaped_text_waits_for_the_catalog_instead_of_becoming_a_prompt() {
+        assert!(needs_catalog(false, false, "/goal ship it"));
+        assert!(needs_catalog(false, false, "/goal"));
+        assert!(!needs_catalog(true, false, "/goal ship it"));
+        assert!(!needs_catalog(false, true, "/goal ship it"));
+        assert!(!needs_catalog(false, false, "/home/luis/notes"));
+        assert!(!needs_catalog(false, false, "hello /goal"));
+    }
+
+    #[test]
+    fn send_directives_never_drop_a_generated_prompt() {
+        use SendDelivery::*;
+        assert_eq!(send_delivery("  ", true, true, true), Empty);
+        assert_eq!(send_delivery("开始执行目标", true, true, true), SubmitNow);
+        assert_eq!(send_delivery("开始执行目标", true, false, true), Queue);
+        assert_eq!(send_delivery("开始执行目标", false, true, true), Queue);
+        assert_eq!(send_delivery("开始执行目标", false, false, false), Draft);
     }
 }

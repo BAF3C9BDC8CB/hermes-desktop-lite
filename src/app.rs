@@ -131,6 +131,8 @@ use rewrite::RewriteEditor;
 #[path = "slash_menu.rs"]
 mod slash_menu;
 use slash_menu::{Lookup, SlashMenu};
+#[path = "slash_commands.rs"]
+mod slash_commands;
 #[path = "reference_menu.rs"]
 mod reference_menu;
 use reference_menu::{PathLookup, ReferenceMenu};
@@ -287,6 +289,7 @@ enum Call {
     SlashSuggestions(Lookup),
     CatalogSlash(slash_menu::Scope, String),
     SidePrompt(slash_menu::SideRequest),
+    SlashCommand(slash_commands::Pending),
     PathSuggestions(PathLookup),
     CancelQueued(String, String),
     ReplaceQueued(String, String, String),
@@ -1128,6 +1131,7 @@ impl Desktop {
             self.persist(cx);
             self.reset_scroll();
             self.stage_reading_restore();
+            self.refresh_slash_scope(cx);
         }
         if let Some(room) = tab.room_id() {
             self.enter_room(room, window, cx);
@@ -1878,9 +1882,10 @@ impl Desktop {
             Call::Rewrite(key, id) => self.lost_rewrite(&key, &id),
             Call::SlashSuggestions(lookup) => self.slash_lookup_failed(&lookup),
             Call::CatalogSlash(scope, command) => {
-                self.slash_result(scope, command, &Value::Null, None)
+                self.slash_result(scope, command, &Value::Null, None, None, cx)
             }
             Call::SidePrompt(request) => self.side_prompt_response(request, &Value::Null, None),
+            Call::SlashCommand(pending) => self.slash_command_lost(pending, cx),
             Call::SkillDispatch(key, _) => {
                 self.attachment_failed(&key, tr("未收到技能请求确认").into());
             }
@@ -2413,9 +2418,12 @@ impl Desktop {
                 }
             }
             Call::CatalogSlash(scope, command) => {
-                self.slash_result(scope, command, response, error)
+                self.slash_result(scope, command, response, error, Some(window), cx)
             }
             Call::SidePrompt(request) => self.side_prompt_response(request, response, error),
+            Call::SlashCommand(pending) => {
+                self.slash_command_response(pending, response, error, window, cx)
+            }
             Call::PathSuggestions(lookup) => {
                 if error.is_none() {
                     self.reference_response(lookup, response, cx);
@@ -2742,6 +2750,28 @@ impl Desktop {
             return;
         }
         let skill = self.skill_command(&text);
+        if skill.is_none()
+            && slash_menu::needs_catalog(!files.is_empty(), self.catalog_loaded(), &text)
+        {
+            self.ensure_slash_catalog(cx);
+            self.banner = Some(tr("命令列表尚未加载，正在重新加载，请稍后重试").into());
+            cx.notify();
+            return;
+        }
+        if skill.is_none()
+            && slash_menu::should_reject_unknown(
+                self.catalog_loaded(),
+                !files.is_empty(),
+                &text,
+            )
+        {
+            self.banner = Some(tr("未知命令，输入 /help 查看可用命令").into());
+            self.composer
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.draft_changed(cx);
+            cx.notify();
+            return;
+        }
         if self.voice.is_conversation() && crate::voice::spoken_stop(&text) && files.is_empty() {
             self.end_voice();
             self.resume_voice_wake();
