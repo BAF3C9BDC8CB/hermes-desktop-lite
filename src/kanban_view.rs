@@ -1,20 +1,21 @@
-//! 看板覆盖层与侧栏入口的渲染。
+//! 看板覆盖层与侧栏入口的渲染（含新建/编辑表单、状态流转、评论、删除）。
 //!
-//! 面板布局参照 `cron_view.rs`：头部（标题、看板切换、刷新、关闭）、
-//! 主体横向滚动的列与卡片、右侧任务详情抽屉。
+//! 面板布局参照 `cron_view.rs`：头部（标题、看板切换、新建、刷新、关闭）、
+//! 主体横向滚动的列与卡片、右侧抽屉（新建任务 / 任务详情 / 编辑任务）。
 
 use gpui::{AnyElement, Context, Div, IntoElement, SharedString, Stateful, Window, div, prelude::*, px};
 
+use crate::app::kanban::{KanbanCreate, KanbanEdit};
 use crate::app::kanban_data::{
-    Column, Detail, Task, clock_label, column_color, column_label, elapsed_label, priority_label,
-    running_clock, truncate_chars,
+    Column, Detail, Task, clock_label, column_color, elapsed_label, priority_label,
+    running_clock, status_label, truncate_chars,
 };
 use crate::i18n::text as tr;
 use crate::theme::{ink, rgb, rgba};
 
 use super::{
     ACCENT, DANGER, Desktop, INK, LINE, MUTED, SECONDARY, SELECTED, SURFACE, icon_button, icons,
-    panel, svg_symbol,
+    panel, primary, svg_symbol, text_area, text_field,
 };
 
 const CARD_SUMMARY_CHARS: usize = 110;
@@ -100,12 +101,7 @@ impl Desktop {
                                 .flex_1()
                                 .min_h_0()
                                 .child(self.kanban_body(cx))
-                                .children(
-                                    self.kanban
-                                        .selected
-                                        .is_some()
-                                        .then(|| self.kanban_detail(cx)),
-                                ),
+                                .children(self.kanban_drawer(cx)),
                         ),
                 ),
         )
@@ -114,6 +110,7 @@ impl Desktop {
     fn kanban_header(&self, cx: &mut Context<Self>) -> Div {
         let active = self.kanban.slug.clone();
         let boards = self.kanban.boards.clone();
+        let available = self.out.is_some();
         let mut chips = div()
             .id("kanban-boards")
             .flex()
@@ -163,14 +160,19 @@ impl Desktop {
                 quiet(crate::i18n::format_text!("更新于 {}", "Updated {}", updated)).flex_none()
             }))
             .child(
-                icon_button("reload-kanban", icons::REFRESH, tr("刷新任务看板")).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.refresh_kanban_boards(cx);
-                        this.refresh_kanban_board(cx);
-                        if let Some(id) = this.kanban.selected.clone() {
-                            this.open_kanban_task(&id, cx);
+                primary("kanban-new-task", tr("新建任务"), available)
+                    .h(px(26.))
+                    .text_size(px(11.5))
+                    .when(!available, |button| button.opacity(0.55))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.out.is_some() {
+                            this.open_kanban_create(window, cx);
                         }
-                    }),
+                    })),
+            )
+            .child(
+                icon_button("reload-kanban", icons::REFRESH, tr("刷新任务看板")).on_click(
+                    cx.listener(|this, _, _, cx| this.refresh_kanban_all(cx)),
                 ),
             )
             .child(
@@ -254,7 +256,7 @@ impl Desktop {
                             .text_size(px(11.5))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(ink(SECONDARY))
-                            .child(column_label(&column.name).to_owned()),
+                            .child(status_label(&column.name).to_owned()),
                     )
                     .child(quiet(column.tasks.len().to_string())),
             )
@@ -351,9 +353,195 @@ impl Desktop {
             .children(summary.map(|text| quiet(text).text_size(px(11.))))
             .child(meta)
             .child(quiet(task.id.clone()).text_size(px(10.)))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.open_kanban_task(&id, cx);
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_kanban_task(&id, window, cx);
             }))
+    }
+
+    /// 右侧抽屉：新建表单 > 编辑表单 > 任务详情。
+    fn kanban_drawer(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if let Some(create) = &self.kanban.create {
+            return Some(self.kanban_create_drawer(create, cx));
+        }
+        if self.kanban.selected.is_none() {
+            return None;
+        }
+        if let Some(edit) = &self.kanban.edit {
+            return Some(self.kanban_edit_drawer(edit, cx));
+        }
+        Some(self.kanban_detail(cx))
+    }
+
+    fn kanban_drawer_frame(&self, title: &'static str, close: Stateful<Div>, body: Div) -> Div {
+        div()
+            .w(px(380.))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .border_l_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(SURFACE))
+            .child(
+                div()
+                    .h(px(40.))
+                    .px_3()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(rgb(LINE))
+                    .child(
+                        div()
+                            .flex_1()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_size(px(12.))
+                            .child(title),
+                    )
+                    .child(close),
+            )
+            .child(body)
+    }
+
+    fn kanban_create_drawer(&self, create: &KanbanCreate, cx: &mut Context<Self>) -> Div {
+        let busy = create.busy;
+        let body = div()
+            .id("kanban-create-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(kanban_field(
+                tr("标题"),
+                text_field(&create.title).disabled(busy),
+            ))
+            .child(kanban_field(
+                tr("描述"),
+                text_area(&create.body).disabled(busy),
+            ))
+            .child(kanban_field(
+                tr("负责人"),
+                text_field(&create.assignee).disabled(busy),
+            ))
+            .child(kanban_field(
+                tr("优先级"),
+                text_field(&create.priority).disabled(busy),
+            ))
+            .child(kanban_field(
+                tr("初始列"),
+                div().flex().items_center().flex_wrap().gap_1().children(
+                    crate::app::kanban_data::CREATE_TARGETS.iter().map(|target| {
+                        let key = *target;
+                        kanban_choice_chip(status_label(key), create.target == key, !busy)
+                            .id(SharedString::from(format!("kanban-create-target-{key}")))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !busy {
+                                    this.set_kanban_create_target(key, cx);
+                                }
+                            }))
+                    }),
+                ),
+            ))
+            .children(create.error.clone().map(kanban_error));
+        let footer = div()
+            .flex_none()
+            .flex()
+            .justify_end()
+            .gap_2()
+            .p_2()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .child(kanban_button(
+                "kanban-create-cancel",
+                tr("取消"),
+                !busy,
+                |this, _, cx| this.close_kanban_create(cx),
+                cx,
+            ))
+            .child(
+                primary(
+                    "kanban-create-submit",
+                    if busy { tr("正在创建…") } else { tr("创建") },
+                    !busy,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if !this.kanban.create.as_ref().is_some_and(|create| create.busy) {
+                        this.save_kanban_create(cx);
+                    }
+                })),
+            );
+        self.kanban_drawer_frame(
+            tr("新建任务"),
+            icon_button("close-kanban-create", icons::TAB_CLOSE, tr("关闭新建任务"))
+                .on_click(cx.listener(|this, _, _, cx| this.close_kanban_create(cx))),
+            div().flex().flex_col().flex_1().min_h_0().child(body).child(footer),
+        )
+    }
+
+    fn kanban_edit_drawer(&self, edit: &KanbanEdit, cx: &mut Context<Self>) -> Div {
+        let busy = edit.busy;
+        let body = div()
+            .id("kanban-edit-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(kanban_field(
+                tr("标题"),
+                text_field(&edit.title).disabled(busy),
+            ))
+            .child(kanban_field(
+                tr("描述"),
+                text_area(&edit.body).disabled(busy),
+            ))
+            .child(kanban_field(
+                tr("负责人"),
+                text_field(&edit.assignee).disabled(busy),
+            ))
+            .child(kanban_field(
+                tr("优先级"),
+                text_field(&edit.priority).disabled(busy),
+            ))
+            .children(edit.error.clone().map(kanban_error));
+        let footer = div()
+            .flex_none()
+            .flex()
+            .justify_end()
+            .gap_2()
+            .p_2()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .child(kanban_button(
+                "kanban-edit-cancel",
+                tr("取消"),
+                !busy,
+                |this, _, cx| this.close_kanban_edit(cx),
+                cx,
+            ))
+            .child(
+                primary(
+                    "kanban-edit-submit",
+                    if busy { tr("正在保存…") } else { tr("保存") },
+                    !busy,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if !this.kanban.edit.as_ref().is_some_and(|edit| edit.busy) {
+                        this.save_kanban_edit(cx);
+                    }
+                })),
+            );
+        self.kanban_drawer_frame(
+            tr("编辑任务"),
+            icon_button("close-kanban-edit", icons::TAB_CLOSE, tr("关闭编辑"))
+                .on_click(cx.listener(|this, _, _, cx| this.close_kanban_edit(cx))),
+            div().flex().flex_col().flex_1().min_h_0().child(body).child(footer),
+        )
     }
 
     fn kanban_detail(&self, cx: &mut Context<Self>) -> Div {
@@ -366,15 +554,21 @@ impl Desktop {
             .flex_col()
             .gap_2()
             .p_3();
+        if let Some(notice) = self.kanban.notice.clone() {
+            body = body.child(kanban_notice(notice));
+        }
+        if let Some(error) = self.kanban.action_error.clone() {
+            body = body.child(kanban_error(error));
+        }
         if let Some(error) = self.kanban.detail_error.clone() {
             body = body.child(kanban_error(error));
         }
         if let Some(detail) = &self.kanban.detail {
-            body = self.kanban_detail_sections(body, detail);
+            body = self.kanban_detail_sections(body, detail, cx);
         } else if self.kanban.detail_loading || !self.kanban.detail_ready {
             body = body.child(quiet(tr("正在读取任务详情…")));
         }
-        div()
+        let mut drawer = div()
             .w(px(380.))
             .flex_none()
             .flex()
@@ -404,12 +598,127 @@ impl Desktop {
                             .on_click(cx.listener(|this, _, _, cx| this.close_kanban_task(cx))),
                     ),
             )
-            .child(body)
+            .child(body);
+        if let Some(comment) = &self.kanban.comment {
+            let busy = self.kanban.comment_busy;
+            drawer = drawer.child(
+                div()
+                    .flex_none()
+                    .border_t_1()
+                    .border_color(rgb(LINE))
+                    .p_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(ink(MUTED))
+                            .child(tr("添加评论")),
+                    )
+                    .child(text_area(comment).disabled(busy))
+                    .child(
+                        div().flex().items_center().justify_end().child(
+                            primary(
+                                "kanban-comment-submit",
+                                if busy { tr("正在发送…") } else { tr("发送评论") },
+                                !busy,
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.add_kanban_comment(window, cx);
+                            })),
+                        ),
+                    ),
+            );
+        }
+        drawer
     }
 
-    fn kanban_detail_sections(&self, mut body: Stateful<Div>, detail: &Detail) -> Stateful<Div> {
+    /// 详情抽屉顶部操作区：编辑/删除 + 移动到其它列。
+    fn kanban_actions(&self, status: &str, cx: &mut Context<Self>) -> Div {
+        let busy = self.kanban.action_busy;
+        let mut moves = div().flex().items_center().flex_wrap().gap_1();
+        for target in crate::app::kanban_data::ACTION_STATUSES {
+            if target == status {
+                continue;
+            }
+            moves = moves.child(
+                kanban_choice_chip(status_label(target), false, !busy)
+                    .id(SharedString::from(format!("kanban-move-{target}")))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.kanban.action_busy {
+                            this.move_kanban_task(target, cx);
+                        }
+                    })),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .flex_none()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(kanban_button(
+                        "kanban-edit",
+                        tr("编辑"),
+                        !busy,
+                        |this, window, cx| this.open_kanban_edit(window, cx),
+                        cx,
+                    ))
+                    .child(kanban_button(
+                        "kanban-delete",
+                        tr("删除"),
+                        !busy,
+                        |this, _, cx| this.ask_delete_kanban_task(cx),
+                        cx,
+                    ))
+                    .children(busy.then(|| quiet(tr("正在处理…")))),
+            )
+            .children(self.kanban.confirm_delete.then(|| {
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(quiet(tr("确认删除该任务？")))
+                    .child(kanban_button(
+                        "kanban-delete-confirm",
+                        tr("确认删除"),
+                        !busy,
+                        |this, _, cx| this.delete_kanban_task(cx),
+                        cx,
+                    ))
+                    .child(kanban_button(
+                        "kanban-delete-cancel",
+                        tr("取消"),
+                        !busy,
+                        |this, _, cx| this.cancel_delete_kanban_task(cx),
+                        cx,
+                    ))
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(label_caption(tr("移动到")))
+                    .child(moves),
+            )
+    }
+
+    fn kanban_detail_sections(
+        &self,
+        mut body: Stateful<Div>,
+        detail: &Detail,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let task = &detail.task;
         let color = column_color(&task.status);
+        let status = task.status.clone();
         body = body
             .child(
                 div()
@@ -426,7 +735,7 @@ impl Desktop {
                     .flex_wrap()
                     .gap_1()
                     .child(kanban_tag(
-                        format!("{} {}", tr("状态"), column_label(&task.status)),
+                        format!("{} {}", tr("状态"), status_label(&status)),
                         0xedf2fb,
                         color,
                     ))
@@ -450,6 +759,7 @@ impl Desktop {
                         )
                     })),
             )
+            .child(self.kanban_actions(&status, cx))
             .child(kanban_meta(tr("编号"), task.id.clone()))
             .child(kanban_meta(tr("创建"), clock_label(task.created_at)))
             .children(
@@ -603,6 +913,25 @@ impl Desktop {
     }
 }
 
+fn kanban_button(
+    id: &'static str,
+    label: &'static str,
+    enabled: bool,
+    action: impl Fn(&mut Desktop, &mut Window, &mut Context<Desktop>) + 'static,
+    cx: &mut Context<Desktop>,
+) -> Stateful<Div> {
+    super::control(id, label)
+        .bg(rgb(SURFACE))
+        .border_1()
+        .border_color(rgb(LINE))
+        .when(!enabled, |button| button.opacity(0.55).cursor_default())
+        .on_click(cx.listener(move |this, _, window, cx| {
+            if enabled {
+                action(this, window, cx);
+            }
+        }))
+}
+
 fn kanban_chip(
     label: impl Into<SharedString>,
     selected: bool,
@@ -634,6 +963,48 @@ fn kanban_chip(
     chip.on_click(cx.listener(move |this, _, _, cx| {
         this.select_kanban_board(&slug, cx);
     }))
+}
+
+/// 可选中的小胶囊（用于「初始列」「移动到」等）。
+fn kanban_choice_chip(label: impl Into<SharedString>, selected: bool, enabled: bool) -> Div {
+    div()
+        .flex_none()
+        .px_2()
+        .h(px(22.))
+        .flex()
+        .items_center()
+        .rounded(px(4.))
+        .border_1()
+        .border_color(rgb(if selected { ACCENT } else { LINE }))
+        .bg(rgb(if selected { SELECTED } else { SURFACE }))
+        .text_size(px(11.))
+        .text_color(ink(if !enabled {
+            MUTED
+        } else if selected {
+            ACCENT
+        } else {
+            SECONDARY
+        }))
+        .when(enabled, |chip| chip.cursor_pointer())
+        .when(enabled, |chip| chip.hover(|style| style.bg(rgb(0xeff2f8))))
+        .when(!enabled, |chip| chip.opacity(0.55))
+        .child(label.into())
+}
+
+fn kanban_field(label: &'static str, child: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(label_caption(label))
+        .child(child)
+}
+
+fn label_caption(label: &'static str) -> Div {
+    div()
+        .text_size(px(11.))
+        .text_color(ink(MUTED))
+        .child(label)
 }
 
 fn kanban_tag(label: impl Into<SharedString>, background: u32, color: u32) -> Div {
@@ -709,6 +1080,18 @@ fn kanban_error(text: impl Into<SharedString>) -> Div {
         .rounded(px(4.))
         .px_2()
         .py_1()
+}
+
+fn kanban_notice(text: impl Into<SharedString>) -> Div {
+    div()
+        .text_size(px(11.))
+        .line_height(px(16.))
+        .text_color(ink(0x2c7a52))
+        .bg(rgb(0xedf7f0))
+        .rounded(px(4.))
+        .px_2()
+        .py_1()
+        .child(text.into())
 }
 
 fn kanban_placeholder(text: &'static str) -> Div {

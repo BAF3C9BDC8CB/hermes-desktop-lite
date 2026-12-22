@@ -1,13 +1,19 @@
-//! 任务看板：状态机、网关请求与轮询。
+//! 任务看板：状态机、网关请求（读 + 写）与轮询。
 //!
 //! 数据来自网关的 kanban 插件 REST（`api/plugins/kanban/*`），经
-//! `Gateway::api` 走本地票据鉴权；渲染在 `kanban_view.rs`。
+//! `Gateway::api` / `Gateway::api_request_builder` 走本地票据鉴权；渲染在
+//! `kanban_view.rs`。
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui::{Context, SharedString, Task, Window};
+use gpui::{AppContext, Context, Entity, Focusable, SharedString, Task, Window};
+use gpui_component::input::{InputState, TextareaState};
 use reqwest::Method;
+use serde_json::{Value, json};
+
+use crate::gateway::Gateway;
+use crate::i18n::text as tr;
 
 use super::{
     Desktop,
@@ -16,7 +22,31 @@ use super::{
 
 const POLL: Duration = Duration::from_secs(8);
 
+/// 新建任务表单（抽屉形式，与详情抽屉互斥）。
+pub(crate) struct KanbanCreate {
+    pub title: Entity<InputState>,
+    pub body: Entity<TextareaState>,
+    pub assignee: Entity<InputState>,
+    pub priority: Entity<InputState>,
+    /// `triage` | `todo` | `ready`
+    pub target: &'static str,
+    pub error: Option<SharedString>,
+    pub busy: bool,
+}
+
+/// 编辑任务表单（在详情抽屉里就地切换）。
+pub(crate) struct KanbanEdit {
+    pub id: String,
+    pub title: Entity<InputState>,
+    pub body: Entity<TextareaState>,
+    pub assignee: Entity<InputState>,
+    pub priority: Entity<InputState>,
+    pub error: Option<SharedString>,
+    pub busy: bool,
+}
+
 #[derive(Default)]
+#[allow(private_interfaces)]
 pub(crate) struct Kanban {
     pub open: bool,
     pub boards: Vec<BoardSummary>,
@@ -36,10 +66,78 @@ pub(crate) struct Kanban {
     pub detail_error: Option<SharedString>,
     /// 最近一次看板数据到达的时间（本地秒）。
     pub refreshed_at: Option<f64>,
+    pub create: Option<KanbanCreate>,
+    pub edit: Option<KanbanEdit>,
+    pub comment: Option<Entity<TextareaState>>,
+    pub comment_busy: bool,
+    pub action_busy: bool,
+    pub action_error: Option<SharedString>,
+    pub notice: Option<SharedString>,
+    pub confirm_delete: bool,
     identity: Arc<()>,
     board_request: u64,
     detail_request: u64,
     poll: Option<Task<()>>,
+}
+
+fn board_params(slug: &str) -> Vec<(&'static str, String)> {
+    if slug.is_empty() {
+        Vec::new()
+    } else {
+        vec![("board", slug.to_owned())]
+    }
+}
+
+/// 直接发请求并保留后端 `detail` 原文（`Gateway::api` 的 `HttpFailure` 会把
+/// 409/400 的可读说明丢掉，只留 HTTP 码）。
+async fn kanban_request(
+    gateway: &Gateway,
+    method: Method,
+    path: &str,
+    params: &[(&str, String)],
+    body: Option<Value>,
+) -> anyhow::Result<Value> {
+    use anyhow::bail;
+
+    let response = gateway
+        .api_request_builder(method, path, params, body)
+        .await?
+        .send()
+        .await
+        .map_err(|error| error.without_url())?;
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    if !status.is_success() {
+        let detail = value["detail"]
+            .as_str()
+            .or_else(|| value["error"].as_str())
+            .map(str::trim)
+            .unwrap_or_default();
+        if detail.is_empty() {
+            bail!(crate::i18n::format_text!(
+                "网关请求失败（HTTP {}）",
+                "Gateway request failed (HTTP {})",
+                status.as_u16()
+            ));
+        }
+        bail!("{}", kanban_data::truncate_chars(detail, 300));
+    }
+    Ok(value)
+}
+
+/// 写操作成功后踢一次调度器（失败不影响写结果）。
+async fn nudge_dispatch(gateway: &Gateway, slug: &str) {
+    let mut params = board_params(slug);
+    params.push(("max", "8".to_owned()));
+    let _ = kanban_request(
+        gateway,
+        Method::POST,
+        &kanban_data::dispatch_path(),
+        &params,
+        Some(json!({})),
+    )
+    .await;
 }
 
 impl Desktop {
@@ -51,9 +149,14 @@ impl Desktop {
         }
     }
 
-    /// Esc：先收起任务详情抽屉，再收起看板。
+    /// Esc：先退出编辑/新建，再收起任务详情抽屉，最后收起看板。
     pub(super) fn dismiss_kanban(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.kanban.selected.is_some() {
+        if self.kanban.create.is_some() {
+            self.kanban.create = None;
+            cx.notify();
+        } else if self.kanban.edit.is_some() {
+            self.close_kanban_edit(cx);
+        } else if self.kanban.selected.is_some() {
             self.close_kanban_task(cx);
         } else {
             self.close_kanban(window, cx);
@@ -63,8 +166,7 @@ impl Desktop {
     pub(super) fn open_kanban(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.kanban.open = true;
         self.workspace_focus.focus(window, cx);
-        self.refresh_kanban_boards(cx);
-        self.refresh_kanban_board(cx);
+        self.refresh_kanban_all(cx);
         self.start_kanban_poll(window, cx);
         cx.notify();
     }
@@ -74,14 +176,26 @@ impl Desktop {
             return;
         }
         self.kanban.open = false;
+        self.kanban.poll = None;
+        self.clear_kanban_transient();
+        self.workspace_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn clear_kanban_transient(&mut self) {
         self.kanban.selected = None;
         self.kanban.detail = None;
         self.kanban.detail_ready = false;
         self.kanban.detail_loading = false;
         self.kanban.detail_error = None;
-        self.kanban.poll = None;
-        self.workspace_focus.focus(window, cx);
-        cx.notify();
+        self.kanban.create = None;
+        self.kanban.edit = None;
+        self.kanban.comment = None;
+        self.kanban.comment_busy = false;
+        self.kanban.action_busy = false;
+        self.kanban.action_error = None;
+        self.kanban.notice = None;
+        self.kanban.confirm_delete = false;
     }
 
     pub(super) fn select_kanban_board(&mut self, slug: &str, cx: &mut Context<Self>) {
@@ -93,12 +207,18 @@ impl Desktop {
         self.kanban.board_ready = false;
         self.kanban.board_error = None;
         self.kanban.board_loading = false;
-        self.kanban.selected = None;
-        self.kanban.detail = None;
-        self.kanban.detail_ready = false;
-        self.kanban.detail_error = None;
+        self.clear_kanban_transient();
         self.refresh_kanban_board(cx);
         cx.notify();
+    }
+
+    /// 刷新看板列表、当前看板与（若有）选中任务的详情。
+    pub(super) fn refresh_kanban_all(&mut self, cx: &mut Context<Self>) {
+        self.refresh_kanban_boards(cx);
+        self.refresh_kanban_board(cx);
+        if self.kanban.selected.is_some() {
+            self.refresh_kanban_detail(cx);
+        }
     }
 
     pub(super) fn refresh_kanban_boards(&mut self, cx: &mut Context<Self>) {
@@ -169,17 +289,16 @@ impl Desktop {
         let slug = self.kanban.slug.clone();
         let path = kanban_data::board_path();
         let task = self.runtime.spawn(async move {
-            let mut params: Vec<(&str, String)> = Vec::new();
-            if !slug.is_empty() {
-                params.push(("board", slug));
-            }
+            let params = board_params(&slug);
             let value = gateway.api(Method::GET, &path, &params, None).await?;
             kanban_data::parse_board(&value)
         });
         cx.spawn(async move |view, cx| {
             let result = task.await.map_err(anyhow::Error::from).and_then(|result| result);
             let _ = view.update(cx, |this, cx| {
-                if !Arc::ptr_eq(&this.kanban.identity, &identity) || this.kanban.board_request != request {
+                if !Arc::ptr_eq(&this.kanban.identity, &identity)
+                    || this.kanban.board_request != request
+                {
                     return;
                 }
                 this.kanban.board_loading = false;
@@ -201,11 +320,24 @@ impl Desktop {
         .detach();
     }
 
-    pub(super) fn open_kanban_task(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub(super) fn open_kanban_task(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.kanban.selected = Some(id.to_owned());
         self.kanban.detail = None;
         self.kanban.detail_ready = false;
         self.kanban.detail_error = None;
+        self.kanban.edit = None;
+        self.kanban.action_error = None;
+        self.kanban.confirm_delete = false;
+        self.kanban.comment = Some(cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 4)
+                .placeholder(tr("写评论…"))
+        }));
         self.refresh_kanban_detail(cx);
         cx.notify();
     }
@@ -216,6 +348,11 @@ impl Desktop {
         self.kanban.detail_ready = false;
         self.kanban.detail_loading = false;
         self.kanban.detail_error = None;
+        self.kanban.edit = None;
+        self.kanban.comment = None;
+        self.kanban.comment_busy = false;
+        self.kanban.action_error = None;
+        self.kanban.confirm_delete = false;
         cx.notify();
     }
 
@@ -237,10 +374,7 @@ impl Desktop {
         let slug = self.kanban.slug.clone();
         let path = kanban_data::task_path(&id);
         let task = self.runtime.spawn(async move {
-            let mut params: Vec<(&str, String)> = Vec::new();
-            if !slug.is_empty() {
-                params.push(("board", slug));
-            }
+            let params = board_params(&slug);
             let value = gateway.api(Method::GET, &path, &params, None).await?;
             kanban_data::parse_detail(&value)
         });
@@ -284,11 +418,7 @@ impl Desktop {
                             this.kanban.poll = None;
                             return false;
                         }
-                        this.refresh_kanban_boards(cx);
-                        this.refresh_kanban_board(cx);
-                        if this.kanban.selected.is_some() {
-                            this.refresh_kanban_detail(cx);
-                        }
+                        this.refresh_kanban_all(cx);
                         cx.notify();
                         true
                     })
@@ -304,5 +434,466 @@ impl Desktop {
     /// 断开连接后清空看板状态（网关可能换了实例，slug 不再有效）。
     pub(super) fn reset_kanban(&mut self) {
         self.kanban = Kanban::default();
+    }
+
+    // ── 写操作 ──────────────────────────────────────────────────────────────
+
+    fn kanban_write<F>(
+        &mut self,
+        method: Method,
+        path: String,
+        body: Option<Value>,
+        nudge: bool,
+        cx: &mut Context<Self>,
+        on_done: F,
+    ) where
+        F: FnOnce(&mut Self, &mut Window, Result<Value, anyhow::Error>, &mut Context<Self>) + 'static,
+    {
+        let Some(gateway) = self.gateway.clone().filter(|_| self.out.is_some()) else {
+            cx.spawn(async move |view, cx| {
+                let _ = view.update_in(cx, |this, window, cx| {
+                    on_done(
+                        this,
+                        window,
+                        Err(anyhow::anyhow!("{}", tr("网关未连接"))),
+                        cx,
+                    );
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        };
+        let identity = self.kanban.identity.clone();
+        let slug = self.kanban.slug.clone();
+        let task = self.runtime.spawn(async move {
+            let params = board_params(&slug);
+            let result = kanban_request(&gateway, method, &path, &params, body).await;
+            if result.is_ok() && nudge {
+                nudge_dispatch(&gateway, &slug).await;
+            }
+            result
+        });
+        cx.spawn(async move |view, cx| {
+            let result = task.await.map_err(anyhow::Error::from).and_then(|result| result);
+            let _ = view.update_in(cx, |this, window, cx| {
+                if !Arc::ptr_eq(&this.kanban.identity, &identity) {
+                    return;
+                }
+                on_done(this, window, result, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn open_kanban_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.kanban.edit = None;
+        self.kanban.action_error = None;
+        self.kanban.action_busy = false;
+        self.kanban.confirm_delete = false;
+        let create = KanbanCreate {
+            title: cx.new(|cx| InputState::new(window, cx).placeholder(tr("任务标题"))),
+            body: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .auto_grow(3, 8)
+                    .placeholder(tr("描述（可选）"))
+            }),
+            assignee: cx.new(|cx| InputState::new(window, cx).placeholder(tr("负责人（可留空）"))),
+            priority: cx.new(|cx| InputState::new(window, cx).placeholder(tr("优先级（数字，0 为默认）"))),
+            target: "todo",
+            error: None,
+            busy: false,
+        };
+        create.title.focus_handle(cx).focus(window, cx);
+        self.kanban.create = Some(create);
+        cx.notify();
+    }
+
+    pub(super) fn close_kanban_create(&mut self, cx: &mut Context<Self>) {
+        self.kanban.create = None;
+        cx.notify();
+    }
+
+    pub(super) fn set_kanban_create_target(&mut self, target: &'static str, cx: &mut Context<Self>) {
+        if let Some(create) = &mut self.kanban.create {
+            create.target = target;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn save_kanban_create(&mut self, cx: &mut Context<Self>) {
+        let Some(create) = &self.kanban.create else {
+            return;
+        };
+        if create.busy {
+            return;
+        }
+        let title = create.title.read(cx).value().trim().to_owned();
+        let body_text = create.body.read(cx).value().trim().to_owned();
+        let assignee = create.assignee.read(cx).value().trim().to_owned();
+        let priority_text = create.priority.read(cx).value();
+        let target = create.target;
+        if title.is_empty() {
+            if let Some(create) = &mut self.kanban.create {
+                create.error = Some(tr("请填写任务标题").into());
+            }
+            cx.notify();
+            return;
+        }
+        let priority = match kanban_data::parse_priority(&priority_text) {
+            Ok(priority) => priority,
+            Err(error) => {
+                if let Some(create) = &mut self.kanban.create {
+                    create.error = Some(error.into());
+                }
+                cx.notify();
+                return;
+            }
+        };
+        if let Some(create) = &mut self.kanban.create {
+            create.busy = true;
+            create.error = None;
+        }
+        self.kanban.notice = None;
+        let mut payload = json!({
+            "title": title,
+            "priority": priority,
+            "triage": target == "triage",
+        });
+        if !body_text.is_empty() {
+            payload["body"] = json!(body_text);
+        }
+        if !assignee.is_empty() {
+            payload["assignee"] = json!(assignee);
+        }
+        self.kanban_write(
+            Method::POST,
+            kanban_data::tasks_path(),
+            Some(payload),
+            true,
+            cx,
+            move |this, window, result, cx| {
+                match result {
+                    Ok(value) => {
+                        let warning = value["warning"].as_str().map(str::to_owned);
+                        let task = &value["task"];
+                        let id = task["id"].as_str().map(str::to_owned);
+                        let status = task["status"].as_str().unwrap_or_default().to_owned();
+                        let Some(id) = id else {
+                            this.kanban.create = None;
+                            this.refresh_kanban_boards(cx);
+                            this.refresh_kanban_board(cx);
+                            return;
+                        };
+                        if target != status {
+                            // 后端新建默认落到 ready / triage；需要别的列（如待办）时再补一次 PATCH。
+                            let path = kanban_data::task_path(&id);
+                            let warning = warning.clone();
+                            this.kanban_write(
+                                Method::PATCH,
+                                path,
+                                Some(json!({ "status": target })),
+                                true,
+                                cx,
+                                move |this, window, result, cx| {
+                                    this.refresh_kanban_boards(cx);
+                                    this.refresh_kanban_board(cx);
+                                    match result {
+                                        Ok(_) => {
+                                            this.kanban.create = None;
+                                            this.kanban.notice = warning.clone().map(Into::into);
+                                            this.open_kanban_task(&id, window, cx);
+                                        }
+                                        Err(error) => {
+                                            // 任务已经建好，只是补移动失败：收起表单并打开详情，
+                                            // 把原因放在详情顶部的错误条里，避免用户重试时重复建卡。
+                                            this.kanban.create = None;
+                                            this.open_kanban_task(&id, window, cx);
+                                            this.kanban.action_error = Some(
+                                                crate::i18n::format_text!(
+                                                    "任务已创建，但移动到「{}」失败：{}",
+                                                    "Task created, but moving to \"{}\" failed: {}",
+                                                    kanban_data::status_label(target),
+                                                    error
+                                                )
+                                                .into(),
+                                            );
+                                        }
+                                    }
+                                },
+                            );
+                            return;
+                        }
+                        this.kanban.create = None;
+                        this.kanban.notice = warning.map(Into::into);
+                        this.refresh_kanban_boards(cx);
+                        this.refresh_kanban_board(cx);
+                        this.open_kanban_task(&id, window, cx);
+                    }
+                    Err(error) => {
+                        if let Some(create) = &mut this.kanban.create {
+                            create.busy = false;
+                            create.error = Some(error.to_string().into());
+                        }
+                    }
+                }
+            },
+        );
+    }
+
+    pub(super) fn open_kanban_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(detail) = &self.kanban.detail else {
+            return;
+        };
+        let task = &detail.task;
+        let id = task.id.clone();
+        self.kanban.action_error = None;
+        self.kanban.confirm_delete = false;
+        let edit = KanbanEdit {
+            id: id.clone(),
+            title: cx.new(|cx| {
+                InputState::new(window, cx).default_value(task.title.clone())
+            }),
+            body: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .auto_grow(4, 10)
+                    .default_value(task.body.clone().unwrap_or_default())
+            }),
+            assignee: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(task.assignee.clone().unwrap_or_default())
+                    .placeholder(tr("负责人（留空为不分配）"))
+            }),
+            priority: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(task.priority.unwrap_or(0).max(0).to_string())
+                    .placeholder(tr("优先级（数字，0 为默认）"))
+            }),
+            error: None,
+            busy: false,
+        };
+        edit.title.focus_handle(cx).focus(window, cx);
+        self.kanban.edit = Some(edit);
+        cx.notify();
+    }
+
+    pub(super) fn close_kanban_edit(&mut self, cx: &mut Context<Self>) {
+        self.kanban.edit = None;
+        cx.notify();
+    }
+
+    pub(super) fn save_kanban_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(edit) = &self.kanban.edit else {
+            return;
+        };
+        if edit.busy {
+            return;
+        }
+        let id = edit.id.clone();
+        let title = edit.title.read(cx).value().trim().to_owned();
+        let body_text = edit.body.read(cx).value();
+        let assignee = edit.assignee.read(cx).value().trim().to_owned();
+        let priority_text = edit.priority.read(cx).value();
+        if title.is_empty() {
+            self.set_kanban_edit_error(tr("请填写任务标题"), cx);
+            return;
+        }
+        let priority = match kanban_data::parse_priority(&priority_text) {
+            Ok(priority) => priority,
+            Err(error) => {
+                self.set_kanban_edit_error(&error, cx);
+                return;
+            }
+        };
+        let current_assignee = self
+            .kanban
+            .detail
+            .as_ref()
+            .map(|detail| detail.task.assignee.clone().unwrap_or_default())
+            .unwrap_or_default();
+        let mut payload = json!({
+            "title": title,
+            "body": body_text,
+            "priority": priority,
+        });
+        if assignee != current_assignee.trim() {
+            payload["assignee"] = json!(assignee);
+        }
+        if let Some(edit) = &mut self.kanban.edit {
+            edit.busy = true;
+            edit.error = None;
+        }
+        self.kanban.action_error = None;
+        let path = kanban_data::task_path(&id);
+        self.kanban_write(
+            Method::PATCH,
+            path,
+            Some(payload),
+            true,
+            cx,
+            move |this, _, result, cx| {
+                match result {
+                    Ok(_) => {
+                        this.kanban.edit = None;
+                        this.kanban.notice = Some(tr("已保存").into());
+                        this.refresh_kanban_detail(cx);
+                        this.refresh_kanban_boards(cx);
+                        this.refresh_kanban_board(cx);
+                    }
+                    Err(error) => {
+                        if let Some(edit) = &mut this.kanban.edit {
+                            edit.busy = false;
+                            edit.error = Some(error.to_string().into());
+                        }
+                    }
+                }
+            },
+        );
+    }
+
+    fn set_kanban_edit_error(&mut self, message: &str, cx: &mut Context<Self>) {
+        if let Some(edit) = &mut self.kanban.edit {
+            edit.error = Some(message.to_owned().into());
+        }
+        cx.notify();
+    }
+
+    pub(super) fn move_kanban_task(&mut self, status: &'static str, cx: &mut Context<Self>) {
+        let Some(id) = self.kanban.selected.clone() else {
+            return;
+        };
+        if self.kanban.action_busy {
+            return;
+        }
+        self.kanban.action_busy = true;
+        self.kanban.action_error = None;
+        self.kanban.confirm_delete = false;
+        self.kanban.notice = None;
+        let path = kanban_data::task_path(&id);
+        self.kanban_write(
+            Method::PATCH,
+            path,
+            Some(json!({ "status": status })),
+            true,
+            cx,
+            move |this, _, result, cx| {
+                this.kanban.action_busy = false;
+                if this.kanban.selected.as_deref() != Some(id.as_str()) {
+                    return;
+                }
+                match result {
+                    Ok(_) => {
+                        this.kanban.notice = Some(
+                            crate::i18n::format_text!(
+                                "已移动到「{}」",
+                                "Moved to \"{}\"",
+                                kanban_data::status_label(status)
+                            )
+                            .into(),
+                        );
+                        this.refresh_kanban_boards(cx);
+                        this.refresh_kanban_board(cx);
+                        this.refresh_kanban_detail(cx);
+                    }
+                    Err(error) => {
+                        this.kanban.action_error = Some(error.to_string().into());
+                    }
+                }
+            },
+        );
+    }
+
+    pub(super) fn ask_delete_kanban_task(&mut self, cx: &mut Context<Self>) {
+        self.kanban.confirm_delete = true;
+        self.kanban.action_error = None;
+        cx.notify();
+    }
+
+    pub(super) fn cancel_delete_kanban_task(&mut self, cx: &mut Context<Self>) {
+        self.kanban.confirm_delete = false;
+        cx.notify();
+    }
+
+    pub(super) fn delete_kanban_task(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.kanban.selected.clone() else {
+            return;
+        };
+        if self.kanban.action_busy {
+            return;
+        }
+        self.kanban.action_busy = true;
+        self.kanban.action_error = None;
+        self.kanban.confirm_delete = false;
+        let path = kanban_data::task_path(&id);
+        self.kanban_write(
+            Method::DELETE,
+            path,
+            None,
+            true,
+            cx,
+            move |this, _, result, cx| {
+                this.kanban.action_busy = false;
+                if this.kanban.selected.as_deref() != Some(id.as_str()) {
+                    return;
+                }
+                match result {
+                    Ok(_) => {
+                        this.close_kanban_task(cx);
+                        this.kanban.notice = Some(tr("已删除任务").into());
+                        this.refresh_kanban_boards(cx);
+                        this.refresh_kanban_board(cx);
+                    }
+                    Err(error) => {
+                        this.kanban.action_error = Some(error.to_string().into());
+                    }
+                }
+            },
+        );
+    }
+
+    pub(super) fn add_kanban_comment(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.kanban.selected.clone() else {
+            return;
+        };
+        let Some(comment) = &self.kanban.comment else {
+            return;
+        };
+        if self.kanban.comment_busy {
+            return;
+        }
+        let text = comment.read(cx).value().trim().to_owned();
+        if text.is_empty() {
+            self.kanban.action_error = Some(tr("评论内容不能为空").into());
+            cx.notify();
+            return;
+        }
+        self.kanban.comment_busy = true;
+        self.kanban.action_error = None;
+        let path = kanban_data::comments_path(&id);
+        self.kanban_write(
+            Method::POST,
+            path,
+            Some(json!({ "author": "desktop", "body": text })),
+            false,
+            cx,
+            move |this, window, result, cx| {
+                this.kanban.comment_busy = false;
+                if this.kanban.selected.as_deref() != Some(id.as_str()) {
+                    return;
+                }
+                match result {
+                    Ok(_) => {
+                        if let Some(comment) = &this.kanban.comment {
+                            comment.update(cx, |state, cx| state.set_value("", window, cx));
+                        }
+                        this.refresh_kanban_detail(cx);
+                    }
+                    Err(error) => {
+                        this.kanban.action_error = Some(error.to_string().into());
+                    }
+                }
+            },
+        );
     }
 }
