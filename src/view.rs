@@ -851,6 +851,7 @@ impl Render for Desktop {
                             .when(showing_chat, |this| {
                                 this.children(chat_header)
                                     .children(content)
+                                    .children(self.context_usage_bar())
                                     .children(composer)
                                     .children(
                                         self.transcript_find

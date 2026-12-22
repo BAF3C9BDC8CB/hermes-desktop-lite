@@ -284,6 +284,23 @@ fn format_history(messages: &Value, timestamps: bool) -> String {
 }
 
 fn format_compress(result: &Value) -> String {
+    if result["status"] == "preview" {
+        let lines = result["lines"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|line| !line.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !lines.is_empty() {
+            return lines;
+        }
+        let host_output = result["host_ack"]["output"].as_str().unwrap_or_default().trim();
+        if !host_output.is_empty() {
+            return host_output.to_owned();
+        }
+    }
     if result["status"] == "pending" {
         let message = string(result, "message").trim();
         return if message.is_empty() {
@@ -314,6 +331,13 @@ fn format_compress(result: &Value) -> String {
     let host_output = result["host_ack"]["output"].as_str().unwrap_or_default().trim();
     if !host_output.is_empty() {
         return host_output.to_owned();
+    }
+    // Canonical `session.mutate(compress)` receipts carry counts, not the retained transcript.
+    if let Some(count) = result["message_count"].as_u64() {
+        return format_text!(
+            "上下文已压缩，保留 {count} 条消息",
+            "Context compressed: {count} messages retained"
+        );
     }
     let removed = result["removed"].as_u64().unwrap_or(0);
     if removed > 0 {
@@ -1173,6 +1197,45 @@ impl Desktop {
                         command.to_owned(),
                         tr("正在压缩上下文，请稍候…").to_owned(),
                     );
+                } else if self.canonical {
+                    // The session-authority route intentionally has no legacy `session.compress`:
+                    // desktop clients fence compression as a canonical `session.mutate`.
+                    let Some(session) = self.sessions.get(&scope.draft) else {
+                        self.store_slash_output(
+                            scope.draft,
+                            command.to_owned(),
+                            tr("请等待会话恢复后再执行此命令").to_owned(),
+                        );
+                        cx.notify();
+                        return true;
+                    };
+                    let Some(revision) = session.revision else {
+                        self.store_slash_output(
+                            scope.draft,
+                            command.to_owned(),
+                            tr("会话状态尚未同步，请稍后再试").to_owned(),
+                        );
+                        cx.notify();
+                        return true;
+                    };
+                    let focus = arg.trim();
+                    let payload = if focus.is_empty() {
+                        json!({})
+                    } else {
+                        json!({"focus": focus})
+                    };
+                    let mut params = json!({
+                        "session_id": scope.runtime,
+                        "request_id": Uuid::new_v4().to_string(),
+                        "operation": "compress",
+                        "expected_revision": revision,
+                        "expected_generation": session.generation,
+                        "payload": payload,
+                    });
+                    if !session.profile.is_empty() {
+                        params["profile"] = json!(session.profile);
+                    }
+                    self.slash_call(&scope, command, Step::Compress, "session.mutate", params);
                 } else {
                     let mut params = session_params(&scope);
                     let focus = arg.trim();
@@ -2135,6 +2198,23 @@ mod tests {
         assert!(format_compress(&json!({"removed": 0})).contains("没有可压缩的内容"));
         assert!(format_compress(&json!({"host_ack": {"output": "done on host"}}))
             .contains("done on host"));
+        let preview = format_compress(&json!({
+            "status": "preview",
+            "lines": ["would compress 8 messages", "12,000 → 4,000 tokens"]
+        }));
+        assert!(preview.contains("would compress 8 messages"));
+        assert!(preview.contains("12,000 → 4,000 tokens"));
+        assert!(format_compress(&json!({
+            "operation": "compress",
+            "revision": 9,
+            "message_count": 5
+        }))
+        .contains("上下文已压缩，保留 5 条消息"));
+        let noop = format_compress(&json!({
+            "status": "noop",
+            "summary": {"headline": "No changes from compression"}
+        }));
+        assert!(noop.contains("No changes from compression"));
     }
 
     #[test]
