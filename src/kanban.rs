@@ -376,21 +376,6 @@ impl Desktop {
         self.kanban.confirm_delete = false;
     }
 
-    pub(super) fn select_kanban_board(&mut self, slug: &str, cx: &mut Context<Self>) {
-        if self.kanban.slug == slug {
-            return;
-        }
-        self.switch_kanban_board(slug, cx);
-        let label = self
-            .kanban
-            .boards
-            .iter()
-            .find(|board| board.slug == slug)
-            .map(BoardSummary::label)
-            .unwrap_or_else(|| slug.to_owned());
-        self.update_kanban_tab_meta(slug, &label, cx);
-    }
-
     pub(super) fn kanban_column_collapsed(&self, name: &str, empty: bool) -> bool {
         let key = (self.kanban.slug.clone(), name.to_owned());
         kanban_data::column_collapsed(self.kanban.collapsed.get(&key).copied(), empty)
