@@ -72,6 +72,7 @@ enum Step {
     Handoff { platform: String },
     Rollback { request: RollbackRequest },
     Journey { list: bool },
+    JourneyNode(JourneyAction),
     ReloadMcp { always: bool },
     ReloadSkills,
     Browser { action: String },
@@ -92,6 +93,13 @@ enum WakeStep {
     Start,
     Stop,
     Status,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum JourneyAction {
+    Detail,
+    Delete,
+    Edit,
 }
 
 // ── Pure parsing / formatting helpers ───────────────────────────────────────
@@ -536,6 +544,50 @@ fn format_journey_list(response: &Value) -> String {
         }
     }
     lines.join("\n")
+}
+
+fn format_journey_node(action: JourneyAction, response: &Value) -> String {
+    let ok = response["ok"].as_bool().unwrap_or(false);
+    let message = string(response, "message").trim().to_owned();
+    if !ok {
+        return if message.is_empty() {
+            tr("学习节点操作失败，请检查 id 是否存在").to_owned()
+        } else {
+            message
+        };
+    }
+    match action {
+        JourneyAction::Delete => {
+            if message.is_empty() {
+                tr("已删除该学习节点").to_owned()
+            } else {
+                message
+            }
+        }
+        JourneyAction::Edit => {
+            if message.is_empty() {
+                tr("已更新该学习节点").to_owned()
+            } else {
+                message
+            }
+        }
+        JourneyAction::Detail => {
+            let kind = match string(response, "kind") {
+                "skill" => tr("技能"),
+                "memory" => tr("记忆"),
+                _ => tr("节点"),
+            };
+            let id = string(response, "id").trim();
+            let content = string(response, "content").trim_end();
+            if id.is_empty() {
+                content.to_owned()
+            } else if content.is_empty() {
+                format!("{kind} · {id}")
+            } else {
+                format!("{kind} · {id}\n{content}")
+            }
+        }
+    }
 }
 
 fn wake_device_label(device: &Value) -> String {
@@ -1187,22 +1239,70 @@ impl Desktop {
                 );
             }
             "journey" => {
-                let first = arg.split_whitespace().next().unwrap_or_default().to_ascii_lowercase();
-                if matches!(first.as_str(), "" | "list" | "ls") {
-                    let params = json!({"cols": 76, "rows": 18, "frames": 2});
-                    self.slash_call(
-                        &scope,
-                        command,
-                        Step::Journey { list: first != "" },
-                        "learning.frames",
-                        params,
-                    );
-                } else {
-                    self.store_slash_output(
-                        scope.draft,
-                        command.to_owned(),
-                        tr("/journey 查看学习时间线，/journey list 列出记录；delete/edit 请在终端（TUI）中使用").to_owned(),
-                    );
+                let mut words = arg.splitn(2, char::is_whitespace);
+                let sub = words.next().unwrap_or_default().to_ascii_lowercase();
+                let rest = words.next().unwrap_or_default().trim();
+                let usage = || {
+                    tr("/journey 查看学习时间线，/journey list 列出记录，/journey detail <id> 查看，/journey delete <id> 删除，/journey edit <id> <新内容> 修改")
+                };
+                match sub.as_str() {
+                    "" | "list" | "ls" => {
+                        let params = json!({"cols": 76, "rows": 18, "frames": 2});
+                        self.slash_call(
+                            &scope,
+                            command,
+                            Step::Journey { list: !sub.is_empty() },
+                            "learning.frames",
+                            params,
+                        );
+                    }
+                    "detail" | "show" => {
+                        let id = rest.split_whitespace().next().unwrap_or_default().trim();
+                        if id.is_empty() {
+                            self.store_slash_output(scope.draft, command.to_owned(), usage().to_owned());
+                        } else {
+                            self.slash_call(
+                                &scope,
+                                command,
+                                Step::JourneyNode(JourneyAction::Detail),
+                                "learning.detail",
+                                json!({"id": id}),
+                            );
+                        }
+                    }
+                    "delete" | "rm" => {
+                        let id = rest.split_whitespace().next().unwrap_or_default().trim();
+                        if id.is_empty() {
+                            self.store_slash_output(scope.draft, command.to_owned(), usage().to_owned());
+                        } else {
+                            self.slash_call(
+                                &scope,
+                                command,
+                                Step::JourneyNode(JourneyAction::Delete),
+                                "learning.delete",
+                                json!({"id": id}),
+                            );
+                        }
+                    }
+                    "edit" => {
+                        let mut parts = rest.splitn(2, char::is_whitespace);
+                        let id = parts.next().unwrap_or_default().trim();
+                        let content = parts.next().unwrap_or_default().trim();
+                        if id.is_empty() || content.is_empty() {
+                            self.store_slash_output(scope.draft, command.to_owned(), usage().to_owned());
+                        } else {
+                            self.slash_call(
+                                &scope,
+                                command,
+                                Step::JourneyNode(JourneyAction::Edit),
+                                "learning.edit",
+                                json!({"id": id, "content": content}),
+                            );
+                        }
+                    }
+                    _ => {
+                        self.store_slash_output(scope.draft, command.to_owned(), usage().to_owned());
+                    }
                 }
             }
             "queue" => {
@@ -1662,6 +1762,14 @@ impl Desktop {
                     format_journey_list(response)
                 } else {
                     format_journey_overview(response)
+                };
+                self.finish_slash(&scope, &command, text, cx);
+            }
+            Step::JourneyNode(action) => {
+                let text = if let Some(error) = error {
+                    rpc_error(error)
+                } else {
+                    format_journey_node(action, response)
                 };
                 self.finish_slash(&scope, &command, text, cx);
             }
@@ -2201,5 +2309,30 @@ mod tests {
         assert_eq!(preview_of(&long, 50), format!("{}…", "a".repeat(50)));
         assert!(format_queue_count(1).contains("1 条"));
         assert_eq!(queue_count(None, 2), 2);
+    }
+
+    #[test]
+    fn journey_node_texts_cover_detail_delete_edit_and_failures() {
+        let detail = format_journey_node(
+            JourneyAction::Detail,
+            &json!({"ok": true, "kind": "memory", "id": "mem-1", "content": "remember this"}),
+        );
+        assert!(detail.contains("记忆"));
+        assert!(detail.contains("mem-1"));
+        assert!(detail.contains("remember this"));
+        let deleted = format_journey_node(
+            JourneyAction::Delete,
+            &json!({"ok": true, "message": "deleted 'mem-1'"}),
+        );
+        assert!(deleted.contains("deleted 'mem-1'"));
+        assert!(format_journey_node(JourneyAction::Delete, &json!({"ok": true})).contains("已删除"));
+        let edited = format_journey_node(
+            JourneyAction::Edit,
+            &json!({"ok": false, "message": "skill is pinned"}),
+        );
+        assert!(edited.contains("pinned"));
+        assert!(format_journey_node(JourneyAction::Edit, &json!({"ok": true})).contains("已更新"));
+        assert!(format_journey_node(JourneyAction::Detail, &json!({"ok": false}))
+            .contains("失败"));
     }
 }
