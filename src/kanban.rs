@@ -1144,24 +1144,22 @@ impl Desktop {
         cx.notify();
     }
 
-    pub(super) fn open_kanban_board_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let active = self.kanban.slug.clone();
+    pub(super) fn open_kanban_board_edit(
+        &mut self,
+        board_slug: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if board_slug.is_empty() {
+            return;
+        }
         let summary = self
             .kanban
             .boards
             .iter()
-            .find(|board| {
-                board.slug == active || (active.is_empty() && board.is_current)
-            })
+            .find(|board| board.slug == board_slug)
             .cloned();
-        let Some(slug) = summary
-            .as_ref()
-            .map(|board| board.slug.clone())
-            .filter(|slug| !slug.is_empty())
-            .or_else(|| (!active.is_empty()).then(|| active.clone()))
-        else {
-            return;
-        };
+        let slug = board_slug.to_owned();
         let name = summary
             .as_ref()
             .and_then(|board| board.name.clone())
