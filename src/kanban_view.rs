@@ -14,8 +14,8 @@ use crate::i18n::text as tr;
 use crate::theme::{ink, rgb};
 
 use super::{
-    ACCENT, DANGER, Desktop, INK, LINE, MUTED, SECONDARY, SELECTED, SURFACE, icon_button, icons,
-    primary, svg_symbol, text_area, text_field,
+    ACCENT, CANVAS, DANGER, Desktop, INK, LINE, MUTED, SECONDARY, SELECTED, SURFACE, icon_button,
+    icons, primary, svg_symbol, text_area, text_field,
 };
 
 const CARD_SUMMARY_CHARS: usize = 110;
@@ -160,7 +160,8 @@ impl Desktop {
             .min_h_0()
             .flex()
             .flex_col()
-            .bg(rgb(0xfbfcfe))
+            // 与普通聊天页一致：有壁纸时主区域透明、透出后方图片；无壁纸时铺画布色。
+            .when(!self.has_workspace_background(), |page| page.bg(rgb(CANVAS)))
             .child(self.kanban_header(cx))
             .child(
                 div()
@@ -174,54 +175,20 @@ impl Desktop {
     }
 
     fn kanban_header(&self, cx: &mut Context<Self>) -> Div {
-        let active = self.kanban.slug.clone();
-        let boards = self.kanban.boards.clone();
         let available = self.out.is_some();
-        let mut chips = div()
-            .id("kanban-boards")
-            .flex()
-            .items_center()
-            .gap_1()
-            .flex_1()
-            .min_w_0()
-            .overflow_x_scroll();
-        if boards.is_empty() {
-            let label = if active.is_empty() {
-                tr("当前看板").to_owned()
-            } else {
-                active.clone()
-            };
-            chips = chips.child(kanban_chip(label, true, None, cx));
-        } else {
-            for board in boards {
-                let slug = board.slug.clone();
-                let selected = board.slug == active || (active.is_empty() && board.is_current);
-                chips = chips.child(kanban_chip(board.label(), selected, Some(slug), cx));
-            }
-        }
         let updated = self
             .kanban
             .refreshed_at
             .map(|at| clock_label(Some(at)))
             .unwrap_or_default();
         div()
-            .h(px(46.))
+            .h(px(38.))
             .px_3()
             .flex_none()
             .flex()
             .items_center()
             .gap_2()
-            .border_b_1()
-            .border_color(rgb(LINE))
-            .bg(rgb(0xfafbfd))
-            .child(svg_symbol(icons::TASK_CHECK, 15., MUTED))
-            .child(
-                div()
-                    .flex_none()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(tr("任务看板")),
-            )
-            .child(chips)
+            .child(div().flex_1())
             .children((!updated.is_empty() && self.kanban.board_ready).then(|| {
                 quiet(crate::i18n::format_text!("更新于 {}", "Updated {}", updated)).flex_none()
             }))
@@ -327,6 +294,7 @@ impl Desktop {
         let color = column_color(&column.name);
         let selected = self.kanban.selected.clone();
         let name = column.name.clone();
+        let head_hover_bg = self.workspace_tint(0xf1f5f9, 0.72);
         div()
             .id(SharedString::from(format!("kanban-col-wrap-{}", column.name)))
             .w(px(238.))
@@ -334,10 +302,8 @@ impl Desktop {
             .flex_none()
             .flex()
             .flex_col()
-            .rounded(px(6.))
-            .border_1()
-            .border_color(rgb(LINE))
-            .bg(rgb(0xf8fafc))
+            .rounded(px(5.))
+            .bg(self.workspace_tint(0xf8fafc, 0.58))
             .child(
                 div()
                     .id(SharedString::from(format!("kanban-col-head-{}", column.name)))
@@ -349,7 +315,7 @@ impl Desktop {
                     .items_center()
                     .gap_2()
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0xf1f5f9)))
+                    .hover(move |style| style.bg(head_hover_bg))
                     .tooltip(|window, cx| {
                         gpui_component::tooltip::Tooltip::new(tr("折叠该列")).build(window, cx)
                     })
@@ -378,7 +344,7 @@ impl Desktop {
                     .overflow_y_scroll()
                     .flex()
                     .flex_col()
-                    .gap_2()
+                    .gap_1()
                     .p_2()
                     .children(column.tasks.iter().map(|task| {
                         self.kanban_card(
@@ -402,6 +368,7 @@ impl Desktop {
             .chars()
             .map(|ch| div().child(ch.to_string()))
             .collect::<Vec<_>>();
+        let col_hover_bg = self.workspace_tint(0xf1f5f9, 0.72);
         div()
             .id(SharedString::from(format!(
                 "kanban-col-collapsed-{}",
@@ -410,12 +377,10 @@ impl Desktop {
             .flex_none()
             .w(px(40.))
             .h_full()
-            .rounded(px(6.))
-            .border_1()
-            .border_color(rgb(LINE))
-            .bg(rgb(0xf8fafc))
+            .rounded(px(5.))
+            .bg(self.workspace_tint(0xf8fafc, 0.58))
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(0xf1f5f9)))
+            .hover(move |style| style.bg(col_hover_bg))
             .tooltip(|window, cx| {
                 gpui_component::tooltip::Tooltip::new(tr("展开该列")).build(window, cx)
             })
@@ -503,18 +468,19 @@ impl Desktop {
             ));
         }
         let summary = task.summary_preview(CARD_SUMMARY_CHARS);
+        let hover_bg = self.workspace_tint(super::sidebar_view::SIDEBAR_HOVER, 0.72);
+        let selected_bg = self.workspace_tint(SELECTED, 0.72);
         div()
             .id(SharedString::from(format!("kanban-card-{}", task.id)))
             .flex()
             .flex_col()
             .gap_1()
-            .p_2()
-            .rounded(px(5.))
-            .bg(rgb(SURFACE))
-            .border_1()
-            .border_color(rgb(if selected { ACCENT } else { 0xe3e8ef }))
+            .px_2()
+            .py_1()
+            .rounded(px(4.))
+            .when(selected, |card| card.bg(selected_bg))
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(0xf1f5fc)))
+            .hover(move |style| style.bg(if selected { selected_bg } else { hover_bg }))
             .child(
                 div()
                     .text_size(px(12.5))
@@ -556,7 +522,7 @@ impl Desktop {
             .flex_col()
             .border_l_1()
             .border_color(rgb(LINE))
-            .bg(rgb(SURFACE))
+            .bg(self.workspace_tint(SURFACE, 0.86))
             .child(
                 div()
                     .h(px(40.))
@@ -896,7 +862,7 @@ impl Desktop {
             .flex_col()
             .border_l_1()
             .border_color(rgb(LINE))
-            .bg(rgb(SURFACE))
+            .bg(self.workspace_tint(SURFACE, 0.86))
             .child(
                 div()
                     .h(px(40.))
@@ -1359,39 +1325,6 @@ fn kanban_button(
                 action(this, window, cx);
             }
         }))
-}
-
-fn kanban_chip(
-    label: impl Into<SharedString>,
-    selected: bool,
-    slug: Option<String>,
-    cx: &mut Context<Desktop>,
-) -> Stateful<Div> {
-    let text: SharedString = label.into();
-    let chip = div()
-        .id(SharedString::from(format!("kanban-board-chip-{text}")))
-        .flex_none()
-        .px_2()
-        .h(px(24.))
-        .flex()
-        .items_center()
-        .rounded(px(4.))
-        .text_size(px(11.5))
-        .cursor_pointer()
-        .when(selected, |chip| {
-            chip.bg(rgb(SELECTED))
-                .text_color(ink(ACCENT))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-        })
-        .when(!selected, |chip| chip.text_color(ink(SECONDARY)))
-        .hover(|style| style.bg(rgb(0xeff2f8)))
-        .child(text);
-    let Some(slug) = slug else {
-        return chip;
-    };
-    chip.on_click(cx.listener(move |this, _, _, cx| {
-        this.select_kanban_board(&slug, cx);
-    }))
 }
 
 /// 可选中的小胶囊（用于「初始列」「移动到」等）。
