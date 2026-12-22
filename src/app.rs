@@ -146,6 +146,10 @@ mod agent_config;
 mod cron_inbox;
 #[path = "cron_tasks.rs"]
 mod cron_tasks;
+#[path = "kanban_data.rs"]
+mod kanban_data;
+#[path = "kanban.rs"]
+mod kanban;
 #[path = "group_files.rs"]
 mod group_files;
 #[path = "stage.rs"]
@@ -339,6 +343,7 @@ pub struct Desktop {
     work_monitor: activity::WorkMonitor,
     reactions_unavailable: bool,
     cron: cron_tasks::CronTasks,
+    pub(super) kanban: kanban::Kanban,
     agents: agents::Agents,
     next: Option<usize>,
     profiles: Profiles,
@@ -598,6 +603,7 @@ impl Desktop {
             work_monitor: activity::WorkMonitor::default(),
             reactions_unavailable: false,
             cron: cron_tasks::CronTasks::default(),
+            kanban: kanban::Kanban::default(),
             agents: agents::Agents::default(),
             next: None,
             profiles: Profiles::default(),
@@ -733,6 +739,7 @@ impl Desktop {
         self.sidebar_list = view::SidebarList::default();
         self.work_monitor = activity::WorkMonitor::default();
         self.cron = cron_tasks::CronTasks::default();
+        self.reset_kanban();
         self.agents = agents::Agents::default();
         self.profiles = Profiles::default();
         self.projects = Default::default();

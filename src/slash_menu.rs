@@ -42,6 +42,7 @@ const LOCAL_COMMANDS: &[(&str, &str, &str)] = &[
     ("save", "保存当前会话", "会话"),
     ("stop", "停止当前回复", "会话"),
     ("agents", "查看当前会话的后台工作", "会话"),
+    ("kanban", "打开任务看板", "工具与技能"),
     ("model", "选择对话模型", "配置"),
     ("reasoning", "设置推理强度和思考显示", "配置"),
     ("settings", "打开设置", "配置"),
@@ -843,6 +844,7 @@ impl Desktop {
                 }
                 self.poll_work();
             }
+            "kanban" => self.open_kanban(window, cx),
             "version" => {
                 let text = crate::i18n::format_text!(
                     "Hermes 网关 {}",
@@ -2324,6 +2326,14 @@ mod catalog_tests {
         assert!(names.contains(&"compress"));
         assert!(!names.contains(&"logs"));
         assert!(!names.contains(&"mouse"));
+    }
+
+    #[test]
+    fn kanban_is_a_local_command_with_its_own_alias() {
+        assert!(is_local_command("kanban"));
+        assert_eq!(resolve_alias(None, "/kanban"), "kanban");
+        assert_eq!(resolve_alias(None, "kanban"), "kanban");
+        assert_eq!(remote_hint("kanban"), None);
     }
 }
 

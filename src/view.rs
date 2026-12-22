@@ -41,6 +41,8 @@ use super::{
 mod agents_view;
 #[path = "cron_view.rs"]
 mod cron_view;
+#[path = "kanban_view.rs"]
+mod kanban_view;
 #[path = "model_picker_view.rs"]
 mod model_picker_view;
 #[path = "profile_editor_view.rs"]
@@ -649,6 +651,8 @@ impl Render for Desktop {
                 "HermesLite HermesAgentsOpen"
             } else if self.cron.open {
                 "HermesLite HermesCronOpen"
+            } else if self.kanban.open {
+                "HermesLite HermesKanbanOpen"
             } else if self.review.open {
                 "HermesLite HermesReviewOpen"
             } else if self.files.open {
@@ -689,6 +693,11 @@ impl Render for Desktop {
             )
             .on_action(
                 cx.listener(|this, _: &crate::CloseCron, window, cx| this.close_cron(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::CloseKanban, window, cx| {
+                    this.dismiss_kanban(window, cx)
+                }),
             )
             .on_action(
                 cx.listener(|this, _: &crate::CloseAgents, window, cx| this.close_agents(window, cx)),
@@ -874,6 +883,7 @@ impl Render for Desktop {
                 .then(|| self.workspace_popup(window, cx))
                 .flatten(),
             self.cron_overlay(window, cx),
+            self.kanban_overlay(window, cx),
             self.agents_overlay(window, cx),
             self.profile_editor_overlay(window, cx),
         ];
