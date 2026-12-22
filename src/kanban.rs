@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 use crate::gateway::Gateway;
 use crate::i18n::text as tr;
+use crate::settings::ChatTab;
 
 use super::{
     Desktop,
@@ -175,15 +176,23 @@ async fn nudge_dispatch(gateway: &Gateway, slug: &str) {
 }
 
 impl Desktop {
-    pub(super) fn toggle_kanban(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.kanban.open {
-            self.close_kanban(window, cx);
-        } else {
-            self.open_kanban(window, cx);
-        }
+    pub(super) fn kanban_expanded(&self) -> bool {
+        self.workspace()
+            .is_some_and(|workspace| workspace.kanban_expanded)
     }
 
-    /// Esc：退出看板设置/新建看板 → 新建任务 → 编辑 → 任务详情 → 关闭看板。
+    /// 折叠/展开侧栏的「任务看板」菜单；展开时拉一次看板列表。
+    pub(super) fn toggle_kanban_sidebar(&mut self, cx: &mut Context<Self>) {
+        let expanded = !self.kanban_expanded();
+        self.workspace_mut().kanban_expanded = expanded;
+        self.persist(cx);
+        if expanded {
+            self.refresh_kanban_boards(cx);
+        }
+        cx.notify();
+    }
+
+    /// Esc：退出看板设置/新建看板 → 新建任务 → 编辑 → 任务详情；不动标签页本身。
     pub(super) fn dismiss_kanban(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.kanban.board_form.is_some() {
             self.close_kanban_board_form(window, cx);
@@ -194,7 +203,7 @@ impl Desktop {
         } else if self.kanban.selected.is_some() {
             self.close_kanban_task(window, cx);
         } else {
-            self.close_kanban(window, cx);
+            self.focus_kanban_root(window, cx);
         }
     }
 
@@ -203,23 +212,150 @@ impl Desktop {
         self.workspace_focus.focus(window, cx);
     }
 
+    /// 打开（或聚焦）某个看板自己的标签页。
+    pub(super) fn open_kanban_board(
+        &mut self,
+        slug: &str,
+        label: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.protect_file_edits(cx) {
+            return;
+        }
+        let profile = self.active_profile().to_owned();
+        let workspace = self.workspace_mut();
+        let existing = workspace
+            .tabs
+            .iter()
+            .find(|tab| tab.is_kanban() && tab.kanban_slug() == Some(slug))
+            .map(|tab| tab.id.clone());
+        let id = match existing {
+            Some(id) => id,
+            None => {
+                let tab = ChatTab::kanban(slug, label, &profile);
+                let id = tab.id.clone();
+                workspace.tabs.push(tab);
+                id
+            }
+        };
+        self.select_tab(&id, window, cx);
+    }
+
+    /// `/kanban`：打开当前看板的标签页。
     pub(super) fn open_kanban(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (slug, label) = self.kanban_default_board();
+        self.open_kanban_board(&slug, &label, window, cx);
+    }
+
+    fn kanban_default_board(&self) -> (String, String) {
+        if let Some(board) = self
+            .kanban
+            .boards
+            .iter()
+            .find(|board| board.is_current)
+            .or_else(|| self.kanban.boards.first())
+        {
+            return (board.slug.clone(), board.label());
+        }
+        if !self.kanban.slug.is_empty() {
+            return (self.kanban.slug.clone(), self.kanban.slug.clone());
+        }
+        ("default".to_owned(), "Default".to_owned())
+    }
+
+    /// 进入看板标签页（由 select_tab / 启动恢复调用）。
+    pub(super) fn enter_kanban_tab(
+        &mut self,
+        slug: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = !self.kanban.open || self.kanban.slug != slug;
+        if changed {
+            self.kanban.slug = slug;
+            self.kanban.board = None;
+            self.kanban.board_ready = false;
+            self.kanban.board_error = None;
+            self.kanban.board_loading = false;
+            self.clear_kanban_transient();
+        }
         self.kanban.open = true;
         self.workspace_focus.focus(window, cx);
-        self.refresh_kanban_all(cx);
+        if changed {
+            self.refresh_kanban_all(cx);
+        }
         self.start_kanban_poll(window, cx);
         cx.notify();
     }
 
-    pub(super) fn close_kanban(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.kanban.open {
-            return;
-        }
+    /// 离开看板标签页：停轮询、收起抽屉，保留看板列表与列折叠状态。
+    pub(super) fn leave_kanban_tab(&mut self) {
         self.kanban.open = false;
         self.kanban.poll = None;
         self.clear_kanban_transient();
-        self.workspace_focus.focus(window, cx);
-        cx.notify();
+    }
+
+    /// 网关上线后：看板标签在前台就刷新数据，侧栏展开就刷新看板列表。
+    pub(super) fn kanban_online(&mut self, cx: &mut Context<Self>) {
+        if self.kanban.open {
+            self.refresh_kanban_all(cx);
+        } else if self.kanban_expanded() {
+            self.refresh_kanban_boards(cx);
+        }
+    }
+
+    fn update_kanban_tab_meta(
+        &mut self,
+        slug: &str,
+        title: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let key = self.settings.workspace_key().to_owned();
+        let Some(active) = self.workspace().and_then(|ws| ws.active_tab.clone()) else {
+            return;
+        };
+        let mut changed = false;
+        if let Some(workspace) = self.settings.workspaces.get_mut(&key) {
+            if let Some(tab) = workspace
+                .tabs
+                .iter_mut()
+                .find(|tab| tab.id == active && tab.is_kanban())
+            {
+                if tab.board.as_deref() != Some(slug) || tab.title != title {
+                    tab.board = Some(slug.to_owned());
+                    tab.title = title.to_owned();
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.persist(cx);
+        }
+    }
+
+    fn sync_kanban_tab_titles(&mut self, boards: &[BoardSummary], cx: &mut Context<Self>) {
+        let key = self.settings.workspace_key().to_owned();
+        let Some(workspace) = self.settings.workspaces.get_mut(&key) else {
+            return;
+        };
+        let mut changed = false;
+        for tab in workspace.tabs.iter_mut().chain(workspace.closed_tabs.iter_mut()) {
+            let Some(slug) = tab.kanban_slug().map(str::to_owned) else {
+                continue;
+            };
+            let Some(board) = boards.iter().find(|board| board.slug == slug) else {
+                continue;
+            };
+            let label = board.label();
+            if tab.title != label {
+                tab.title = label;
+                changed = true;
+            }
+        }
+        if changed {
+            self.persist(cx);
+        }
     }
 
     fn clear_kanban_transient(&mut self) {
@@ -245,6 +381,14 @@ impl Desktop {
             return;
         }
         self.switch_kanban_board(slug, cx);
+        let label = self
+            .kanban
+            .boards
+            .iter()
+            .find(|board| board.slug == slug)
+            .map(BoardSummary::label)
+            .unwrap_or_else(|| slug.to_owned());
+        self.update_kanban_tab_meta(slug, &label, cx);
     }
 
     pub(super) fn kanban_column_collapsed(&self, name: &str, empty: bool) -> bool {
@@ -323,6 +467,7 @@ impl Desktop {
                                 this.kanban.slug = first.slug.clone();
                             }
                         }
+                        this.sync_kanban_tab_titles(&boards, cx);
                         this.kanban.boards = boards;
                         this.kanban.boards_ready = true;
                         this.kanban.boards_error = None;
@@ -1125,8 +1270,15 @@ impl Desktop {
                                 .filter(|slug| !slug.is_empty())
                                 .unwrap_or(&slug)
                                 .to_owned();
+                            let created_label = value["board"]["name"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|name| !name.is_empty())
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| created.clone());
                             this.kanban.board_form = None;
                             this.switch_kanban_board(&created, cx);
+                            this.update_kanban_tab_meta(&created, &created_label, cx);
                             this.refresh_kanban_boards(cx);
                             this.focus_kanban_root(window, cx);
                         }

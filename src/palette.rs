@@ -543,7 +543,17 @@ impl Desktop {
                 let (icon, suffix, secondary) = match entry {
                     Entry::Bookmark(mark) => (crate::icons::MODEL_STAR, tr("收藏"), mark.title.clone().into()),
                     Entry::Command(command, _) => (command.icon(), command.shortcut(), "".into()),
-                    Entry::Tab(tab) => (if tab.room_id().is_some() { crate::icons::DISCUSSION } else { crate::icons::DESKTOP }, if tab.is_draft() { tr("草稿") } else { "" }, "".into()),
+                    Entry::Tab(tab) => (
+                        if tab.is_kanban() {
+                            crate::icons::TASK_CHECK
+                        } else if tab.room_id().is_some() {
+                            crate::icons::DISCUSSION
+                        } else {
+                            crate::icons::DESKTOP
+                        },
+                        if tab.is_draft() { tr("草稿") } else { "" },
+                        "".into(),
+                    ),
                     Entry::Session(summary, snippet) => (crate::icons::DISCUSSION, if summary.archived { tr("已归档") } else { "" }, snippet.clone())
                 };
                 let current = matches!(entry, Entry::Tab(tab) if desktop.workspace().and_then(|workspace| workspace.active_tab.as_deref()) == Some(&tab.id));

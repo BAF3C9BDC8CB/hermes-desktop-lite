@@ -551,6 +551,9 @@ pub struct Workspace {
     pub session_title_colors:
         BTreeMap<String, BTreeMap<String, crate::session_colors::SessionTitleColor>>,
     pub cron_expanded: bool,
+    /// 侧栏「任务看板」折叠菜单是否展开。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub kanban_expanded: bool,
     /// The sidebar shows the Agents tab instead of Conversations.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub sidebar_agents: bool,
@@ -651,9 +654,13 @@ pub struct ChatTab {
     pub title: String,
     #[serde(default)]
     pub profile: String,
+    /// 看板标签当前显示的看板 slug（`id` 以 `kanban:` 开头时有效）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board: Option<String>,
 }
 
 const ROOM_TAB: &str = "room:";
+const KANBAN_TAB: &str = "kanban:";
 
 impl ChatTab {
     pub fn display_title(&self) -> &str {
@@ -672,6 +679,19 @@ impl ChatTab {
             session: None,
             title: name.to_owned(),
             profile: profile.to_owned(),
+            board: None,
+        }
+    }
+
+    /// A tab showing one Kanban board page.
+    pub fn kanban(slug: &str, title: &str, profile: &str) -> Self {
+        Self {
+            project: None,
+            id: format!("{KANBAN_TAB}{}", uuid::Uuid::new_v4()),
+            session: None,
+            title: title.to_owned(),
+            profile: profile.to_owned(),
+            board: Some(slug.to_owned()),
         }
     }
 
@@ -679,9 +699,19 @@ impl ChatTab {
         self.id.strip_prefix(ROOM_TAB).filter(|_| self.session.is_none())
     }
 
+    pub fn is_kanban(&self) -> bool {
+        self.session.is_none()
+            && self.room_id().is_none()
+            && self.id.starts_with(KANBAN_TAB)
+    }
+
+    pub fn kanban_slug(&self) -> Option<&str> {
+        self.is_kanban().then_some(self.board.as_deref()).flatten()
+    }
+
     /// A tab the composer can type a new chat into.
     pub fn is_draft(&self) -> bool {
-        self.session.is_none() && self.room_id().is_none()
+        self.session.is_none() && self.room_id().is_none() && !self.is_kanban()
     }
 
     pub fn draft() -> Self {
@@ -691,6 +721,7 @@ impl ChatTab {
             session: None,
             title: "新会话".into(),
             profile: String::new(),
+            board: None,
         }
     }
 }
@@ -721,7 +752,8 @@ impl Workspace {
     }
 
     pub fn remember_closed(&mut self, tab: ChatTab) {
-        if tab.session.is_some()
+        if tab.is_kanban()
+            || tab.session.is_some()
             || tab.room_id().is_some()
             || self.drafts.contains_key(&tab.id)
             || self.draft_files.contains_key(&tab.id)
@@ -1012,5 +1044,27 @@ mod appearance_tests {
         assert_eq!(restored.background().image_opacity(), 42);
         restored.theme = "pink".into();
         assert_eq!(restored.background().image_opacity(), 31);
+    }
+
+    #[test]
+    fn kanban_tabs_are_neither_drafts_nor_rooms_and_keep_their_board() {
+        let tab = ChatTab::kanban("love-prompts", "恋爱话术提示词工程", "default");
+        assert!(tab.is_kanban());
+        assert!(!tab.is_draft());
+        assert!(tab.room_id().is_none());
+        assert_eq!(tab.kanban_slug(), Some("love-prompts"));
+        assert_eq!(tab.display_title(), "恋爱话术提示词工程");
+        let saved = serde_json::to_string(&tab).unwrap();
+        let restored: ChatTab = serde_json::from_str(&saved).unwrap();
+        assert!(restored.is_kanban());
+        assert_eq!(restored.kanban_slug(), Some("love-prompts"));
+        assert_eq!(restored.title, "恋爱话术提示词工程");
+        // 旧配置里没有 board 字段的草稿/会话标签仍正常解析。
+        let draft = ChatTab::draft();
+        let mut legacy = serde_json::to_value(&draft).unwrap();
+        legacy.as_object_mut().unwrap().remove("board");
+        let legacy: ChatTab = serde_json::from_value(legacy).unwrap();
+        assert!(legacy.is_draft());
+        assert!(!legacy.is_kanban());
     }
 }
