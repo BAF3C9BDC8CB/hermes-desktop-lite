@@ -12,6 +12,7 @@ use crate::app::kanban_data::{
 };
 use crate::i18n::text as tr;
 use crate::theme::{ink, rgb};
+use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 
 use super::{
     ACCENT, CANVAS, DANGER, Desktop, INK, LINE, MUTED, SECONDARY, SELECTED, SURFACE, icon_button,
@@ -241,7 +242,11 @@ impl Desktop {
     }
 
     /// 看板标签页的整页内容（替代原来的覆盖层弹窗）。
-    pub(super) fn kanban_page(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(super) fn kanban_page(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         div()
             .id("kanban-page")
             .flex_1()
@@ -257,12 +262,12 @@ impl Desktop {
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
-                    .child(self.kanban_body(cx))
+                    .child(self.kanban_body(window, cx))
                     .children(self.kanban_drawer(cx)),
             )
     }
 
-    fn kanban_body(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn kanban_body(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let state = &self.kanban;
         if self.out.is_none() {
             return kanban_placeholder(tr("网关未连接")).into_any_element();
@@ -299,7 +304,7 @@ impl Desktop {
                 board
                     .columns
                     .iter()
-                    .map(|column| self.kanban_column(column, now, cx)),
+                    .map(|column| self.kanban_column(window, column, now, cx)),
             )
             .when(all_empty, |row| {
                 row.child(
@@ -317,6 +322,7 @@ impl Desktop {
 
     fn kanban_column(
         &self,
+        window: &mut Window,
         column: &Column,
         now: f64,
         cx: &mut Context<Self>,
@@ -329,8 +335,17 @@ impl Desktop {
         let selected = self.kanban.selected.clone();
         let name = column.name.clone();
         let head_hover_bg = self.workspace_tint(0xf1f5f9, 0.72);
+        let scroll_key = format!(
+            "kanban-column-scroll:{}:{}",
+            self.kanban.slug, column.name
+        );
+        let scroll = window
+            .use_keyed_state(scroll_key, cx, |_, _| gpui::ScrollHandle::new())
+            .read(cx)
+            .clone();
         div()
             .id(SharedString::from(format!("kanban-col-wrap-{}", column.name)))
+            .relative()
             .w(px(238.))
             .h_full()
             .flex_none()
@@ -376,6 +391,7 @@ impl Desktop {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&scroll)
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -388,6 +404,14 @@ impl Desktop {
                             cx,
                         )
                     })),
+            )
+            .child(
+                Scrollbar::vertical(&scroll)
+                    .id(SharedString::from(format!(
+                        "kanban-column-scrollbar-{}",
+                        column.name
+                    )))
+                    .mode(ScrollbarMode::Scrolling),
             )
     }
 
