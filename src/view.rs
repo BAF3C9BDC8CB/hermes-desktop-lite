@@ -563,27 +563,37 @@ impl Render for Desktop {
         });
         let settings = connecting.then(|| self.gateway_settings(window, cx));
         let showing_chat = !connecting;
-        let room = showing_chat.then(|| self.active_room()).flatten();
+        let kanban_tab = showing_chat && self.active_tab_is_kanban();
+        let room = (showing_chat && !kanban_tab)
+            .then(|| self.active_room())
+            .flatten();
         if let Some(room) = &room {
             self.ensure_room_composer(room, window, cx);
         }
         self.sync_screens(room.as_deref(), cx);
-        let chat_header = showing_chat
+        let chat_header = (showing_chat && !kanban_tab)
             .then(|| room.is_none().then(|| self.bot_chat_header(cx)).flatten())
             .flatten();
-        let content = showing_chat.then(|| match &room {
-            Some(room) => self.room_main(room, window, cx).into_any_element(),
-            None => self
-                .chat_transcript
-                .clone()
-                .cached(gpui::StyleRefinement::default().flex_1().min_h_0().min_w_0())
-                .into_any_element(),
+        let content = showing_chat.then(|| {
+            if kanban_tab {
+                self.kanban_page(cx).into_any_element()
+            } else {
+                match &room {
+                    Some(room) => self.room_main(room, window, cx).into_any_element(),
+                    None => self
+                        .chat_transcript
+                        .clone()
+                        .cached(gpui::StyleRefinement::default().flex_1().min_h_0().min_w_0())
+                        .into_any_element(),
+                }
+            }
         });
-        let composer = showing_chat.then(|| match &room {
+        let composer = (showing_chat && !kanban_tab).then(|| match &room {
             Some(room) => self.room_composer(room, window, cx),
             None => self.composer_panel(window, cx),
         });
-        let pet_layer = (showing_chat && !self.control_panel_open()).then(|| self.pane_pet.clone());
+        let pet_layer =
+            (showing_chat && !self.control_panel_open() && !kanban_tab).then(|| self.pane_pet.clone());
         #[cfg(windows)]
         let work_panel = match (self.control_status(cx), self.work_panel(window, cx)) {
             (Some(status), Some(panel)) => Some(div().flex_none().flex().flex_col().child(status).child(panel)),
@@ -871,7 +881,7 @@ impl Render for Desktop {
                     ),
             )
             .when(!self.control_panel_open(), |page| {
-                page.when(showing_chat, |page| page.children(self.terminal_pane(window, cx)))
+                page.when(showing_chat && !kanban_tab, |page| page.children(self.terminal_pane(window, cx)))
                     .child(
                         self.status_bar(cx)
                             .relative()
@@ -883,7 +893,6 @@ impl Render for Desktop {
                 .then(|| self.workspace_popup(window, cx))
                 .flatten(),
             self.cron_overlay(window, cx),
-            self.kanban_overlay(window, cx),
             self.agents_overlay(window, cx),
             self.profile_editor_overlay(window, cx),
         ];

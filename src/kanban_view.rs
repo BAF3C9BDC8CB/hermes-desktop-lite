@@ -7,29 +7,36 @@ use gpui::{AnyElement, Context, Div, IntoElement, SharedString, Stateful, Window
 
 use crate::app::kanban::{BoardForm, BoardFormMode, KanbanCreate, KanbanEdit};
 use crate::app::kanban_data::{
-    Column, Detail, Task, clock_label, column_color, elapsed_label, priority_label,
+    BoardSummary, Column, Detail, Task, clock_label, column_color, elapsed_label, priority_label,
     running_clock, status_label, truncate_chars,
 };
 use crate::i18n::text as tr;
-use crate::theme::{ink, rgb, rgba};
+use crate::theme::{ink, rgb};
 
 use super::{
     ACCENT, DANGER, Desktop, INK, LINE, MUTED, SECONDARY, SELECTED, SURFACE, icon_button, icons,
-    panel, primary, svg_symbol, text_area, text_field,
+    primary, svg_symbol, text_area, text_field,
 };
 
 const CARD_SUMMARY_CHARS: usize = 110;
 
 impl Desktop {
+    /// 侧栏底部「任务看板」折叠菜单：展开后列出所有看板，点击看板打开对应标签页。
     pub(super) fn kanban_sidebar(&self, cx: &mut Context<Self>) -> Div {
-        let open = self.kanban.open;
-        let running = self
+        let expanded = self.kanban_expanded();
+        let active_board = self
             .kanban
-            .board
-            .as_ref()
-            .and_then(|board| board.column("running"))
-            .map_or(0, |column| column.tasks.len());
-        div().flex_none().px_2().pt_1().pb_2().child(
+            .open
+            .then(|| self.kanban.slug.clone())
+            .filter(|slug| !slug.is_empty());
+        let running: u64 = self
+            .kanban
+            .boards
+            .iter()
+            .filter(|board| !board.archived)
+            .map(|board| board.counts.get("running").copied().unwrap_or(0))
+            .sum();
+        let mut section = div().flex_none().px_2().pt_1().pb_2().flex().flex_col().child(
             div()
                 .id("kanban-entry")
                 .flex()
@@ -42,7 +49,6 @@ impl Desktop {
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(ink(ACCENT))
                 .cursor_pointer()
-                .when(open, |row| row.bg(rgb(SELECTED)))
                 .hover(|style| style.bg(rgb(super::sidebar_view::SIDEBAR_HOVER)))
                 .child(svg_symbol(icons::TASK_CHECK, 13., ACCENT))
                 .child(div().flex_1().child(tr("任务看板")))
@@ -56,55 +62,115 @@ impl Desktop {
                         .text_color(ink(SURFACE))
                         .child(running.to_string())
                 }))
-                .on_click(cx.listener(|this, _, window, cx| this.toggle_kanban(window, cx))),
-        )
+                .child(svg_symbol(
+                    if expanded {
+                        icons::CHEVRON_DOWN
+                    } else {
+                        icons::CHEVRON_RIGHT
+                    },
+                    12.,
+                    MUTED,
+                ))
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_kanban_sidebar(cx))),
+        );
+        if !expanded {
+            return section;
+        }
+        let boards = self.kanban.boards.clone();
+        if boards.is_empty() {
+            let status = if self.out.is_none() {
+                tr("网关未连接")
+            } else if self.kanban.boards_loading || !self.kanban.boards_ready {
+                tr("正在读取任务看板…")
+            } else if self.kanban.boards_error.is_some() {
+                tr("看板列表读取失败")
+            } else {
+                tr("暂无看板")
+            };
+            return section.child(div().px_2().py_1().child(quiet(status)));
+        }
+        section = section.children(boards.iter().filter(|board| !board.archived).map(|board| {
+            self.kanban_board_row(
+                board,
+                active_board.as_deref() == Some(board.slug.as_str()),
+                cx,
+            )
+        }));
+        section
     }
 
-    pub(super) fn kanban_overlay(
+    fn kanban_board_row(
         &self,
-        window: &Window,
+        board: &BoardSummary,
+        active: bool,
         cx: &mut Context<Self>,
-    ) -> Option<Stateful<Div>> {
-        if !self.kanban.open {
-            return None;
-        }
-        let width = (window.viewport_size().width - px(40.)).min(px(1240.));
-        let height = (window.viewport_size().height - px(92.)).min(px(800.));
-        Some(
-            div()
-                .id("kanban-backdrop")
-                .absolute()
-                .left_0()
-                .right_0()
-                .top(px(34.))
-                .bottom(px(23.))
-                .occlude()
-                .bg(rgba(0x28374d3d))
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_click(cx.listener(|this, _, window, cx| this.close_kanban(window, cx)))
-                .child(
-                    panel()
-                        .id("kanban-overlay")
-                        .w(width)
-                        .h(height)
-                        .shadow_lg()
-                        .overflow_hidden()
-                        .flex()
-                        .flex_col()
-                        .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(self.kanban_header(cx))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_1()
-                                .min_h_0()
-                                .child(self.kanban_body(cx))
-                                .children(self.kanban_drawer(cx)),
-                        ),
-                ),
-        )
+    ) -> Stateful<Div> {
+        let slug = board.slug.clone();
+        let label = board.label();
+        let click_label = label.clone();
+        let running = board.counts.get("running").copied().unwrap_or(0);
+        let ready = board.counts.get("ready").copied().unwrap_or(0);
+        let total = board.total;
+        div()
+            .id(SharedString::from(format!("kanban-board-{}", board.slug)))
+            .flex()
+            .flex_none()
+            .h(px(27.))
+            .pl_4()
+            .pr_2()
+            .items_center()
+            .gap_2()
+            .rounded(px(4.))
+            .text_size(px(11.5))
+            .text_color(ink(if active { ACCENT } else { SECONDARY }))
+            .when(active, |row| row.bg(rgb(SELECTED)))
+            .hover(|style| style.bg(rgb(super::sidebar_view::SIDEBAR_HOVER)))
+            .cursor_pointer()
+            .child(div().flex_1().min_w_0().truncate().child(label))
+            .when(ready + running > 0, |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(10.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(ink(ACCENT))
+                        .child((ready + running).to_string()),
+                )
+            })
+            .when(ready + running == 0 && total > 0, |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(10.))
+                        .text_color(ink(MUTED))
+                        .child(total.to_string()),
+                )
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_kanban_board(&slug, &click_label, window, cx)
+            }))
+    }
+
+    /// 看板标签页的整页内容（替代原来的覆盖层弹窗）。
+    pub(super) fn kanban_page(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        div()
+            .id("kanban-page")
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .bg(rgb(0xfbfcfe))
+            .child(self.kanban_header(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .child(self.kanban_body(cx))
+                    .children(self.kanban_drawer(cx)),
+            )
     }
 
     fn kanban_header(&self, cx: &mut Context<Self>) -> Div {
@@ -191,11 +257,6 @@ impl Desktop {
             .child(
                 icon_button("reload-kanban", icons::REFRESH, tr("刷新任务看板")).on_click(
                     cx.listener(|this, _, _, cx| this.refresh_kanban_all(cx)),
-                ),
-            )
-            .child(
-                icon_button("close-kanban", icons::TAB_CLOSE, tr("关闭任务看板")).on_click(
-                    cx.listener(|this, _, window, cx| this.close_kanban(window, cx)),
                 ),
             )
     }

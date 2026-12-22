@@ -1799,6 +1799,8 @@ pub(super) fn translate(source: &str) -> &str {
         }
         "折叠该列" => "Collapse column",
         "展开该列" => "Expand column",
+        "看板列表读取失败" => "Could not load the board list",
+        "暂无看板" => "No boards yet",
         "运行日志" => "Worker log",
         "读取日志" => "Load log",
         "刷新日志" => "Refresh log",
