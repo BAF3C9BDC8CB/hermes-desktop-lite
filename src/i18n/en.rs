@@ -1789,6 +1789,34 @@ pub(super) fn translate(source: &str) -> &str {
         "正在处理…" => "Working…",
         "标题" => "Title",
         "优先级" => "Priority",
+        "名称" => "Name",
+        "标识" => "Slug",
+        "默认目录" => "Default directory",
+        "新建看板" => "New board",
+        "看板设置" => "Board settings",
+        "关闭看板设置" => "Close board settings",
+        "创建看板" => "Create board",
+        "看板标识" => "Board slug",
+        "看板名称" => "Board name",
+        "默认项目目录（可选）" => "Default project directory (optional)",
+        "请填写看板名称" => "Enter a board name",
+        "默认目录需要是绝对路径" => "Default directory must be an absolute path",
+        "看板标识需要是 1-64 位小写字母、数字、连字符或下划线，且不能以 - 或 _ 开头" => {
+            "A board slug must be 1-64 lowercase letters, digits, hyphens or underscores, and cannot start with - or _"
+        }
+        "归档看板" => "Archive board",
+        "确认归档" => "Confirm archive",
+        "看板会被归档而非清除，其任务和附件仍保留在磁盘上，可以恢复。" => {
+            "The board is archived, not erased — its tasks and attachments stay on disk and can be restored."
+        }
+        "运行日志" => "Worker log",
+        "读取日志" => "Load log",
+        "刷新日志" => "Refresh log",
+        "正在读取日志…" => "Loading log…",
+        "还没有运行日志（任务尚未执行过）" => "No worker log yet (the task has not run)",
+        "网关返回了无法解析的运行日志：{}" => "The gateway returned an unreadable worker log: {}",
+        "仅末尾 {} 字节 · {} 行" => "Tail {} bytes · {} lines",
+        "{} 字节 · {} 行" => "{} bytes · {} lines",
         _ => super::en_pet::translate(source),
     }
 }

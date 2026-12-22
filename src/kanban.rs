@@ -17,7 +17,7 @@ use crate::i18n::text as tr;
 
 use super::{
     Desktop,
-    kanban_data::{self, Board, BoardSummary, Detail},
+    kanban_data::{self, Board, BoardSummary, Detail, WorkerLog},
 };
 
 const POLL: Duration = Duration::from_secs(8);
@@ -45,6 +45,35 @@ pub(crate) struct KanbanEdit {
     pub busy: bool,
 }
 
+/// 看板管理表单（新建看板 / 看板设置），显示在右侧抽屉。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BoardFormMode {
+    Create,
+    Edit,
+}
+
+pub(crate) struct BoardForm {
+    pub mode: BoardFormMode,
+    /// 编辑模式下的看板 slug（不可改）；新建模式下为 `None`。
+    pub slug: Option<String>,
+    pub slug_input: Entity<InputState>,
+    pub name: Entity<InputState>,
+    pub description: Entity<InputState>,
+    pub workdir: Entity<InputState>,
+    pub error: Option<SharedString>,
+    pub busy: bool,
+    pub confirm_archive: bool,
+}
+
+/// 任务 worker 日志的加载状态。
+#[allow(private_interfaces)]
+pub(crate) struct TaskLog {
+    pub task_id: String,
+    pub loading: bool,
+    pub data: Option<WorkerLog>,
+    pub error: Option<SharedString>,
+}
+
 #[derive(Default)]
 #[allow(private_interfaces)]
 pub(crate) struct Kanban {
@@ -68,6 +97,8 @@ pub(crate) struct Kanban {
     pub refreshed_at: Option<f64>,
     pub create: Option<KanbanCreate>,
     pub edit: Option<KanbanEdit>,
+    pub board_form: Option<BoardForm>,
+    pub log: Option<TaskLog>,
     pub comment: Option<Entity<TextareaState>>,
     pub comment_busy: bool,
     pub action_busy: bool,
@@ -149,18 +180,24 @@ impl Desktop {
         }
     }
 
-    /// Esc：先退出编辑/新建，再收起任务详情抽屉，最后收起看板。
+    /// Esc：退出看板设置/新建看板 → 新建任务 → 编辑 → 任务详情 → 关闭看板。
     pub(super) fn dismiss_kanban(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.kanban.create.is_some() {
-            self.kanban.create = None;
-            cx.notify();
+        if self.kanban.board_form.is_some() {
+            self.close_kanban_board_form(window, cx);
+        } else if self.kanban.create.is_some() {
+            self.close_kanban_create(window, cx);
         } else if self.kanban.edit.is_some() {
-            self.close_kanban_edit(cx);
+            self.close_kanban_edit(window, cx);
         } else if self.kanban.selected.is_some() {
-            self.close_kanban_task(cx);
+            self.close_kanban_task(window, cx);
         } else {
             self.close_kanban(window, cx);
         }
+    }
+
+    /// 关闭抽屉后把键盘焦点还给看板根节点，否则 Esc 键绑定会失效。
+    fn focus_kanban_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.workspace_focus.focus(window, cx);
     }
 
     pub(super) fn open_kanban(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -190,6 +227,8 @@ impl Desktop {
         self.kanban.detail_error = None;
         self.kanban.create = None;
         self.kanban.edit = None;
+        self.kanban.board_form = None;
+        self.kanban.log = None;
         self.kanban.comment = None;
         self.kanban.comment_busy = false;
         self.kanban.action_busy = false;
@@ -202,6 +241,10 @@ impl Desktop {
         if self.kanban.slug == slug {
             return;
         }
+        self.switch_kanban_board(slug, cx);
+    }
+
+    fn switch_kanban_board(&mut self, slug: &str, cx: &mut Context<Self>) {
         self.kanban.slug = slug.to_owned();
         self.kanban.board = None;
         self.kanban.board_ready = false;
@@ -331,6 +374,8 @@ impl Desktop {
         self.kanban.detail_ready = false;
         self.kanban.detail_error = None;
         self.kanban.edit = None;
+        self.kanban.board_form = None;
+        self.kanban.log = None;
         self.kanban.action_error = None;
         self.kanban.confirm_delete = false;
         self.kanban.comment = Some(cx.new(|cx| {
@@ -339,20 +384,23 @@ impl Desktop {
                 .placeholder(tr("写评论…"))
         }));
         self.refresh_kanban_detail(cx);
+        self.focus_kanban_root(window, cx);
         cx.notify();
     }
 
-    pub(super) fn close_kanban_task(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn close_kanban_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.kanban.selected = None;
         self.kanban.detail = None;
         self.kanban.detail_ready = false;
         self.kanban.detail_loading = false;
         self.kanban.detail_error = None;
         self.kanban.edit = None;
+        self.kanban.log = None;
         self.kanban.comment = None;
         self.kanban.comment_busy = false;
         self.kanban.action_error = None;
         self.kanban.confirm_delete = false;
+        self.focus_kanban_root(window, cx);
         cx.notify();
     }
 
@@ -489,6 +537,7 @@ impl Desktop {
 
     pub(super) fn open_kanban_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.kanban.edit = None;
+        self.kanban.board_form = None;
         self.kanban.action_error = None;
         self.kanban.action_busy = false;
         self.kanban.confirm_delete = false;
@@ -510,8 +559,9 @@ impl Desktop {
         cx.notify();
     }
 
-    pub(super) fn close_kanban_create(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn close_kanban_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.kanban.create = None;
+        self.focus_kanban_root(window, cx);
         cx.notify();
     }
 
@@ -584,6 +634,7 @@ impl Desktop {
                             this.kanban.create = None;
                             this.refresh_kanban_boards(cx);
                             this.refresh_kanban_board(cx);
+                            this.focus_kanban_root(window, cx);
                             return;
                         };
                         if target != status {
@@ -649,6 +700,7 @@ impl Desktop {
         let task = &detail.task;
         let id = task.id.clone();
         self.kanban.action_error = None;
+        self.kanban.board_form = None;
         self.kanban.confirm_delete = false;
         let edit = KanbanEdit {
             id: id.clone(),
@@ -678,8 +730,9 @@ impl Desktop {
         cx.notify();
     }
 
-    pub(super) fn close_kanban_edit(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn close_kanban_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.kanban.edit = None;
+        self.focus_kanban_root(window, cx);
         cx.notify();
     }
 
@@ -732,7 +785,7 @@ impl Desktop {
             Some(payload),
             true,
             cx,
-            move |this, _, result, cx| {
+            move |this, window, result, cx| {
                 match result {
                     Ok(_) => {
                         this.kanban.edit = None;
@@ -740,6 +793,7 @@ impl Desktop {
                         this.refresh_kanban_detail(cx);
                         this.refresh_kanban_boards(cx);
                         this.refresh_kanban_board(cx);
+                        this.focus_kanban_root(window, cx);
                     }
                     Err(error) => {
                         if let Some(edit) = &mut this.kanban.edit {
@@ -832,14 +886,14 @@ impl Desktop {
             None,
             true,
             cx,
-            move |this, _, result, cx| {
+            move |this, window, result, cx| {
                 this.kanban.action_busy = false;
                 if this.kanban.selected.as_deref() != Some(id.as_str()) {
                     return;
                 }
                 match result {
                     Ok(_) => {
-                        this.close_kanban_task(cx);
+                        this.close_kanban_task(window, cx);
                         this.kanban.notice = Some(tr("已删除任务").into());
                         this.refresh_kanban_boards(cx);
                         this.refresh_kanban_board(cx);
@@ -895,5 +949,330 @@ impl Desktop {
                 }
             },
         );
+    }
+
+    // ── 看板管理 ──────────────────────────────────────────────────────────────
+
+    pub(super) fn open_kanban_board_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.kanban.create = None;
+        self.kanban.edit = None;
+        self.kanban.action_error = None;
+        self.kanban.confirm_delete = false;
+        self.kanban.notice = None;
+        let form = BoardForm {
+            mode: BoardFormMode::Create,
+            slug: None,
+            slug_input: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(tr("看板标识"))
+            }),
+            name: cx.new(|cx| InputState::new(window, cx).placeholder(tr("看板名称"))),
+            description: cx
+                .new(|cx| InputState::new(window, cx).placeholder(tr("描述（可选）"))),
+            workdir: cx
+                .new(|cx| InputState::new(window, cx).placeholder(tr("默认项目目录（可选）"))),
+            error: None,
+            busy: false,
+            confirm_archive: false,
+        };
+        form.name.focus_handle(cx).focus(window, cx);
+        self.kanban.board_form = Some(form);
+        cx.notify();
+    }
+
+    pub(super) fn open_kanban_board_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self.kanban.slug.clone();
+        let summary = self
+            .kanban
+            .boards
+            .iter()
+            .find(|board| {
+                board.slug == active || (active.is_empty() && board.is_current)
+            })
+            .cloned();
+        let Some(slug) = summary
+            .as_ref()
+            .map(|board| board.slug.clone())
+            .filter(|slug| !slug.is_empty())
+            .or_else(|| (!active.is_empty()).then(|| active.clone()))
+        else {
+            return;
+        };
+        let name = summary
+            .as_ref()
+            .and_then(|board| board.name.clone())
+            .unwrap_or_default();
+        let description = summary
+            .as_ref()
+            .and_then(|board| board.description.clone())
+            .unwrap_or_default();
+        let workdir = summary
+            .as_ref()
+            .and_then(|board| board.default_workdir.clone())
+            .unwrap_or_default();
+        self.kanban.create = None;
+        self.kanban.edit = None;
+        self.kanban.action_error = None;
+        self.kanban.confirm_delete = false;
+        self.kanban.notice = None;
+        let form = BoardForm {
+            mode: BoardFormMode::Edit,
+            slug: Some(slug.clone()),
+            slug_input: cx.new(|cx| {
+                InputState::new(window, cx).default_value(slug.clone())
+            }),
+            name: cx.new(|cx| InputState::new(window, cx).default_value(name)),
+            description: cx.new(|cx| InputState::new(window, cx).default_value(description)),
+            workdir: cx.new(|cx| InputState::new(window, cx).default_value(workdir)),
+            error: None,
+            busy: false,
+            confirm_archive: false,
+        };
+        form.name.focus_handle(cx).focus(window, cx);
+        self.kanban.board_form = Some(form);
+        cx.notify();
+    }
+
+    pub(super) fn close_kanban_board_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.kanban.board_form = None;
+        self.focus_kanban_root(window, cx);
+        cx.notify();
+    }
+
+    fn set_board_form_error(&mut self, message: &str, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.kanban.board_form {
+            form.error = Some(message.to_owned().into());
+        }
+        cx.notify();
+    }
+
+    pub(super) fn save_kanban_board_form(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = &self.kanban.board_form else {
+            return;
+        };
+        if form.busy {
+            return;
+        }
+        let mode = form.mode;
+        let name = form.name.read(cx).value().trim().to_owned();
+        let slug_input = form.slug_input.read(cx).value().trim().to_owned();
+        let description = form.description.read(cx).value().trim().to_owned();
+        let workdir = form.workdir.read(cx).value().trim().to_owned();
+        let slug = match mode {
+            BoardFormMode::Create => match kanban_data::parse_board_slug(&slug_input) {
+                Ok(slug) => slug,
+                Err(error) => {
+                    self.set_board_form_error(&error, cx);
+                    return;
+                }
+            },
+            BoardFormMode::Edit => form.slug.clone().unwrap_or_default(),
+        };
+        if slug.is_empty() {
+            return;
+        }
+        if name.is_empty() {
+            self.set_board_form_error(tr("请填写看板名称"), cx);
+            return;
+        }
+        if !workdir.is_empty() && !workdir.starts_with('/') {
+            self.set_board_form_error(tr("默认目录需要是绝对路径"), cx);
+            return;
+        }
+        if let Some(form) = &mut self.kanban.board_form {
+            form.busy = true;
+            form.error = None;
+        }
+        match mode {
+            BoardFormMode::Create => {
+                let mut payload = json!({ "slug": slug, "name": name });
+                if !description.is_empty() {
+                    payload["description"] = json!(description);
+                }
+                if !workdir.is_empty() {
+                    payload["default_workdir"] = json!(workdir);
+                }
+                self.kanban_write(
+                    Method::POST,
+                    kanban_data::boards_path(),
+                    Some(payload),
+                    false,
+                    cx,
+                    move |this, window, result, cx| match result {
+                        Ok(value) => {
+                            let created = value["board"]["slug"]
+                                .as_str()
+                                .filter(|slug| !slug.is_empty())
+                                .unwrap_or(&slug)
+                                .to_owned();
+                            this.kanban.board_form = None;
+                            this.switch_kanban_board(&created, cx);
+                            this.refresh_kanban_boards(cx);
+                            this.focus_kanban_root(window, cx);
+                        }
+                        Err(error) => {
+                            if let Some(form) = &mut this.kanban.board_form {
+                                form.busy = false;
+                                form.error = Some(error.to_string().into());
+                            }
+                        }
+                    },
+                );
+            }
+            BoardFormMode::Edit => {
+                let payload = json!({
+                    "name": name,
+                    "description": description,
+                    "default_workdir": workdir,
+                });
+                let path = kanban_data::board_meta_path(&slug);
+                self.kanban_write(
+                    Method::PATCH,
+                    path,
+                    Some(payload),
+                    false,
+                    cx,
+                    move |this, window, result, cx| match result {
+                        Ok(_) => {
+                            this.kanban.board_form = None;
+                            this.kanban.notice = Some(tr("已保存").into());
+                            this.refresh_kanban_boards(cx);
+                            this.refresh_kanban_board(cx);
+                            this.focus_kanban_root(window, cx);
+                        }
+                        Err(error) => {
+                            if let Some(form) = &mut this.kanban.board_form {
+                                form.busy = false;
+                                form.error = Some(error.to_string().into());
+                            }
+                        }
+                    },
+                );
+            }
+        }
+    }
+
+    pub(super) fn ask_archive_kanban_board(&mut self, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.kanban.board_form {
+            form.confirm_archive = true;
+            form.error = None;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn cancel_archive_kanban_board(&mut self, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.kanban.board_form {
+            form.confirm_archive = false;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn archive_kanban_board(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = &self.kanban.board_form else {
+            return;
+        };
+        if form.busy {
+            return;
+        }
+        let Some(slug) = form
+            .slug
+            .clone()
+            .filter(|slug| !slug.is_empty() && slug != "default")
+        else {
+            return;
+        };
+        if let Some(form) = &mut self.kanban.board_form {
+            form.busy = true;
+            form.error = None;
+            form.confirm_archive = false;
+        }
+        let path = kanban_data::board_meta_path(&slug);
+        self.kanban_write(
+            Method::DELETE,
+            path,
+            None,
+            false,
+            cx,
+            move |this, window, result, cx| match result {
+                Ok(_) => {
+                    this.kanban.board_form = None;
+                    this.kanban.slug = String::new();
+                    this.kanban.board = None;
+                    this.kanban.board_ready = false;
+                    this.kanban.board_error = None;
+                    this.kanban.board_loading = false;
+                    this.clear_kanban_transient();
+                    this.refresh_kanban_boards(cx);
+                    this.refresh_kanban_board(cx);
+                    this.focus_kanban_root(window, cx);
+                    cx.notify();
+                }
+                Err(error) => {
+                    if let Some(form) = &mut this.kanban.board_form {
+                        form.busy = false;
+                        form.error = Some(error.to_string().into());
+                    }
+                }
+            },
+        );
+    }
+
+    // ── 运行日志 ──────────────────────────────────────────────────────────────
+
+    pub(super) fn load_kanban_log(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.kanban.selected.clone() else {
+            return;
+        };
+        if self
+            .kanban
+            .log
+            .as_ref()
+            .is_some_and(|log| log.loading && log.task_id == id)
+        {
+            return;
+        }
+        let Some(gateway) = self.gateway.clone().filter(|_| self.out.is_some()) else {
+            return;
+        };
+        self.kanban.log = Some(TaskLog {
+            task_id: id.clone(),
+            loading: true,
+            data: None,
+            error: None,
+        });
+        let identity = self.kanban.identity.clone();
+        let slug = self.kanban.slug.clone();
+        let path = kanban_data::log_path(&id);
+        let task = self.runtime.spawn(async move {
+            let mut params = board_params(&slug);
+            params.push(("tail", "16384".to_owned()));
+            let value = kanban_request(&gateway, Method::GET, &path, &params, None).await?;
+            kanban_data::parse_log(&value)
+        });
+        cx.spawn(async move |view, cx| {
+            let result = task.await.map_err(anyhow::Error::from).and_then(|result| result);
+            let _ = view.update(cx, |this, cx| {
+                if !Arc::ptr_eq(&this.kanban.identity, &identity)
+                    || this.kanban.selected.as_deref() != Some(id.as_str())
+                {
+                    return;
+                }
+                this.kanban.log = Some(match result {
+                    Ok(log) => TaskLog {
+                        task_id: id,
+                        loading: false,
+                        data: Some(log),
+                        error: None,
+                    },
+                    Err(error) => TaskLog {
+                        task_id: id,
+                        loading: false,
+                        data: None,
+                        error: Some(error.to_string().into()),
+                    },
+                });
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }

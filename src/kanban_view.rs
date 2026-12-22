@@ -5,7 +5,7 @@
 
 use gpui::{AnyElement, Context, Div, IntoElement, SharedString, Stateful, Window, div, prelude::*, px};
 
-use crate::app::kanban::{KanbanCreate, KanbanEdit};
+use crate::app::kanban::{BoardForm, BoardFormMode, KanbanCreate, KanbanEdit};
 use crate::app::kanban_data::{
     Column, Detail, Task, clock_label, column_color, elapsed_label, priority_label,
     running_clock, status_label, truncate_chars,
@@ -159,6 +159,24 @@ impl Desktop {
             .children((!updated.is_empty() && self.kanban.board_ready).then(|| {
                 quiet(crate::i18n::format_text!("更新于 {}", "Updated {}", updated)).flex_none()
             }))
+            .child(
+                icon_button("kanban-board-settings", icons::SETTINGS, tr("看板设置")).on_click(
+                    cx.listener(|this, _, window, cx| {
+                        if this.out.is_some() {
+                            this.open_kanban_board_edit(window, cx);
+                        }
+                    }),
+                ),
+            )
+            .child(
+                icon_button("kanban-new-board", icons::PLUS, tr("新建看板")).on_click(
+                    cx.listener(|this, _, window, cx| {
+                        if this.out.is_some() {
+                            this.open_kanban_board_create(window, cx);
+                        }
+                    }),
+                ),
+            )
             .child(
                 primary("kanban-new-task", tr("新建任务"), available)
                     .h(px(26.))
@@ -358,8 +376,11 @@ impl Desktop {
             }))
     }
 
-    /// 右侧抽屉：新建表单 > 编辑表单 > 任务详情。
+    /// 右侧抽屉：看板管理 > 新建任务 > 编辑任务 > 任务详情。
     fn kanban_drawer(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if let Some(form) = &self.kanban.board_form {
+            return Some(self.kanban_board_form_drawer(form, cx));
+        }
         if let Some(create) = &self.kanban.create {
             return Some(self.kanban_create_drawer(create, cx));
         }
@@ -458,7 +479,7 @@ impl Desktop {
                 "kanban-create-cancel",
                 tr("取消"),
                 !busy,
-                |this, _, cx| this.close_kanban_create(cx),
+                |this, window, cx| this.close_kanban_create(window, cx),
                 cx,
             ))
             .child(
@@ -476,7 +497,7 @@ impl Desktop {
         self.kanban_drawer_frame(
             tr("新建任务"),
             icon_button("close-kanban-create", icons::TAB_CLOSE, tr("关闭新建任务"))
-                .on_click(cx.listener(|this, _, _, cx| this.close_kanban_create(cx))),
+                .on_click(cx.listener(|this, _, window, cx| this.close_kanban_create(window, cx))),
             div().flex().flex_col().flex_1().min_h_0().child(body).child(footer),
         )
     }
@@ -521,7 +542,7 @@ impl Desktop {
                 "kanban-edit-cancel",
                 tr("取消"),
                 !busy,
-                |this, _, cx| this.close_kanban_edit(cx),
+                |this, window, cx| this.close_kanban_edit(window, cx),
                 cx,
             ))
             .child(
@@ -539,7 +560,152 @@ impl Desktop {
         self.kanban_drawer_frame(
             tr("编辑任务"),
             icon_button("close-kanban-edit", icons::TAB_CLOSE, tr("关闭编辑"))
-                .on_click(cx.listener(|this, _, _, cx| this.close_kanban_edit(cx))),
+                .on_click(cx.listener(|this, _, window, cx| this.close_kanban_edit(window, cx))),
+            div().flex().flex_col().flex_1().min_h_0().child(body).child(footer),
+        )
+    }
+
+    fn kanban_board_form_drawer(&self, form: &BoardForm, cx: &mut Context<Self>) -> Div {
+        let busy = form.busy;
+        let creating = form.mode == BoardFormMode::Create;
+        let mut body = div()
+            .id("kanban-board-form-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(kanban_field(
+                tr("名称"),
+                text_field(&form.name).disabled(busy),
+            ));
+        if creating {
+            body = body.child(kanban_field(
+                tr("标识"),
+                text_field(&form.slug_input).disabled(busy),
+            ));
+        } else {
+            body = body.child(kanban_field(
+                tr("标识"),
+                quiet(form.slug.clone().unwrap_or_default()).text_size(px(12.)),
+            ));
+        }
+        body = body
+            .child(kanban_field(
+                tr("描述"),
+                text_field(&form.description).disabled(busy),
+            ))
+            .child(kanban_field(
+                tr("默认目录"),
+                text_field(&form.workdir).disabled(busy),
+            ))
+            .children(form.error.clone().map(kanban_error));
+        if !creating
+            && form
+                .slug
+                .as_deref()
+                .is_some_and(|slug| !slug.is_empty() && slug != "default")
+        {
+            let mut archive_row = div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap_2()
+                .child(kanban_button(
+                    "kanban-archive-board",
+                    tr("归档看板"),
+                    !busy,
+                    |this, _, cx| this.ask_archive_kanban_board(cx),
+                    cx,
+                ));
+            if form.confirm_archive {
+                archive_row = archive_row
+                    .child(kanban_button(
+                        "kanban-archive-confirm",
+                        tr("确认归档"),
+                        !busy,
+                        |this, _, cx| this.archive_kanban_board(cx),
+                        cx,
+                    ))
+                    .child(kanban_button(
+                        "kanban-archive-cancel",
+                        tr("取消"),
+                        !busy,
+                        |this, _, cx| this.cancel_archive_kanban_board(cx),
+                        cx,
+                    ));
+            }
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(rgb(LINE))
+                    .child(label_caption(tr("归档看板")))
+                    .child(quiet(tr(
+                        "看板会被归档而非清除，其任务和附件仍保留在磁盘上，可以恢复。",
+                    )))
+                    .child(archive_row),
+            );
+        }
+        let footer = div()
+            .flex_none()
+            .flex()
+            .justify_end()
+            .gap_2()
+            .p_2()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .child(kanban_button(
+                "kanban-board-cancel",
+                tr("取消"),
+                !busy,
+                |this, window, cx| this.close_kanban_board_form(window, cx),
+                cx,
+            ))
+            .child(
+                primary(
+                    "kanban-board-submit",
+                    if creating {
+                        if busy {
+                            tr("正在创建…")
+                        } else {
+                            tr("创建看板")
+                        }
+                    } else if busy {
+                        tr("正在保存…")
+                    } else {
+                        tr("保存")
+                    },
+                    !busy,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if !this
+                        .kanban
+                        .board_form
+                        .as_ref()
+                        .is_some_and(|form| form.busy)
+                    {
+                        this.save_kanban_board_form(cx);
+                    }
+                })),
+            );
+        self.kanban_drawer_frame(
+            if creating {
+                tr("新建看板")
+            } else {
+                tr("看板设置")
+            },
+            icon_button(
+                "close-kanban-board-form",
+                icons::TAB_CLOSE,
+                tr("关闭看板设置"),
+            )
+            .on_click(cx.listener(|this, _, window, cx| this.close_kanban_board_form(window, cx))),
             div().flex().flex_col().flex_1().min_h_0().child(body).child(footer),
         )
     }
@@ -595,7 +761,7 @@ impl Desktop {
                     )
                     .child(
                         icon_button("close-kanban-task", icons::TAB_CLOSE, tr("关闭任务详情"))
-                            .on_click(cx.listener(|this, _, _, cx| this.close_kanban_task(cx))),
+                            .on_click(cx.listener(|this, _, window, cx| this.close_kanban_task(window, cx))),
                     ),
             )
             .child(body);
@@ -869,6 +1035,7 @@ impl Desktop {
             }
             body = body.child(kanban_section(tr("运行记录"), runs));
         }
+        body = body.child(self.kanban_log_section(&task.id, cx));
         if !detail.comments.is_empty() {
             let mut comments = div().flex().flex_col().gap_2();
             for comment in &detail.comments {
@@ -910,6 +1077,113 @@ impl Desktop {
             body = body.child(kanban_meta(tr("已运行"), elapsed));
         }
         body
+    }
+
+    /// 详情抽屉里的「运行日志」区：按需加载 worker 的 stdout/stderr 尾部。
+    fn kanban_log_section(&self, task_id: &str, cx: &mut Context<Self>) -> Div {
+        let (loading, error, data) = match self
+            .kanban
+            .log
+            .as_ref()
+            .filter(|log| log.task_id == task_id)
+        {
+            Some(log) => (log.loading, log.error.clone(), log.data.clone()),
+            None => (false, None, None),
+        };
+        let mut section = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .pt_2()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(ink(MUTED))
+                            .child(tr("运行日志")),
+                    )
+                    .child(div().flex_1())
+                    .child(kanban_button(
+                        "kanban-load-log",
+                        if data.is_some() {
+                            tr("刷新日志")
+                        } else {
+                            tr("读取日志")
+                        },
+                        !loading,
+                        |this, _, cx| this.load_kanban_log(cx),
+                        cx,
+                    )),
+            );
+        if loading {
+            section = section.child(quiet(tr("正在读取日志…")));
+        } else if let Some(error) = error {
+            section = section.child(kanban_error(error));
+        } else if let Some(data) = data {
+            if !data.exists || data.content.trim().is_empty() {
+                section = section.child(quiet(tr("还没有运行日志（任务尚未执行过）")));
+            } else {
+                let total_lines = data.content.lines().count();
+                let lines: Vec<String> = data
+                    .content
+                    .lines()
+                    .skip(total_lines.saturating_sub(400))
+                    .map(|line| {
+                        if line.is_empty() {
+                            " ".to_owned()
+                        } else {
+                            line.to_owned()
+                        }
+                    })
+                    .collect();
+                let meta = if data.truncated {
+                    crate::i18n::format_text!(
+                        "仅末尾 {} 字节 · {} 行",
+                        "Tail {} bytes · {} lines",
+                        data.size_bytes,
+                        total_lines
+                    )
+                } else {
+                    crate::i18n::format_text!(
+                        "{} 字节 · {} 行",
+                        "{} bytes · {} lines",
+                        data.size_bytes,
+                        total_lines
+                    )
+                };
+                section = section.child(quiet(meta)).child(
+                    div()
+                        .id("kanban-log-box")
+                        .h(px(180.))
+                        .min_w_0()
+                        .overflow_y_scroll()
+                        .overflow_x_scroll()
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .bg(rgb(0xf7f9fc))
+                        .p_2()
+                        .flex()
+                        .flex_col()
+                        .font_family(crate::theme::code_family())
+                        .text_size(px(10.5))
+                        .line_height(px(14.))
+                        .text_color(ink(SECONDARY))
+                        .children(lines.into_iter().map(|line| {
+                            div().whitespace_nowrap().child(line)
+                        })),
+                );
+            }
+        }
+        section
     }
 }
 
