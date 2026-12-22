@@ -11,8 +11,9 @@ use crate::app::kanban_data::{
     running_clock, status_label, truncate_chars,
 };
 use crate::i18n::text as tr;
-use crate::theme::{ink, rgb};
+use crate::theme::{ink, rgb, rgba};
 use gpui_component::scroll::{Scrollbar, ScrollbarMode};
+use gpui_component::text::TextView;
 
 use super::{
     ACCENT, CANVAS, DANGER, Desktop, INK, LINE, MUTED, SECONDARY, SELECTED, SURFACE, icon_button,
@@ -256,6 +257,7 @@ impl Desktop {
             .flex_col()
             // 与普通聊天页一致：有壁纸时主区域透明、透出后方图片；无壁纸时铺画布色。
             .when(!self.has_workspace_background(), |page| page.bg(rgb(CANVAS)))
+            .relative()
             .child(
                 div()
                     .flex()
@@ -265,6 +267,7 @@ impl Desktop {
                     .child(self.kanban_body(window, cx))
                     .children(self.kanban_drawer(cx)),
             )
+            .children(self.kanban_detail_modal(window, cx))
     }
 
     fn kanban_body(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -557,7 +560,7 @@ impl Desktop {
             }))
     }
 
-    /// 右侧抽屉：看板管理 > 新建任务 > 编辑任务 > 任务详情。
+    /// 右侧抽屉：看板管理 > 新建任务 > 编辑任务。卡片详情改为弹框（`kanban_detail_modal`）。
     fn kanban_drawer(&self, cx: &mut Context<Self>) -> Option<Div> {
         if let Some(form) = &self.kanban.board_form {
             return Some(self.kanban_board_form_drawer(form, cx));
@@ -565,13 +568,8 @@ impl Desktop {
         if let Some(create) = &self.kanban.create {
             return Some(self.kanban_create_drawer(create, cx));
         }
-        if self.kanban.selected.is_none() {
-            return None;
-        }
-        if let Some(edit) = &self.kanban.edit {
-            return Some(self.kanban_edit_drawer(edit, cx));
-        }
-        Some(self.kanban_detail(cx))
+        let edit = self.kanban.edit.as_ref()?;
+        Some(self.kanban_edit_drawer(edit, cx))
     }
 
     fn kanban_drawer_frame(&self, title: &'static str, close: Stateful<Div>, body: Div) -> Div {
@@ -891,16 +889,32 @@ impl Desktop {
         )
     }
 
-    fn kanban_detail(&self, cx: &mut Context<Self>) -> Div {
+    /// 卡片详情弹框：居中浮层，点遮罩或 Esc 关闭。描述在下方默认折叠，评论与结果优先。
+    fn kanban_detail_modal(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        if self.kanban.board_form.is_some()
+            || self.kanban.create.is_some()
+            || self.kanban.edit.is_some()
+        {
+            return None;
+        }
+        self.kanban.selected.as_ref()?;
+        let viewport = window.viewport_size();
+        let width = (viewport.width - px(48.)).min(px(720.)).max(px(300.));
+        let height = (viewport.height - px(96.)).max(px(260.));
         let mut body = div()
             .id("kanban-detail-scroll")
             .flex_1()
             .min_h_0()
+            .min_w_0()
             .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_2()
-            .p_3();
+            .p_4();
         if let Some(notice) = self.kanban.notice.clone() {
             body = body.child(kanban_notice(notice));
         }
@@ -911,21 +925,26 @@ impl Desktop {
             body = body.child(kanban_error(error));
         }
         if let Some(detail) = &self.kanban.detail {
-            body = self.kanban_detail_sections(body, detail, cx);
+            body = self.kanban_detail_sections(body, detail, window, cx);
         } else if self.kanban.detail_loading || !self.kanban.detail_ready {
             body = body.child(quiet(tr("正在读取任务详情…")));
         }
-        let mut drawer = div()
-            .w(px(380.))
-            .flex_none()
+        let mut panel = div()
+            .id("kanban-detail-modal")
+            .w(width)
+            .h(height)
             .flex()
             .flex_col()
-            .border_l_1()
+            .rounded(px(10.))
+            .border_1()
             .border_color(rgb(LINE))
-            .bg(self.workspace_tint(SURFACE, 0.86))
+            .bg(self.workspace_tint(SURFACE, 0.97))
+            .shadow_lg()
+            .overflow_hidden()
+            .on_click(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
-                    .h(px(40.))
+                    .h(px(38.))
                     .px_3()
                     .flex_none()
                     .flex()
@@ -942,13 +961,15 @@ impl Desktop {
                     )
                     .child(
                         icon_button("close-kanban-task", icons::TAB_CLOSE, tr("关闭任务详情"))
-                            .on_click(cx.listener(|this, _, window, cx| this.close_kanban_task(window, cx))),
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_kanban_task(window, cx)
+                            })),
                     ),
             )
             .child(body);
         if let Some(comment) = &self.kanban.comment {
             let busy = self.kanban.comment_busy;
-            drawer = drawer.child(
+            panel = panel.child(
                 div()
                     .flex_none()
                     .border_t_1()
@@ -978,7 +999,22 @@ impl Desktop {
                     ),
             );
         }
-        drawer
+        Some(
+            div()
+                .id("kanban-detail-backdrop")
+                .absolute()
+                .left_0()
+                .right_0()
+                .top_0()
+                .bottom_0()
+                .occlude()
+                .bg(rgba(0x0f172a59))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(cx.listener(|this, _, window, cx| this.close_kanban_task(window, cx)))
+                .child(panel),
+        )
     }
 
     /// 详情抽屉顶部操作区：编辑/删除 + 移动到其它列。
@@ -1061,6 +1097,7 @@ impl Desktop {
         &self,
         mut body: Stateful<Div>,
         detail: &Detail,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let task = &detail.task;
@@ -1137,34 +1174,63 @@ impl Desktop {
                     .as_deref()
                     .filter(|name| !name.is_empty())
                     .map(|name| kanban_meta(tr("分支"), name.to_owned())),
-            )
-            .children(
-                task.body
-                    .as_deref()
-                    .filter(|text| !text.trim().is_empty())
-                    .map(|text| {
-                        kanban_section(tr("描述"), div().child(kanban_prose(text.to_owned())))
-                    }),
-            )
-            .children(
-                task.latest_summary
-                    .as_deref()
-                    .filter(|text| !text.trim().is_empty())
-                    .map(|text| {
-                        kanban_section(
-                            tr("最近进展"),
-                            div().child(kanban_prose(text.to_owned())),
-                        )
-                    }),
-            )
-            .children(
-                task.result
-                    .as_deref()
-                    .filter(|text| !text.trim().is_empty())
-                    .map(|text| {
-                        kanban_section(tr("结果"), div().child(kanban_prose(text.to_owned())))
-                    }),
             );
+        // 先放结果与评论：这两块是卡片详情里最常看的内容。
+        body = body.children(
+            task.result
+                .as_deref()
+                .filter(|text| !text.trim().is_empty())
+                .map(|text| {
+                    kanban_section(
+                        tr("结果"),
+                        div().child(kanban_markdown(
+                            SharedString::from(format!("kanban-result-{}", task.id)),
+                            text,
+                            window,
+                        )),
+                    )
+                }),
+        );
+        if !detail.comments.is_empty() {
+            let mut comments = div().flex().flex_col().gap_2();
+            for (index, comment) in detail.comments.iter().enumerate() {
+                comments = comments.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(quiet(comment.author.clone()))
+                                .child(quiet(clock_label(Some(comment.created_at)))),
+                        )
+                        .child(kanban_markdown(
+                            SharedString::from(format!("kanban-comment-{}-{index}", task.id)),
+                            &comment.body,
+                            window,
+                        )),
+                );
+            }
+            body = body.child(kanban_section(tr("评论"), comments));
+        }
+        body = body.children(
+            task.latest_summary
+                .as_deref()
+                .filter(|text| !text.trim().is_empty())
+                .map(|text| {
+                    kanban_section(
+                        tr("最近进展"),
+                        div().child(kanban_markdown(
+                            SharedString::from(format!("kanban-progress-{}", task.id)),
+                            text,
+                            window,
+                        )),
+                    )
+                }),
+        );
         if let Some(error) = task
             .last_failure_error
             .as_deref()
@@ -1175,19 +1241,9 @@ impl Desktop {
                 div().child(kanban_error(error.to_owned())),
             ));
         }
-        if !detail.links.parents.is_empty() || !detail.links.children.is_empty() {
-            let mut links = div().flex().flex_col().gap_1();
-            for parent in &detail.links.parents {
-                links = links.child(kanban_meta(tr("上级"), detail.link_title(parent)));
-            }
-            for child in &detail.links.children {
-                links = links.child(kanban_meta(tr("下级"), detail.link_title(child)));
-            }
-            body = body.child(kanban_section(tr("依赖关系"), links));
-        }
         if !detail.runs.is_empty() {
             let mut runs = div().flex().flex_col().gap_1();
-            for run in detail.runs.iter().take(5) {
+            for (index, run) in detail.runs.iter().take(5).enumerate() {
                 let mut row = div().flex().flex_col().gap(px(2.)).child(
                     div()
                         .flex()
@@ -1207,7 +1263,11 @@ impl Desktop {
                     .as_deref()
                     .filter(|text| !text.trim().is_empty())
                 {
-                    row = row.child(kanban_prose(truncate_chars(summary, 400)));
+                    row = row.child(kanban_markdown(
+                        SharedString::from(format!("kanban-run-{}-{index}", task.id)),
+                        &truncate_chars(summary, 400),
+                        window,
+                    ));
                 }
                 if let Some(error) = run.error.as_deref().filter(|text| !text.trim().is_empty()) {
                     row = row.child(kanban_error(error.to_owned()));
@@ -1216,28 +1276,17 @@ impl Desktop {
             }
             body = body.child(kanban_section(tr("运行记录"), runs));
         }
-        body = body.child(self.kanban_log_section(&task.id, cx));
-        if !detail.comments.is_empty() {
-            let mut comments = div().flex().flex_col().gap_2();
-            for comment in &detail.comments {
-                comments = comments.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(quiet(comment.author.clone()))
-                                .child(quiet(clock_label(Some(comment.created_at)))),
-                        )
-                        .child(kanban_prose(comment.body.clone())),
-                );
+        if !detail.links.parents.is_empty() || !detail.links.children.is_empty() {
+            let mut links = div().flex().flex_col().gap_1();
+            for parent in &detail.links.parents {
+                links = links.child(kanban_meta(tr("上级"), detail.link_title(parent)));
             }
-            body = body.child(kanban_section(tr("评论"), comments));
+            for child in &detail.links.children {
+                links = links.child(kanban_meta(tr("下级"), detail.link_title(child)));
+            }
+            body = body.child(kanban_section(tr("依赖关系"), links));
         }
+        body = body.child(self.kanban_log_section(&task.id, cx));
         if !detail.events.is_empty() {
             let mut events = div().flex().flex_col().gap_1();
             for event in detail.events.iter().rev().take(10) {
@@ -1257,7 +1306,59 @@ impl Desktop {
         {
             body = body.child(kanban_meta(tr("已运行"), elapsed));
         }
+        body = body.children(
+            task.body
+                .as_deref()
+                .filter(|text| !text.trim().is_empty())
+                .map(|text| self.kanban_description_section(&task.id, text, window, cx)),
+        );
         body
+    }
+
+    /// 描述区：默认折叠（多为 AI 自动生成的任务说明），点标题行展开后按 Markdown 渲染。
+    fn kanban_description_section(
+        &self,
+        task_id: &str,
+        text: &str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let open = self.kanban.detail_body_open;
+        let section = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .pt_2()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .child(
+                div()
+                    .id(SharedString::from(format!("kanban-description-{task_id}")))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(11.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(ink(MUTED))
+                            .child(tr("描述")),
+                    )
+                    .child(quiet(if open { tr("收起") } else { tr("展开") }))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_kanban_description(cx))),
+            );
+        if open {
+            section.child(kanban_markdown(
+                SharedString::from(format!("kanban-body-{task_id}")),
+                text,
+                window,
+            ))
+        } else {
+            section.child(quiet(kanban_prose_preview(text, 72)))
+        }
     }
 
     /// 详情抽屉里的「运行日志」区：按需加载 worker 的 stdout/stderr 尾部。
@@ -1479,12 +1580,24 @@ fn kanban_section(title: &'static str, content: Div) -> Div {
         .child(content)
 }
 
-fn kanban_prose(text: String) -> Div {
-    div()
-        .text_size(px(12.))
-        .line_height(px(17.))
-        .text_color(ink(SECONDARY))
-        .child(text)
+/// 看板里的说明性文本（结果 / 评论 / 描述 / 进展）按 Markdown 渲染，
+/// 与聊天消息共用同一套 `TextView` 样式、表格与代码块处理。
+fn kanban_markdown(id: SharedString, text: &str, window: &Window) -> AnyElement {
+    let source: SharedString = super::chat_markdown::render_prose_fences(text)
+        .into_owned()
+        .into();
+    super::styled_markdown(TextView::markdown(id, source), false, px(12.5), window)
+}
+
+/// 折叠态描述只显示首行摘要，避免整段 AI 生成的说明占满弹框。
+fn kanban_prose_preview(text: &str, limit: usize) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    let line = line.trim_start_matches(['#', '>', '-', '*', ' ', '\t']);
+    truncate_chars(line, limit)
 }
 
 fn quiet(text: impl Into<SharedString>) -> Div {

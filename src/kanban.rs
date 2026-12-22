@@ -95,6 +95,8 @@ pub(crate) struct Kanban {
     pub detail_ready: bool,
     pub detail_loading: bool,
     pub detail_error: Option<SharedString>,
+    /// 详情弹框里是否展开任务描述；默认折叠，描述多为 AI 自动生成。
+    pub detail_body_open: bool,
     /// 最近一次看板数据到达的时间（本地秒）。
     pub refreshed_at: Option<f64>,
     pub create: Option<KanbanCreate>,
@@ -543,6 +545,7 @@ impl Desktop {
         self.kanban.log = None;
         self.kanban.action_error = None;
         self.kanban.confirm_delete = false;
+        self.kanban.detail_body_open = false;
         self.kanban.comment = Some(cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 4)
@@ -565,7 +568,14 @@ impl Desktop {
         self.kanban.comment_busy = false;
         self.kanban.action_error = None;
         self.kanban.confirm_delete = false;
+        self.kanban.detail_body_open = false;
         self.focus_kanban_root(window, cx);
+        cx.notify();
+    }
+
+    /// 展开/收起详情弹框里的任务描述。
+    pub(super) fn toggle_kanban_description(&mut self, cx: &mut Context<Self>) {
+        self.kanban.detail_body_open = !self.kanban.detail_body_open;
         cx.notify();
     }
 
