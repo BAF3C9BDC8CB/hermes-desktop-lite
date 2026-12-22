@@ -24,7 +24,6 @@ impl Desktop {
     /// 侧栏底部「任务看板」折叠菜单：展开后列出所有看板，点击看板打开对应标签页。
     pub(super) fn kanban_sidebar(&self, cx: &mut Context<Self>) -> Div {
         let expanded = self.kanban_expanded();
-        let available = self.out.is_some();
         let active_board = self
             .kanban
             .open
@@ -62,30 +61,6 @@ impl Desktop {
                         .line_height(px(15.))
                         .text_color(ink(SURFACE))
                         .child(running.to_string())
-                }))
-                .children((active_board.is_some() && available).then(|| {
-                    div()
-                        .id("kanban-entry-settings")
-                        .size(px(20.))
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(4.))
-                        .text_color(ink(MUTED))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(rgb(SELECTED)).text_color(ink(INK)))
-                        .tooltip(|window, cx| {
-                            gpui_component::tooltip::Tooltip::new(tr("看板设置")).build(window, cx)
-                        })
-                        .child(svg_symbol(icons::SETTINGS, 12., MUTED))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            cx.stop_propagation();
-                            if this.out.is_some() {
-                                this.ensure_kanban_tab_open(window, cx);
-                                this.open_kanban_board_edit(window, cx);
-                            }
-                        }))
                 }))
                 .child(
                     div()
@@ -159,6 +134,8 @@ impl Desktop {
         let click_label = label.clone();
         let add_slug = board.slug.clone();
         let add_label = label.clone();
+        let settings_slug = board.slug.clone();
+        let settings_label = label.clone();
         let running = board.counts.get("running").copied().unwrap_or(0);
         let ready = board.counts.get("ready").copied().unwrap_or(0);
         let total = board.total;
@@ -197,6 +174,39 @@ impl Desktop {
                         .child(total.to_string()),
                 )
             })
+            .child(
+                div()
+                    .id(SharedString::from(format!(
+                        "kanban-board-settings-{}",
+                        board.slug
+                    )))
+                    .size(px(19.))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.))
+                    .text_color(ink(MUTED))
+                    .hover(|style| style.bg(rgb(SELECTED)).text_color(ink(INK)))
+                    .tooltip(|window, cx| {
+                        gpui_component::tooltip::Tooltip::new(tr("看板设置")).build(window, cx)
+                    })
+                    .child(svg_symbol(icons::SETTINGS, 11., MUTED))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        if this.out.is_some() {
+                            this.open_kanban_board(
+                                &settings_slug,
+                                &settings_label,
+                                window,
+                                cx,
+                            );
+                            if this.kanban.open && this.kanban.slug == settings_slug {
+                                this.open_kanban_board_edit(&settings_slug, window, cx);
+                            }
+                        }
+                    })),
+            )
             .child(
                 div()
                     .id(SharedString::from(format!(
