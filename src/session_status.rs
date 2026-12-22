@@ -427,68 +427,6 @@ impl Desktop {
         )
     }
 
-    /// Slim always-visible context meter above the composer (page bottom): label, percentage
-    /// and a 3px bar, sharing [`context_indicator`]'s accounting and warning colour.
-    pub(super) fn context_usage_bar(&self) -> Option<AnyElement> {
-        let session = self.sessions.get(self.selected.as_ref()?)?;
-        let usage = session.context?;
-        if usage.maximum == 0 {
-            return None;
-        }
-        let percent = (100. * usage.used as f64 / usage.maximum as f64).clamp(0., 100.);
-        let amount = format!("{} / {}", tokens(usage.used), tokens(usage.maximum));
-        let estimated = if usage.estimated { tr("（估算）") } else { "" };
-        let label = crate::i18n::format_text!(
-            "上下文占用 {amount} · {percent:.0}%{estimated}",
-            "Context usage {amount} · {percent:.0}%{estimated}"
-        );
-        let color = if percent >= 85. { 0xb17635 } else { crate::style::ACCENT };
-        let mut row = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .text_size(px(11.))
-            .text_color(ink(MUTED))
-            .child(div().flex().items_center().gap_1().child(label.clone()));
-        if let Some(hit) = usage.cache_hit {
-            row = row.child(
-                div()
-                    .flex_none()
-                    .child(crate::i18n::format_text!("缓存命中 {hit:.0}%", "Cache hit {hit:.0}%")),
-            );
-        }
-        Some(
-            div()
-                .id("context-usage-bar")
-                .flex_none()
-                .w_full()
-                .px_3()
-                .pt_1()
-                .flex()
-                .flex_col()
-                .gap(px(3.))
-                .aria_label(label)
-                .child(row)
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(3.))
-                        .rounded_full()
-                        .overflow_hidden()
-                        .bg(ink(MUTED).alpha(0.18))
-                        .child(
-                            div()
-                                .h_full()
-                                .rounded_full()
-                                .bg(rgb(color))
-                                .w(gpui::relative((percent / 100.) as f32)),
-                        ),
-                )
-                .into_any_element(),
-        )
-    }
-
     fn cache_deadline(&self) -> Option<i64> {
         self.sessions.get(self.selected.as_ref()?)?.cache_warm_until
     }
