@@ -39,6 +39,46 @@ pub(super) fn dispatch_path() -> String {
     format!("{API}/dispatch")
 }
 
+pub(super) fn board_meta_path(slug: &str) -> String {
+    format!("{API}/boards/{}", crate::encode_path(slug))
+}
+
+pub(super) fn log_path(id: &str) -> String {
+    format!("{API}/tasks/{}/log", crate::encode_path(id))
+}
+
+/// `GET /tasks/{id}/log` 的响应：worker 的 stdout/stderr 尾部。
+#[derive(Clone, Debug, Default, Deserialize)]
+pub(super) struct WorkerLog {
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub exists: bool,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// 看板标识（slug）：1-64 位小写字母/数字/`-`/`_`，不能以 `-` 或 `_` 开头。
+pub(super) fn parse_board_slug(text: &str) -> Result<String, String> {
+    let slug = text.trim().to_ascii_lowercase();
+    let valid = !slug.is_empty()
+        && slug.len() <= 64
+        && slug
+            .starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && slug
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
+    if valid {
+        Ok(slug)
+    } else {
+        Err(tr("看板标识需要是 1-64 位小写字母、数字、连字符或下划线，且不能以 - 或 _ 开头").to_owned())
+    }
+}
+
 /// 详情抽屉里可移动到的列（不含 `running`，后端拒绝直接设置）。
 /// 与 `PATCH /tasks/{id}` 的 status 动词一致；`archived` 走归档。
 pub(super) const ACTION_STATUSES: [&str; 8] = [
@@ -461,6 +501,16 @@ pub(super) fn parse_detail(value: &Value) -> Result<Detail, anyhow::Error> {
     })
 }
 
+pub(super) fn parse_log(value: &Value) -> Result<WorkerLog, anyhow::Error> {
+    serde_json::from_value(value.clone()).map_err(|error| {
+        anyhow::anyhow!(crate::i18n::format_text!(
+            "网关返回了无法解析的运行日志：{}",
+            "The gateway returned an unreadable worker log: {}",
+            error
+        ))
+    })
+}
+
 /// 任务优先级（0 或无值不展示；与官方桌面端一致：琥珀色向上箭头 + 数字）。
 pub(super) fn priority_label(priority: Option<i64>) -> Option<String> {
     priority
@@ -684,5 +734,30 @@ mod tests {
         assert!(tasks_path().ends_with("/tasks"));
         assert!(comments_path("t_1").ends_with("/tasks/t_1/comments"));
         assert!(dispatch_path().ends_with("/dispatch"));
+    }
+
+    #[test]
+    fn board_slugs_and_worker_logs_parse() {
+        assert_eq!(parse_board_slug("  My-Board_2 "), Ok("my-board_2".into()));
+        assert_eq!(parse_board_slug("a"), Ok("a".into()));
+        assert!(parse_board_slug("").is_err());
+        assert!(parse_board_slug("-bad").is_err());
+        assert!(parse_board_slug("_bad").is_err());
+        assert!(parse_board_slug("has space").is_err());
+        assert!(parse_board_slug("中文").is_err());
+        assert!(parse_board_slug(&"a".repeat(65)).is_err());
+        assert_eq!(parse_board_slug(&"a".repeat(64)).unwrap().len(), 64);
+        assert!(board_meta_path("love-prompts").ends_with("/boards/love-prompts"));
+        assert!(log_path("t_1").ends_with("/tasks/t_1/log"));
+        let log = parse_log(&serde_json::json!({
+            "task_id": "t_1", "path": "/tmp/t_1.log", "exists": true,
+            "size_bytes": 2048, "content": "line1\nline2", "truncated": true
+        }))
+        .unwrap();
+        assert!(log.exists);
+        assert_eq!(log.size_bytes, 2048);
+        assert!(log.truncated);
+        assert_eq!(log.content, "line1\nline2");
+        assert!(parse_log(&serde_json::json!({"content": 5})).is_err());
     }
 }
