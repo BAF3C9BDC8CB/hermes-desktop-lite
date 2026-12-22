@@ -26,6 +26,56 @@ pub(super) fn task_path(id: &str) -> String {
     format!("{API}/tasks/{}", crate::encode_path(id))
 }
 
+pub(super) fn tasks_path() -> String {
+    format!("{API}/tasks")
+}
+
+pub(super) fn comments_path(id: &str) -> String {
+    format!("{API}/tasks/{}/comments", crate::encode_path(id))
+}
+
+/// 触发一次调度器（与官方桌面端在写操作后 nudge 的行为一致）。
+pub(super) fn dispatch_path() -> String {
+    format!("{API}/dispatch")
+}
+
+/// 详情抽屉里可移动到的列（不含 `running`，后端拒绝直接设置）。
+/// 与 `PATCH /tasks/{id}` 的 status 动词一致；`archived` 走归档。
+pub(super) const ACTION_STATUSES: [&str; 8] = [
+    "triage",
+    "todo",
+    "scheduled",
+    "ready",
+    "blocked",
+    "review",
+    "done",
+    "archived",
+];
+
+/// 新建任务可选的初始列：分诊（triage 标志）、待办、就绪。
+pub(super) const CREATE_TARGETS: [&str; 3] = ["triage", "todo", "ready"];
+
+/// 状态的中文名：`archived` 不在 `COLUMNS`（列顺序表）里，单独映射到「归档」。
+pub(super) fn status_label(name: &str) -> &str {
+    if name == "archived" {
+        tr("归档")
+    } else {
+        column_label(name)
+    }
+}
+
+/// 解析优先级输入（空 → 0；必须是 ≥ 0 的整数）。
+pub(super) fn parse_priority(text: &str) -> Result<i64, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(0);
+    }
+    text.parse::<i64>()
+        .ok()
+        .filter(|value| *value >= 0)
+        .ok_or_else(|| tr("优先级需要是非负整数").to_owned())
+}
+
 /// 看板的列顺序与中文名（与插件 `BOARD_COLUMNS` 一致；归档视图另算）。
 pub(super) const COLUMNS: [(&str, &str); 8] = [
     ("triage", "分诊"),
@@ -618,5 +668,21 @@ mod tests {
     fn parse_errors_name_the_problem() {
         assert!(parse_board(&serde_json::json!({"columns": "not-a-list"})).is_err());
         assert!(parse_detail(&serde_json::json!({"task": 5})).is_err());
+    }
+
+    #[test]
+    fn priority_input_and_status_labels() {
+        assert_eq!(parse_priority(""), Ok(0));
+        assert_eq!(parse_priority("  "), Ok(0));
+        assert_eq!(parse_priority(" 12 "), Ok(12));
+        assert_eq!(parse_priority("0"), Ok(0));
+        assert!(parse_priority("-1").is_err());
+        assert!(parse_priority("high").is_err());
+        assert_eq!(status_label("archived"), tr("归档"));
+        assert_eq!(status_label("ready"), tr("就绪"));
+        assert_eq!(status_label("unknown"), "unknown");
+        assert!(tasks_path().ends_with("/tasks"));
+        assert!(comments_path("t_1").ends_with("/tasks/t_1/comments"));
+        assert!(dispatch_path().ends_with("/dispatch"));
     }
 }
