@@ -242,6 +242,20 @@ impl Desktop {
         self.select_tab(&id, window, cx);
     }
 
+    /// 侧栏的看板操作（新建看板/看板设置）如果在聊天页触发，先切回当前看板标签页，
+    /// 让看板抽屉有地方渲染。
+    pub(super) fn ensure_kanban_tab_open(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.kanban.open {
+            return;
+        }
+        let (slug, label) = self.kanban_default_board();
+        self.open_kanban_board(&slug, &label, window, cx);
+    }
+
     /// `/kanban`：打开当前看板的标签页。
     pub(super) fn open_kanban(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (slug, label) = self.kanban_default_board();

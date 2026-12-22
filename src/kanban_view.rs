@@ -24,6 +24,7 @@ impl Desktop {
     /// 侧栏底部「任务看板」折叠菜单：展开后列出所有看板，点击看板打开对应标签页。
     pub(super) fn kanban_sidebar(&self, cx: &mut Context<Self>) -> Div {
         let expanded = self.kanban_expanded();
+        let available = self.out.is_some();
         let active_board = self
             .kanban
             .open
@@ -62,6 +63,54 @@ impl Desktop {
                         .text_color(ink(SURFACE))
                         .child(running.to_string())
                 }))
+                .children((active_board.is_some() && available).then(|| {
+                    div()
+                        .id("kanban-entry-settings")
+                        .size(px(20.))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .text_color(ink(MUTED))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(SELECTED)).text_color(ink(INK)))
+                        .tooltip(|window, cx| {
+                            gpui_component::tooltip::Tooltip::new(tr("看板设置")).build(window, cx)
+                        })
+                        .child(svg_symbol(icons::SETTINGS, 12., MUTED))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            if this.out.is_some() {
+                                this.ensure_kanban_tab_open(window, cx);
+                                this.open_kanban_board_edit(window, cx);
+                            }
+                        }))
+                }))
+                .child(
+                    div()
+                        .id("kanban-entry-new-board")
+                        .size(px(20.))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .text_color(ink(MUTED))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(SELECTED)).text_color(ink(INK)))
+                        .tooltip(|window, cx| {
+                            gpui_component::tooltip::Tooltip::new(tr("新建看板")).build(window, cx)
+                        })
+                        .child(svg_symbol(icons::PLUS, 12., MUTED))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            if this.out.is_some() {
+                                this.ensure_kanban_tab_open(window, cx);
+                                this.open_kanban_board_create(window, cx);
+                            }
+                        })),
+                )
                 .child(svg_symbol(
                     if expanded {
                         icons::CHEVRON_DOWN
@@ -108,6 +157,8 @@ impl Desktop {
         let slug = board.slug.clone();
         let label = board.label();
         let click_label = label.clone();
+        let add_slug = board.slug.clone();
+        let add_label = label.clone();
         let running = board.counts.get("running").copied().unwrap_or(0);
         let ready = board.counts.get("ready").copied().unwrap_or(0);
         let total = board.total;
@@ -146,6 +197,34 @@ impl Desktop {
                         .child(total.to_string()),
                 )
             })
+            .child(
+                div()
+                    .id(SharedString::from(format!(
+                        "kanban-board-add-task-{}",
+                        board.slug
+                    )))
+                    .size(px(19.))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.))
+                    .text_color(ink(MUTED))
+                    .hover(|style| style.bg(rgb(SELECTED)).text_color(ink(INK)))
+                    .tooltip(|window, cx| {
+                        gpui_component::tooltip::Tooltip::new(tr("新建任务")).build(window, cx)
+                    })
+                    .child(svg_symbol(icons::PLUS, 11., MUTED))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        if this.out.is_some() {
+                            this.open_kanban_board(&add_slug, &add_label, window, cx);
+                            if this.kanban.open && this.kanban.slug == add_slug {
+                                this.open_kanban_create(window, cx);
+                            }
+                        }
+                    })),
+            )
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_kanban_board(&slug, &click_label, window, cx)
             }))
@@ -162,7 +241,6 @@ impl Desktop {
             .flex_col()
             // 与普通聊天页一致：有壁纸时主区域透明、透出后方图片；无壁纸时铺画布色。
             .when(!self.has_workspace_background(), |page| page.bg(rgb(CANVAS)))
-            .child(self.kanban_header(cx))
             .child(
                 div()
                     .flex()
@@ -171,60 +249,6 @@ impl Desktop {
                     .min_w_0()
                     .child(self.kanban_body(cx))
                     .children(self.kanban_drawer(cx)),
-            )
-    }
-
-    fn kanban_header(&self, cx: &mut Context<Self>) -> Div {
-        let available = self.out.is_some();
-        let updated = self
-            .kanban
-            .refreshed_at
-            .map(|at| clock_label(Some(at)))
-            .unwrap_or_default();
-        div()
-            .h(px(38.))
-            .px_3()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(div().flex_1())
-            .children((!updated.is_empty() && self.kanban.board_ready).then(|| {
-                quiet(crate::i18n::format_text!("更新于 {}", "Updated {}", updated)).flex_none()
-            }))
-            .child(
-                icon_button("kanban-board-settings", icons::SETTINGS, tr("看板设置")).on_click(
-                    cx.listener(|this, _, window, cx| {
-                        if this.out.is_some() {
-                            this.open_kanban_board_edit(window, cx);
-                        }
-                    }),
-                ),
-            )
-            .child(
-                icon_button("kanban-new-board", icons::PLUS, tr("新建看板")).on_click(
-                    cx.listener(|this, _, window, cx| {
-                        if this.out.is_some() {
-                            this.open_kanban_board_create(window, cx);
-                        }
-                    }),
-                ),
-            )
-            .child(
-                primary("kanban-new-task", tr("新建任务"), available)
-                    .h(px(26.))
-                    .text_size(px(11.5))
-                    .when(!available, |button| button.opacity(0.55))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if this.out.is_some() {
-                            this.open_kanban_create(window, cx);
-                        }
-                    })),
-            )
-            .child(
-                icon_button("reload-kanban", icons::REFRESH, tr("刷新任务看板")).on_click(
-                    cx.listener(|this, _, _, cx| this.refresh_kanban_all(cx)),
-                ),
             )
     }
 
@@ -344,7 +368,7 @@ impl Desktop {
                     .overflow_y_scroll()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap_2()
                     .p_2()
                     .children(column.tasks.iter().map(|task| {
                         self.kanban_card(
@@ -468,17 +492,19 @@ impl Desktop {
             ));
         }
         let summary = task.summary_preview(CARD_SUMMARY_CHARS);
-        let hover_bg = self.workspace_tint(super::sidebar_view::SIDEBAR_HOVER, 0.72);
-        let selected_bg = self.workspace_tint(SELECTED, 0.72);
+        let card_bg = self.workspace_tint(SURFACE, 0.82);
+        let hover_bg = self.workspace_tint(0xf1f5fc, 0.9);
+        let selected_bg = self.workspace_tint(SELECTED, 0.85);
         div()
             .id(SharedString::from(format!("kanban-card-{}", task.id)))
             .flex()
             .flex_col()
             .gap_1()
-            .px_2()
-            .py_1()
-            .rounded(px(4.))
-            .when(selected, |card| card.bg(selected_bg))
+            .p_2()
+            .rounded(px(5.))
+            .bg(if selected { selected_bg } else { card_bg })
+            .border_1()
+            .border_color(rgb(if selected { ACCENT } else { LINE }))
             .cursor_pointer()
             .hover(move |style| style.bg(if selected { selected_bg } else { hover_bg }))
             .child(
