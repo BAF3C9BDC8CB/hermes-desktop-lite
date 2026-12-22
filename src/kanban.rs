@@ -4,6 +4,7 @@
 //! `Gateway::api` / `Gateway::api_request_builder` 走本地票据鉴权；渲染在
 //! `kanban_view.rs`。
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -105,6 +106,8 @@ pub(crate) struct Kanban {
     pub action_error: Option<SharedString>,
     pub notice: Option<SharedString>,
     pub confirm_delete: bool,
+    /// 用户手动设置的列折叠状态，键为 `(board_slug, column_name)`；缺省按空白列折叠。
+    pub collapsed: HashMap<(String, String), bool>,
     identity: Arc<()>,
     board_request: u64,
     detail_request: u64,
@@ -242,6 +245,24 @@ impl Desktop {
             return;
         }
         self.switch_kanban_board(slug, cx);
+    }
+
+    pub(super) fn kanban_column_collapsed(&self, name: &str, empty: bool) -> bool {
+        let key = (self.kanban.slug.clone(), name.to_owned());
+        kanban_data::column_collapsed(self.kanban.collapsed.get(&key).copied(), empty)
+    }
+
+    pub(super) fn toggle_kanban_column(
+        &mut self,
+        name: &str,
+        empty: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (self.kanban.slug.clone(), name.to_owned());
+        let current =
+            kanban_data::column_collapsed(self.kanban.collapsed.get(&key).copied(), empty);
+        self.kanban.collapsed.insert(key, !current);
+        cx.notify();
     }
 
     fn switch_kanban_board(&mut self, slug: &str, cx: &mut Context<Self>) {

@@ -221,9 +221,7 @@ impl Desktop {
         let Some(board) = &state.board else {
             return kanban_placeholder(tr("这个看板还没有数据")).into_any_element();
         };
-        if board.columns.iter().all(|column| column.tasks.is_empty()) {
-            return kanban_placeholder(tr("这个看板还没有任务")).into_any_element();
-        }
+        let all_empty = board.columns.iter().all(|column| column.tasks.is_empty());
         let now = board.now;
         div()
             .id("kanban-board-scroll")
@@ -241,13 +239,35 @@ impl Desktop {
                     .iter()
                     .map(|column| self.kanban_column(column, now, cx)),
             )
+            .when(all_empty, |row| {
+                row.child(
+                    div()
+                        .pl_2()
+                        .pt_1()
+                        .flex_none()
+                        .text_size(px(12.))
+                        .text_color(ink(MUTED))
+                        .child(tr("这个看板还没有任务")),
+                )
+            })
             .into_any_element()
     }
 
-    fn kanban_column(&self, column: &Column, now: f64, cx: &mut Context<Self>) -> Div {
+    fn kanban_column(
+        &self,
+        column: &Column,
+        now: f64,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let empty = column.tasks.is_empty();
+        if self.kanban_column_collapsed(&column.name, empty) {
+            return self.kanban_collapsed_column(column, cx);
+        }
         let color = column_color(&column.name);
         let selected = self.kanban.selected.clone();
+        let name = column.name.clone();
         div()
+            .id(SharedString::from(format!("kanban-col-wrap-{}", column.name)))
             .w(px(238.))
             .h_full()
             .flex_none()
@@ -259,12 +279,22 @@ impl Desktop {
             .bg(rgb(0xf8fafc))
             .child(
                 div()
+                    .id(SharedString::from(format!("kanban-col-head-{}", column.name)))
                     .flex_none()
                     .h(px(32.))
+                    .rounded_t(px(5.))
                     .px_2()
                     .flex()
                     .items_center()
                     .gap_2()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(0xf1f5f9)))
+                    .tooltip(|window, cx| {
+                        gpui_component::tooltip::Tooltip::new(tr("折叠该列")).build(window, cx)
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_kanban_column(&name, empty, cx)
+                    }))
                     .child(div().size(px(6.)).rounded_full().bg(rgb(color)))
                     .child(
                         div()
@@ -276,7 +306,8 @@ impl Desktop {
                             .text_color(ink(SECONDARY))
                             .child(status_label(&column.name).to_owned()),
                     )
-                    .child(quiet(column.tasks.len().to_string())),
+                    .child(quiet(column.tasks.len().to_string()))
+                    .child(svg_symbol(icons::BACK, 11., MUTED)),
             )
             .child(
                 div()
@@ -297,6 +328,69 @@ impl Desktop {
                         )
                     })),
             )
+    }
+
+    /// 折叠的列：保留一条窄竖栏（状态点 + 竖排列名 + 计数），点击展开。
+    fn kanban_collapsed_column(&self, column: &Column, cx: &mut Context<Self>) -> Stateful<Div> {
+        let color = column_color(&column.name);
+        let name = column.name.clone();
+        let empty = column.tasks.is_empty();
+        let count = column.tasks.len();
+        let label = status_label(&column.name).to_owned();
+        let chars = label
+            .chars()
+            .map(|ch| div().child(ch.to_string()))
+            .collect::<Vec<_>>();
+        div()
+            .id(SharedString::from(format!(
+                "kanban-col-collapsed-{}",
+                column.name
+            )))
+            .flex_none()
+            .w(px(40.))
+            .h_full()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(0xf8fafc))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(0xf1f5f9)))
+            .tooltip(|window, cx| {
+                gpui_component::tooltip::Tooltip::new(tr("展开该列")).build(window, cx)
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_kanban_column(&name, empty, cx)
+            }))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_1()
+            .py_2()
+            .child(div().size(px(6.)).rounded_full().bg(rgb(color)))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(1.))
+                    .text_size(px(11.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(ink(SECONDARY))
+                    .children(chars),
+            )
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(if count > 0 {
+                        rgb(color)
+                    } else {
+                        ink(MUTED)
+                    })
+                    .child(count.to_string()),
+            )
+            .child(div().flex_1())
+            .child(svg_symbol(icons::CHEVRON_RIGHT, 11., MUTED))
     }
 
     fn kanban_card(
