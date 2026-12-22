@@ -1,0 +1,721 @@
+//! 看板覆盖层与侧栏入口的渲染。
+//!
+//! 面板布局参照 `cron_view.rs`：头部（标题、看板切换、刷新、关闭）、
+//! 主体横向滚动的列与卡片、右侧任务详情抽屉。
+
+use gpui::{AnyElement, Context, Div, IntoElement, SharedString, Stateful, Window, div, prelude::*, px};
+
+use crate::app::kanban_data::{
+    Column, Detail, Task, clock_label, column_color, column_label, elapsed_label, priority_label,
+    running_clock, truncate_chars,
+};
+use crate::i18n::text as tr;
+use crate::theme::{ink, rgb, rgba};
+
+use super::{
+    ACCENT, DANGER, Desktop, INK, LINE, MUTED, SECONDARY, SELECTED, SURFACE, icon_button, icons,
+    panel, svg_symbol,
+};
+
+const CARD_SUMMARY_CHARS: usize = 110;
+
+impl Desktop {
+    pub(super) fn kanban_sidebar(&self, cx: &mut Context<Self>) -> Div {
+        let open = self.kanban.open;
+        let running = self
+            .kanban
+            .board
+            .as_ref()
+            .and_then(|board| board.column("running"))
+            .map_or(0, |column| column.tasks.len());
+        div().flex_none().px_2().pt_1().pb_2().child(
+            div()
+                .id("kanban-entry")
+                .flex()
+                .h(px(29.))
+                .px_2()
+                .items_center()
+                .gap_2()
+                .rounded(px(4.))
+                .text_size(px(11.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(ink(ACCENT))
+                .cursor_pointer()
+                .when(open, |row| row.bg(rgb(SELECTED)))
+                .hover(|style| style.bg(rgb(super::sidebar_view::SIDEBAR_HOVER)))
+                .child(svg_symbol(icons::TASK_CHECK, 13., ACCENT))
+                .child(div().flex_1().child(tr("任务看板")))
+                .children((running > 0).then(|| {
+                    div()
+                        .px(px(5.))
+                        .rounded(px(3.))
+                        .bg(rgb(ACCENT))
+                        .text_size(px(10.))
+                        .line_height(px(15.))
+                        .text_color(ink(SURFACE))
+                        .child(running.to_string())
+                }))
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_kanban(window, cx))),
+        )
+    }
+
+    pub(super) fn kanban_overlay(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        if !self.kanban.open {
+            return None;
+        }
+        let width = (window.viewport_size().width - px(40.)).min(px(1240.));
+        let height = (window.viewport_size().height - px(92.)).min(px(800.));
+        Some(
+            div()
+                .id("kanban-backdrop")
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(px(34.))
+                .bottom(px(23.))
+                .occlude()
+                .bg(rgba(0x28374d3d))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(cx.listener(|this, _, window, cx| this.close_kanban(window, cx)))
+                .child(
+                    panel()
+                        .id("kanban-overlay")
+                        .w(width)
+                        .h(height)
+                        .shadow_lg()
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(self.kanban_header(cx))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_1()
+                                .min_h_0()
+                                .child(self.kanban_body(cx))
+                                .children(
+                                    self.kanban
+                                        .selected
+                                        .is_some()
+                                        .then(|| self.kanban_detail(cx)),
+                                ),
+                        ),
+                ),
+        )
+    }
+
+    fn kanban_header(&self, cx: &mut Context<Self>) -> Div {
+        let active = self.kanban.slug.clone();
+        let boards = self.kanban.boards.clone();
+        let mut chips = div()
+            .id("kanban-boards")
+            .flex()
+            .items_center()
+            .gap_1()
+            .flex_1()
+            .min_w_0()
+            .overflow_x_scroll();
+        if boards.is_empty() {
+            let label = if active.is_empty() {
+                tr("当前看板").to_owned()
+            } else {
+                active.clone()
+            };
+            chips = chips.child(kanban_chip(label, true, None, cx));
+        } else {
+            for board in boards {
+                let slug = board.slug.clone();
+                let selected = board.slug == active || (active.is_empty() && board.is_current);
+                chips = chips.child(kanban_chip(board.label(), selected, Some(slug), cx));
+            }
+        }
+        let updated = self
+            .kanban
+            .refreshed_at
+            .map(|at| clock_label(Some(at)))
+            .unwrap_or_default();
+        div()
+            .h(px(46.))
+            .px_3()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_2()
+            .border_b_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(0xfafbfd))
+            .child(svg_symbol(icons::TASK_CHECK, 15., MUTED))
+            .child(
+                div()
+                    .flex_none()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(tr("任务看板")),
+            )
+            .child(chips)
+            .children((!updated.is_empty() && self.kanban.board_ready).then(|| {
+                quiet(crate::i18n::format_text!("更新于 {}", "Updated {}", updated)).flex_none()
+            }))
+            .child(
+                icon_button("reload-kanban", icons::REFRESH, tr("刷新任务看板")).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.refresh_kanban_boards(cx);
+                        this.refresh_kanban_board(cx);
+                        if let Some(id) = this.kanban.selected.clone() {
+                            this.open_kanban_task(&id, cx);
+                        }
+                    }),
+                ),
+            )
+            .child(
+                icon_button("close-kanban", icons::TAB_CLOSE, tr("关闭任务看板")).on_click(
+                    cx.listener(|this, _, window, cx| this.close_kanban(window, cx)),
+                ),
+            )
+    }
+
+    fn kanban_body(&self, cx: &mut Context<Self>) -> AnyElement {
+        let state = &self.kanban;
+        if self.out.is_none() {
+            return kanban_placeholder(tr("网关未连接")).into_any_element();
+        }
+        if let Some(error) = state.boards_error.clone().or(state.board_error.clone()) {
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .child(kanban_error(error))
+                .into_any_element();
+        }
+        if !state.board_ready && state.board.is_none() {
+            return kanban_placeholder(tr("正在读取任务看板…")).into_any_element();
+        }
+        let Some(board) = &state.board else {
+            return kanban_placeholder(tr("这个看板还没有数据")).into_any_element();
+        };
+        if board.columns.iter().all(|column| column.tasks.is_empty()) {
+            return kanban_placeholder(tr("这个看板还没有任务")).into_any_element();
+        }
+        let now = board.now;
+        div()
+            .id("kanban-board-scroll")
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_x_scroll()
+            .flex()
+            .items_start()
+            .gap_2()
+            .p_2()
+            .children(
+                board
+                    .columns
+                    .iter()
+                    .map(|column| self.kanban_column(column, now, cx)),
+            )
+            .into_any_element()
+    }
+
+    fn kanban_column(&self, column: &Column, now: f64, cx: &mut Context<Self>) -> Div {
+        let color = column_color(&column.name);
+        let selected = self.kanban.selected.clone();
+        div()
+            .w(px(238.))
+            .h_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(0xf8fafc))
+            .child(
+                div()
+                    .flex_none()
+                    .h(px(32.))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().size(px(6.)).rounded_full().bg(rgb(color)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(ink(SECONDARY))
+                            .child(column_label(&column.name).to_owned()),
+                    )
+                    .child(quiet(column.tasks.len().to_string())),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("kanban-col-{}", column.name)))
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_2()
+                    .children(column.tasks.iter().map(|task| {
+                        self.kanban_card(
+                            task,
+                            now,
+                            selected.as_deref() == Some(task.id.as_str()),
+                            cx,
+                        )
+                    })),
+            )
+    }
+
+    fn kanban_card(
+        &self,
+        task: &Task,
+        now: f64,
+        selected: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let id = task.id.clone();
+        let mut meta = div().flex().items_center().flex_wrap().gap_1();
+        if let Some(assignee) = task.assignee.as_deref().filter(|name| !name.is_empty()) {
+            meta = meta.child(kanban_tag(assignee.to_owned(), 0xedf2fb, 0x3d5a80));
+        }
+        if let Some(priority) = priority_label(task.priority) {
+            meta = meta.child(kanban_tag(priority, 0xfdf1e5, 0xa25a24));
+        }
+        if let Some(progress) = task.progress {
+            meta = meta.child(kanban_tag(
+                format!("{}/{}", progress.done, progress.total),
+                0xedf7f0,
+                0x2c7a52,
+            ));
+        }
+        if let Some(clock) = running_clock(task, now) {
+            meta = meta.child(kanban_tag(format!("⏱ {clock}"), 0xeaf6f1, 0x2f8f6a));
+        }
+        if let Some(warnings) = &task.warnings
+            && warnings.count > 0
+        {
+            meta = meta.child(kanban_tag(
+                crate::i18n::format_text!("⚠ {} 条警告", "⚠ {} warnings", warnings.count),
+                0xfff3f2,
+                0xb8605d,
+            ));
+        }
+        if task.comment_count > 0 {
+            meta = meta.child(kanban_tag(
+                format!("💬 {}", task.comment_count),
+                0xf1f4f9,
+                0x5b6778,
+            ));
+        }
+        if task.branches_links() > 0 {
+            meta = meta.child(kanban_tag(
+                format!("🔗 {}", task.branches_links()),
+                0xf1f4f9,
+                0x5b6778,
+            ));
+        }
+        let summary = task.summary_preview(CARD_SUMMARY_CHARS);
+        div()
+            .id(SharedString::from(format!("kanban-card-{}", task.id)))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .rounded(px(5.))
+            .bg(rgb(SURFACE))
+            .border_1()
+            .border_color(rgb(if selected { ACCENT } else { 0xe3e8ef }))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(0xf1f5fc)))
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .line_height(px(17.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(ink(INK))
+                    .child(task.title.clone()),
+            )
+            .children(summary.map(|text| quiet(text).text_size(px(11.))))
+            .child(meta)
+            .child(quiet(task.id.clone()).text_size(px(10.)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.open_kanban_task(&id, cx);
+            }))
+    }
+
+    fn kanban_detail(&self, cx: &mut Context<Self>) -> Div {
+        let mut body = div()
+            .id("kanban-detail-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3();
+        if let Some(error) = self.kanban.detail_error.clone() {
+            body = body.child(kanban_error(error));
+        }
+        if let Some(detail) = &self.kanban.detail {
+            body = self.kanban_detail_sections(body, detail);
+        } else if self.kanban.detail_loading || !self.kanban.detail_ready {
+            body = body.child(quiet(tr("正在读取任务详情…")));
+        }
+        div()
+            .w(px(380.))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .border_l_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(SURFACE))
+            .child(
+                div()
+                    .h(px(40.))
+                    .px_3()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(rgb(LINE))
+                    .child(
+                        div()
+                            .flex_1()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_size(px(12.))
+                            .child(tr("任务详情")),
+                    )
+                    .child(
+                        icon_button("close-kanban-task", icons::TAB_CLOSE, tr("关闭任务详情"))
+                            .on_click(cx.listener(|this, _, _, cx| this.close_kanban_task(cx))),
+                    ),
+            )
+            .child(body)
+    }
+
+    fn kanban_detail_sections(&self, mut body: Stateful<Div>, detail: &Detail) -> Stateful<Div> {
+        let task = &detail.task;
+        let color = column_color(&task.status);
+        body = body
+            .child(
+                div()
+                    .text_size(px(15.))
+                    .line_height(px(21.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(ink(INK))
+                    .child(task.title.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(kanban_tag(
+                        format!("{} {}", tr("状态"), column_label(&task.status)),
+                        0xedf2fb,
+                        color,
+                    ))
+                    .children(
+                        task.assignee
+                            .as_deref()
+                            .filter(|name| !name.is_empty())
+                            .map(|assignee| {
+                                kanban_tag(format!("@{}", assignee), 0xf1f4f9, 0x3d5a80)
+                            }),
+                    )
+                    .children(
+                        priority_label(task.priority)
+                            .map(|priority| kanban_tag(priority, 0xfdf1e5, 0xa25a24)),
+                    )
+                    .children(task.progress.map(|progress| {
+                        kanban_tag(
+                            format!("{}/{}", progress.done, progress.total),
+                            0xedf7f0,
+                            0x2c7a52,
+                        )
+                    })),
+            )
+            .child(kanban_meta(tr("编号"), task.id.clone()))
+            .child(kanban_meta(tr("创建"), clock_label(task.created_at)))
+            .children(
+                task.completed_at
+                    .filter(|value| *value > 0.0)
+                    .map(|at| kanban_meta(tr("完成"), clock_label(Some(at)))),
+            )
+            .children(
+                task.assignee
+                    .as_deref()
+                    .filter(|name| !name.is_empty())
+                    .map(|name| kanban_meta(tr("负责人"), name.to_owned())),
+            )
+            .children(
+                task.workspace_kind
+                    .as_deref()
+                    .filter(|value| !value.is_empty())
+                    .map(|kind| {
+                        let text = match task.workspace_path.as_deref().filter(|p| !p.is_empty()) {
+                            Some(path) => format!("{kind} · {path}"),
+                            None => kind.to_owned(),
+                        };
+                        kanban_meta(tr("工作区"), text)
+                    }),
+            )
+            .children(
+                task.branch_name
+                    .as_deref()
+                    .filter(|name| !name.is_empty())
+                    .map(|name| kanban_meta(tr("分支"), name.to_owned())),
+            )
+            .children(
+                task.body
+                    .as_deref()
+                    .filter(|text| !text.trim().is_empty())
+                    .map(|text| {
+                        kanban_section(tr("描述"), div().child(kanban_prose(text.to_owned())))
+                    }),
+            )
+            .children(
+                task.latest_summary
+                    .as_deref()
+                    .filter(|text| !text.trim().is_empty())
+                    .map(|text| {
+                        kanban_section(
+                            tr("最近进展"),
+                            div().child(kanban_prose(text.to_owned())),
+                        )
+                    }),
+            )
+            .children(
+                task.result
+                    .as_deref()
+                    .filter(|text| !text.trim().is_empty())
+                    .map(|text| {
+                        kanban_section(tr("结果"), div().child(kanban_prose(text.to_owned())))
+                    }),
+            );
+        if let Some(error) = task
+            .last_failure_error
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+        {
+            body = body.child(kanban_section(
+                tr("最近失败"),
+                div().child(kanban_error(error.to_owned())),
+            ));
+        }
+        if !detail.links.parents.is_empty() || !detail.links.children.is_empty() {
+            let mut links = div().flex().flex_col().gap_1();
+            for parent in &detail.links.parents {
+                links = links.child(kanban_meta(tr("上级"), detail.link_title(parent)));
+            }
+            for child in &detail.links.children {
+                links = links.child(kanban_meta(tr("下级"), detail.link_title(child)));
+            }
+            body = body.child(kanban_section(tr("依赖关系"), links));
+        }
+        if !detail.runs.is_empty() {
+            let mut runs = div().flex().flex_col().gap_1();
+            for run in detail.runs.iter().take(5) {
+                let mut row = div().flex().flex_col().gap(px(2.)).child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(quiet(run.state_label()))
+                        .children(
+                            run.profile
+                                .as_deref()
+                                .filter(|name| !name.is_empty())
+                                .map(|name| quiet(name.to_owned())),
+                        )
+                        .child(quiet(clock_label(run.started_at))),
+                );
+                if let Some(summary) = run
+                    .summary
+                    .as_deref()
+                    .filter(|text| !text.trim().is_empty())
+                {
+                    row = row.child(kanban_prose(truncate_chars(summary, 400)));
+                }
+                if let Some(error) = run.error.as_deref().filter(|text| !text.trim().is_empty()) {
+                    row = row.child(kanban_error(error.to_owned()));
+                }
+                runs = runs.child(row);
+            }
+            body = body.child(kanban_section(tr("运行记录"), runs));
+        }
+        if !detail.comments.is_empty() {
+            let mut comments = div().flex().flex_col().gap_2();
+            for comment in &detail.comments {
+                comments = comments.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(quiet(comment.author.clone()))
+                                .child(quiet(clock_label(Some(comment.created_at)))),
+                        )
+                        .child(kanban_prose(comment.body.clone())),
+                );
+            }
+            body = body.child(kanban_section(tr("评论"), comments));
+        }
+        if !detail.events.is_empty() {
+            let mut events = div().flex().flex_col().gap_1();
+            for event in detail.events.iter().rev().take(10) {
+                events = events.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(quiet(event.kind.clone()))
+                        .child(quiet(clock_label(Some(event.created_at)))),
+                );
+            }
+            body = body.child(kanban_section(tr("事件"), events));
+        }
+        if task.status == "running"
+            && let Some(elapsed) = elapsed_label(task.started_at, 0.0)
+        {
+            body = body.child(kanban_meta(tr("已运行"), elapsed));
+        }
+        body
+    }
+}
+
+fn kanban_chip(
+    label: impl Into<SharedString>,
+    selected: bool,
+    slug: Option<String>,
+    cx: &mut Context<Desktop>,
+) -> Stateful<Div> {
+    let text: SharedString = label.into();
+    let chip = div()
+        .id(SharedString::from(format!("kanban-board-chip-{text}")))
+        .flex_none()
+        .px_2()
+        .h(px(24.))
+        .flex()
+        .items_center()
+        .rounded(px(4.))
+        .text_size(px(11.5))
+        .cursor_pointer()
+        .when(selected, |chip| {
+            chip.bg(rgb(SELECTED))
+                .text_color(ink(ACCENT))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+        })
+        .when(!selected, |chip| chip.text_color(ink(SECONDARY)))
+        .hover(|style| style.bg(rgb(0xeff2f8)))
+        .child(text);
+    let Some(slug) = slug else {
+        return chip;
+    };
+    chip.on_click(cx.listener(move |this, _, _, cx| {
+        this.select_kanban_board(&slug, cx);
+    }))
+}
+
+fn kanban_tag(label: impl Into<SharedString>, background: u32, color: u32) -> Div {
+    div()
+        .flex_none()
+        .px(px(5.))
+        .py(px(1.))
+        .rounded(px(3.))
+        .bg(rgb(background))
+        .text_size(px(10.))
+        .line_height(px(14.))
+        .text_color(ink(color))
+        .child(label.into())
+}
+
+fn kanban_meta(label: &'static str, value: impl Into<SharedString>) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_start()
+        .gap_2()
+        .child(quiet(label).w(px(64.)).flex_none())
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .text_size(px(11.5))
+                .line_height(px(16.))
+                .text_color(ink(SECONDARY))
+                .child(value.into()),
+        )
+}
+
+fn kanban_section(title: &'static str, content: Div) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .pt_2()
+        .border_t_1()
+        .border_color(rgb(LINE))
+        .child(
+            div()
+                .text_size(px(11.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(ink(MUTED))
+                .child(title),
+        )
+        .child(content)
+}
+
+fn kanban_prose(text: String) -> Div {
+    div()
+        .text_size(px(12.))
+        .line_height(px(17.))
+        .text_color(ink(SECONDARY))
+        .child(text)
+}
+
+fn quiet(text: impl Into<SharedString>) -> Div {
+    div()
+        .text_size(px(11.))
+        .line_height(px(16.))
+        .text_color(ink(MUTED))
+        .child(text.into())
+}
+
+fn kanban_error(text: impl Into<SharedString>) -> Div {
+    quiet(text)
+        .text_color(ink(DANGER))
+        .bg(rgb(0xfff3f2))
+        .rounded(px(4.))
+        .px_2()
+        .py_1()
+}
+
+fn kanban_placeholder(text: &'static str) -> Div {
+    div()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(quiet(text))
+}
